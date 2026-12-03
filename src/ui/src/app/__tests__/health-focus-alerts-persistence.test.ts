@@ -15,7 +15,8 @@ import { join } from "path";
 
 const ROOT = process.cwd().replace(/[/\\]src[/\\]ui$/, "");
 const popupSrc       = readFileSync(join(ROOT, "src/ui/src/app/components/Popup.tsx"), "utf8");
-const optionsSrc     = readFileSync(join(ROOT, "src/ui/src/options/Options.tsx"), "utf8");
+const optionsSrc     = readFileSync(join(ROOT, "src/ui/src/options.tsx"), "utf8");
+const accountTabsSrc = readFileSync(join(ROOT, "src/ui/src/app/components/ShopperAccountTabs.tsx"), "utf8");
 const dashboardSrc   = readFileSync(join(ROOT, "src/ui/src/dashboard.tsx"), "utf8");
 const sharedUiSrc    = readFileSync(join(ROOT, "src/extension/adapters/shared-ui.js"), "utf8");
 const backgroundSrc  = readFileSync(join(ROOT, "src/extension/background.js"), "utf8");
@@ -34,74 +35,45 @@ describe("1. Popup Health Mode Toggle Deprecation", () => {
   });
 });
 
-describe("2. Options Tab 'My Care Profile' & Preference Persistence", () => {
-  it("Options.tsx renders read-only clinician-assigned mode and targets without condition picker or billingAddress", () => {
-    expect(optionsSrc).toContain("My Care Profile");
-    expect(optionsSrc).toContain("Prescribed by Clinician");
-    expect(optionsSrc).toContain("Active Prescribed Nutrient Thresholds");
-    expect(optionsSrc).not.toContain("billingAddress");
+describe("2. Retired Options Redirect & Unified Care Plan Tab", () => {
+  it("options.tsx cleanly redirects to dashboard.html#/care", () => {
+    expect(optionsSrc).toContain("dashboard.html#/care");
+    expect(optionsSrc).toContain("window.location.replace");
   });
 
-  it("Options.tsx persists notification preferences to MultiLayerStorage and chrome.storage", () => {
-    expect(optionsSrc).toContain("handleSavePreferences");
-    expect(optionsSrc).toContain("MultiLayerStorage.commitDraftToLive()");
-    expect(optionsSrc).toContain("chrome.storage.local.set");
-    expect(optionsSrc).toContain("notificationFrequency: profile.notificationFrequency");
-  });
-
-  it("Options.tsx loadCareProfile reconciles clinician and patient care profile", () => {
-    expect(optionsSrc).toContain("loadCareProfile");
-    expect(optionsSrc).toContain("ExtensionStorage.getOnboardingData");
-    expect(optionsSrc).toContain("tenant_members");
+  it("ShopperAccountTabs renders read-only clinical targets and preference/erasure controls without diagnosis picker or billingAddress", () => {
+    expect(accountTabsSrc).toContain("Clinician Care Plan");
+    expect(accountTabsSrc).toContain("Read-Only Clinical Targets");
+    expect(accountTabsSrc).toContain("Active Threshold Limits");
+    expect(accountTabsSrc).toContain("Delete all my shopping data");
+    expect(accountTabsSrc).not.toContain("billingAddress");
   });
 });
 
 describe("3. Onboarding & Dashboard Theme Sync", () => {
-  it("dashboard.tsx verifies session and renders ThemeProvider", () => {
+  it("dashboard.tsx verifies enrollment and renders ThemeProvider", () => {
     expect(dashboardSrc).toContain("<ThemeProvider>");
-    expect(dashboardSrc).toContain("checkSubscriptionAndProfile");
+    expect(dashboardSrc).toContain("checkEnrollmentAndProfile");
   });
 });
 
-describe("4. Flyout Disease Warning Alert Rendering & Evaluation", () => {
-  it("shared-ui.js delegates disease warning evaluation to the clinical engine (duplicate threshold logic removed)", () => {
-    // Single source of truth: duplicate threshold logic in shared-ui.js was removed in Phase 5
-    expect(sharedUiSrc).toContain("Alerts originate solely from the clinical engine");
+describe("4. Flyout Advisory Alert Rendering & Evaluation (Zero Condition Strings)", () => {
+  it("shared-ui.js strips medical diagnoses and renders Nutritional Advisory from worker output", () => {
+    expect(sharedUiSrc).toContain('const title = "Nutritional Advisory"');
     expect(sharedUiSrc).toContain("const warningsList = Array.isArray(diseaseWarnings) ? [...diseaseWarnings] : [];");
+    expect(sharedUiSrc).toContain("Informational only, not medical advice.");
     expect(sharedUiSrc).not.toContain("prof.sugars_g > 22.5");
     expect(sharedUiSrc).not.toContain("prof.sodium_mg > 600.0");
     expect(sharedUiSrc).not.toContain("prof.potassium_mg > 200.0");
   });
 
-  it("shared-ui.js renders disease warnings whenever activeTheme !== 'general' without isPremium check", () => {
-    const renderWarnIdx = sharedUiSrc.indexOf('if (activeTheme !== "general" && tc && warningsList.length > 0)');
-    expect(renderWarnIdx).toBeGreaterThan(-1);
-    const renderWarnBlock = sharedUiSrc.slice(renderWarnIdx, renderWarnIdx + 1200);
-
-    expect(renderWarnBlock).not.toContain("productResult.isPremium");
-    expect(renderWarnBlock).not.toContain("hazardSVG");
-    expect(renderWarnBlock).toContain("this.escapeHTML(chipPrefix)");
-    expect(renderWarnBlock).toContain("Informational only, not medical advice.");
-  });
-
-  it("shared-ui.js produces zero disease alert HTML when activeTheme is 'general'", () => {
-    const generalCheckIdx = sharedUiSrc.indexOf('if (activeTheme !== "general" && tc && warningsList.length > 0)');
-    expect(generalCheckIdx).toBeGreaterThan(-1);
-    const renderWarnBlock = sharedUiSrc.slice(generalCheckIdx, generalCheckIdx + 700);
-
-    expect(renderWarnBlock).toContain('diseaseHTML = "";');
-  });
-
-  it("background.js appendPremiumAssessment evaluates nutritional benchmarks for non-general themes", () => {
-    const assessIdx = backgroundSrc.indexOf("async function appendPremiumAssessment(");
-    expect(assessIdx).toBeGreaterThan(-1);
-    const assessEnd = backgroundSrc.indexOf("chrome.runtime.onMessage.addListener", assessIdx);
-    const assessBlock = backgroundSrc.slice(assessIdx, assessEnd);
-
-    expect(assessBlock).toContain('result.activeTheme !== "general"');
-    expect(assessBlock).toContain("sugar > 22.5");
-    expect(assessBlock).toContain("sodium > 600.0");
-    expect(assessBlock).toContain("result.diseaseWarnings = warnings;");
+  it("background.js computeDptAdvisories evaluates numerical DPT thresholds against active_dpt_bounds", () => {
+    expect(backgroundSrc).toContain("async function computeDptAdvisories(");
+    expect(backgroundSrc).toContain("active_dpt_bounds");
+    expect(backgroundSrc).toContain("sodium_mg_per_100g_max");
+    expect(backgroundSrc).toContain("sugars_g_per_100g_max");
+    expect(backgroundSrc).toContain("sat_fat_g_per_100g_max");
+    expect(backgroundSrc).toContain("result.diseaseWarnings = await computeDptAdvisories");
   });
 
   it("content.js triggers rescan on uiTheme, settings_live, or user_preferences changes", () => {

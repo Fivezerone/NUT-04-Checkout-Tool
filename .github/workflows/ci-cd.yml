@@ -1,12 +1,16 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# NUT-04 Checkout Tool — CI/CD Pipeline
+# NUT-04 Checkout Tool — Hardened CI/CD Pipeline
 # ─────────────────────────────────────────────────────────────────────────────
 #
-# Job 1 (lint-verify):  Runs on every PR → formatting, linting, typecheck
-# Job 2 (test):         Runs on every PR → vitest unit/integration tests + coverage
-# Job 3 (build):        Runs only on merge to main → full build + artifact + gitleaks
-# Job 4 (deploy):       Runs after build → publish to Chrome Web Store
-# Notify:               Fires on deploy failure → sends email via SendGrid
+# Job 1 (lint-verify):    Runs on PR & main → formatting, lint, typecheck, syntax
+# Job 2 (security-gates): Runs on PR & main → Gitleaks, prod npm audit, MV3,
+#                                             residency, CAD security, no-PII
+# Job 3 (test):           Runs on PR & main → Vitest suite + coverage + validation
+# Job 4 (build):          Runs on PR & main → full build, budget, contrast, dist
+#                                             checks, API Docker build, SBOM, SHA256
+# Job 5 (deploy):         Runs on main only → verifies SHA256, publishes to CWS
+#                                             when configured, tags & releases
+# Notify:                 Fires on failure  → posts safe JSON alert to webhook
 # ─────────────────────────────────────────────────────────────────────────────
 
 name: CI/CD Pipeline
@@ -17,38 +21,32 @@ on:
   pull_request:
     branches: [main]
 
-# Cancel in-flight runs for the same PR / branch to save minutes
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Shared environment
-# ─────────────────────────────────────────────────────────────────────────────
 env:
-  NODE_VERSION: '20'
+  NODE_VERSION: '22'
 
-permissions:
-  contents: read
-  pull-requests: read
-
-# ═════════════════════════════════════════════════════════════════════════════
-# JOBS
-# ═════════════════════════════════════════════════════════════════════════════
+# Least privilege default — every job must opt into minimum required scopes
+permissions: {}
 
 jobs:
-  # ─────────────────────────────────────────────────────────────────────────
-  # Job 1: Lint & Verify
-  # Triggered on: all PRs and pushes to main
-  # ─────────────────────────────────────────────────────────────────────────
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 1: Lint, Format, Typecheck & Syntax Verification
+  # ───────────────────────────────────────────────────────────────────────────
   lint-verify:
     name: '🔍 Lint & Verify'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -56,11 +54,16 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Install dependencies (scripts disabled)
+        run: npm ci --ignore-scripts
+
+      - name: Syntax-check Node & extension scripts
+        run: |
+          node --check src/extension/content.js
+          find services/api/src scripts -type f \( -name '*.mjs' -o -name '*.js' \) -print0 | xargs -0 -n1 node --check
 
       - name: Check Prettier formatting
-        run: npx prettier --check .
+        run: npm run format:check
 
       - name: Run ESLint
         run: npm run lint
@@ -71,21 +74,31 @@ jobs:
       - name: Verify manifest globals
         run: npm run check:manifest
 
-      - name: Syntax-check content.js
-        run: node --check src/extension/content.js
+      - name: Check truncation safety rules
+        run: npm run check:truncation
 
-  # ─────────────────────────────────────────────────────────────────────────
-  # Job 2: Automated Testing
-  # Triggered on: all PRs and pushes to main
-  # ─────────────────────────────────────────────────────────────────────────
-  test:
-    name: '🧪 Test'
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 2: Static Security, Residency & Supply-Chain Gates
+  # ───────────────────────────────────────────────────────────────────────────
+  security-gates:
+    name: '🛡️ Security & Compliance'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
+    permissions:
+      contents: read
 
     steps:
-      - name: Checkout repository
+      - name: Checkout full history for secret scan
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -93,41 +106,55 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Install root & API dependencies (scripts disabled)
+        run: |
+          npm ci --ignore-scripts
+          (cd services/api && npm ci --ignore-scripts --omit=dev)
 
-      - name: Run test suite with coverage
-        run: npx vitest run src/ui/src/app/__tests__ --coverage --reporter=verbose
-        env:
-          # Supply dummy env vars so Supabase client instantiation doesn't crash
-          VITE_SUPABASE_URL: 'https://placeholder.supabase.co'
-          VITE_SUPABASE_ANON_KEY: 'placeholder-anon-key'
+      - name: Enforce zero tracked secrets or credentials
+        run: node scripts/check-no-secrets-tracked.mjs
 
-      - name: Upload coverage report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-report
-          path: coverage/
-          retention-days: 14
+      - name: Enforce zero hardcoded patient/clinic identifiers
+        run: node scripts/check-no-hardcoded-data.mjs
 
-  # ─────────────────────────────────────────────────────────────────────────
-  # Job 3: Secure & Build (Build-on-Merge)
-  # Triggered on: push to main only (i.e. merged PRs)
-  # ─────────────────────────────────────────────────────────────────────────
-  build:
-    name: '📦 Build & Package'
+      - name: Verify design tokens freshness
+        run: npm run check:tokens
+
+      - name: Enforce MV3 permission discipline (T-07)
+        run: npm run check:manifest-permissions
+
+      - name: Enforce Kenyan residency & egress allow-list (T-14)
+        run: npm run check:residency
+
+      - name: Enforce CAD security invariants
+        run: npm run check:cad-security
+
+      - name: Enforce fail-closed data paths (no silent fallbacks)
+        run: npm run check:fallbacks
+
+      - name: Enforce zero high/critical production vulnerabilities
+        run: |
+          npm audit --omit=dev --audit-level=high
+          (cd services/api && npm audit --omit=dev --audit-level=high)
+
+      - name: Advisory full dependency audit (root + dev)
+        run: npm audit --audit-level=critical || echo "::warning::Dev dependency advisory detected; review weekly"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 3: Automated Testing & Validation Suites
+  # ───────────────────────────────────────────────────────────────────────────
+  test:
+    name: '🧪 Test & Benchmarks'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [lint-verify, test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-
     permissions:
       contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -135,127 +162,205 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Install dependencies (scripts disabled)
+        run: npm ci --ignore-scripts
 
-      - name: Run Gitleaks secret scan
-        uses: gitleaks/gitleaks-action@v2
+      - name: Run Vitest suite with coverage
+        run: npx vitest run --no-cache src/ui/src/app/__tests__ --coverage --reporter=verbose
         env:
-          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          VITE_API_URL: 'https://api.nutriscore.co.ke/api'
+          VITE_OIDC_ISSUER: 'https://auth.nutriscore.co.ke/realms/nutriscore'
 
-      - name: Run npm audit
-        run: npm audit --audit-level=high
-        continue-on-error: true
-
-      - name: Build database module
-        run: npm run build:db
-
-      - name: Verify db.js is up to date
+      - name: Run Kenyan Reference & Selector Canary Suites
         run: |
-          if [[ -n $(git status --porcelain src/extension/db.js) ]]; then
-            echo "::error::src/extension/db.js is out of date. Run 'npm run build:db' and commit."
+          node scripts/verify-selector-canary.mjs
+          node scripts/verify-validation-suite.mjs
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report-${{ github.sha }}
+          path: coverage/
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 4: Full Build, Post-Build Guards, Container Verification & SBOM
+  # Runs on BOTH PRs and main merges to catch build/budget/dist leaks pre-merge
+  # ───────────────────────────────────────────────────────────────────────────
+  build:
+    name: '📦 Build & Verify Artifacts'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [lint-verify, security-gates, test]
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install root & API dependencies (scripts disabled)
+        run: |
+          npm ci --ignore-scripts
+          (cd services/api && npm ci --ignore-scripts --omit=dev)
+
+      - name: Run full production build (db, ui, cad, ext)
+        run: npm run build
+        env:
+          VITE_API_URL: ${{ vars.VITE_API_URL || 'https://api.nutriscore.co.ke/api' }}
+          VITE_OIDC_ISSUER: ${{ vars.VITE_OIDC_ISSUER || 'https://auth.nutriscore.co.ke/realms/nutriscore' }}
+
+      - name: Verify src/extension/db.js is up to date
+        run: |
+          if [ -n "$(git status --porcelain src/extension/db.js)" ]; then
+            echo "::error::src/extension/db.js is out of date. Run 'npm run build:db' inside toolchain and commit."
             git diff src/extension/db.js
             exit 1
           fi
 
-      - name: Build UI (Vite)
-        run: npm run build:ui
-        env:
-          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
-
-      - name: Build extension bundle
-        run: npm run build:ext
-
-      - name: Assert critical HTML files exist
+      - name: Assert built extension and CAD entry points exist
         run: |
-          MISSING=0
-          for file in dist/popup.html dist/dashboard.html dist/options.html dist/onboarding.html; do
+          for file in \
+            dist/extension/manifest.json \
+            dist/extension/popup.html \
+            dist/extension/dashboard.html \
+            dist/extension/options.html \
+            dist/extension/sidepanel.html \
+            dist-ui/cad/index.html; do
             if [ ! -s "$file" ]; then
               echo "::error::$file is missing or empty!"
-              MISSING=1
+              exit 1
             fi
           done
-          if [ "$MISSING" -eq 1 ]; then exit 1; fi
-          echo "✓ All HTML entry points verified."
+          echo "✓ All extension and CAD entry points verified."
 
-      - name: Assert manifest.json exists
+      - name: Run post-build UI, contrast, budget & leak checks
         run: |
-          if [ ! -s "dist/manifest.json" ]; then
-            echo "::error::dist/manifest.json is missing!"
-            exit 1
-          fi
-          echo "✓ manifest.json present in dist/"
+          npm run check:utilities
+          node scripts/check-contrast.mjs --enforce
+          node scripts/check-no-fixtures-in-dist.mjs
+          node scripts/check-dist.mjs
+          npm run check:budget
 
-      - name: Package extension as .zip
+      - name: Verify API container build
+        run: docker build --pull=false -f services/api/Dockerfile services/api
+
+      - name: Package deterministic extension zip & SHA-256 manifest
+        env:
+          BUILD_SHA: ${{ github.sha }}
         run: |
-          cd dist
-          zip -r ../nut04-extension-${{ github.sha }}.zip .
-          cd ..
-          echo "EXTENSION_ZIP=nut04-extension-${{ github.sha }}.zip" >> "$GITHUB_ENV"
+          mkdir -p "${RUNNER_TEMP}/artifacts"
+          ZIP_NAME="nut04-extension-${BUILD_SHA}.zip"
+          (cd dist/extension && zip -r -X -9 "${RUNNER_TEMP}/artifacts/${ZIP_NAME}" . -x '*.zip')
+          npm sbom --sbom-format cyclonedx > "${RUNNER_TEMP}/artifacts/sbom-root.cdx.json"
+          (cd services/api && npm sbom --sbom-format cyclonedx > "${RUNNER_TEMP}/artifacts/sbom-api.cdx.json")
+          (cd "${RUNNER_TEMP}/artifacts" && sha256sum "${ZIP_NAME}" sbom-root.cdx.json sbom-api.cdx.json > SHA256SUMS.txt)
+          cat "${RUNNER_TEMP}/artifacts/SHA256SUMS.txt"
 
-      - name: Upload build artifact
+      - name: Upload verified build & SBOM artifacts
         uses: actions/upload-artifact@v4
         with:
           name: extension-build-${{ github.sha }}
-          path: ${{ env.EXTENSION_ZIP }}
+          path: ${{ runner.temp }}/artifacts/*
           retention-days: 90
 
-  # ─────────────────────────────────────────────────────────────────────────
-  # Job 4: Deploy to Chrome Web Store
-  # Triggered on: successful build job (main branch only)
-  # ─────────────────────────────────────────────────────────────────────────
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 5: Deploy to Chrome Web Store (main branch only, serialized)
+  # ───────────────────────────────────────────────────────────────────────────
   deploy:
     name: '🚀 Deploy to Chrome Web Store'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: [build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
     environment: production
-
     permissions:
       contents: write
 
     steps:
-      - name: Download build artifact
+      - name: Check Chrome Web Store publish credentials
+        id: cws-check
+        env:
+          HAS_EXT_ID: ${{ secrets.CWS_EXTENSION_ID != '' }}
+          HAS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID != '' }}
+          HAS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET != '' }}
+          HAS_REFRESH: ${{ secrets.CWS_REFRESH_TOKEN != '' }}
+        run: |
+          if [ "$HAS_EXT_ID" = "true" ] && [ "$HAS_CLIENT_ID" = "true" ] && [ "$HAS_CLIENT_SECRET" = "true" ] && [ "$HAS_REFRESH" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Chrome Web Store secrets not configured; skipping CWS publish & release creation cleanly."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download & verify build artifact integrity
+        if: steps.cws-check.outputs.enabled == 'true'
         uses: actions/download-artifact@v4
         with:
           name: extension-build-${{ github.sha }}
+          path: release-artifacts
+
+      - name: Verify SHA-256 artifact checksums
+        if: steps.cws-check.outputs.enabled == 'true'
+        run: |
+          cd release-artifacts
+          sha256sum -c SHA256SUMS.txt
 
       - name: Upload to Chrome Web Store
+        if: steps.cws-check.outputs.enabled == 'true'
         uses: mnao305/chrome-extension-upload@v5.0.0
         with:
-          file-path: nut04-extension-${{ github.sha }}.zip
+          file-path: release-artifacts/nut04-extension-${{ github.sha }}.zip
           extension-id: ${{ secrets.CWS_EXTENSION_ID }}
           client-id: ${{ secrets.CWS_CLIENT_ID }}
           client-secret: ${{ secrets.CWS_CLIENT_SECRET }}
           refresh-token: ${{ secrets.CWS_REFRESH_TOKEN }}
           publish: true
 
-      - name: Create Git tag for release
+      - name: Extract extension version & release tag
+        if: steps.cws-check.outputs.enabled == 'true'
+        env:
+          BUILD_SHA: ${{ github.sha }}
         run: |
-          VERSION=$(jq -r '.version' <(unzip -p nut04-extension-${{ github.sha }}.zip manifest.json))
-          TAG="v${VERSION}-$(date +%Y%m%d-%H%M%S)"
-          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
-          echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+          VERSION=$(unzip -p "release-artifacts/nut04-extension-${BUILD_SHA}.zip" manifest.json | jq -r '.version')
+          if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then
+            echo "::error::Could not extract version from manifest.json"
+            exit 1
+          fi
+          TAG="v${VERSION}-$(date -u +%Y%m%d-%H%M%S)"
+          {
+            echo "RELEASE_TAG=${TAG}"
+            echo "RELEASE_VERSION=${VERSION}"
+          } >> "$GITHUB_ENV"
 
-      - name: Push release tag
+      - name: Create GitHub Release & upload zip + SBOM + checksums
+        if: steps.cws-check.outputs.enabled == 'true'
         uses: actions/github-script@v7
         with:
           script: |
+            const fs = require('fs');
+            const path = require('path');
+            const dir = 'release-artifacts';
+            const zipName = `nut04-extension-${context.sha}.zip`;
+
             await github.rest.git.createRef({
               owner: context.repo.owner,
               repo: context.repo.repo,
               ref: `refs/tags/${process.env.RELEASE_TAG}`,
               sha: context.sha,
             });
-
-      - name: Create GitHub Release
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            const zipPath = `nut04-extension-${context.sha}.zip`;
 
             const release = await github.rest.repos.createRelease({
               owner: context.repo.owner,
@@ -266,68 +371,55 @@ jobs:
                 `## NutriScore Checkout Tool v${process.env.RELEASE_VERSION}`,
                 '',
                 `**Commit:** \`${context.sha.substring(0, 8)}\``,
-                `**Deployed to Chrome Web Store** ✅`,
+                `**Deployed to Chrome Web Store**`,
                 '',
-                '### Rollback',
-                'To rollback, download a previous release zip and manually upload via',
-                'the [Chrome Web Store Developer Dashboard](https://chrome.google.com/webstore/devconsole).',
+                'Includes SHA-256 checksums and CycloneDX SBOMs (`sbom-root.cdx.json`, `sbom-api.cdx.json`).',
               ].join('\n'),
               draft: false,
               prerelease: false,
             });
 
-            const data = fs.readFileSync(zipPath);
-            await github.rest.repos.uploadReleaseAsset({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              release_id: release.data.id,
-              name: zipPath,
-              data,
-            });
+            for (const assetName of [zipName, 'SHA256SUMS.txt', 'sbom-root.cdx.json', 'sbom-api.cdx.json']) {
+              const data = fs.readFileSync(path.join(dir, assetName));
+              await github.rest.repos.uploadReleaseAsset({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                release_id: release.data.id,
+                name: assetName,
+                data,
+              });
+            }
 
-  # ─────────────────────────────────────────────────────────────────────────
-  # Notification: Email on Deploy Failure (SendGrid)
-  # ─────────────────────────────────────────────────────────────────────────
+  # ───────────────────────────────────────────────────────────────────────────
+  # Notification: Kenya-hosted webhook alert on pipeline failure
+  # ───────────────────────────────────────────────────────────────────────────
   notify-failure:
     name: '📧 Notify on Failure'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [deploy]
+    needs: [lint-verify, security-gates, test, build, deploy]
     if: failure()
+    permissions: {}
 
     steps:
-      - name: Check if email secrets are configured
-        id: check-secrets
+      - name: Emit failure alert to Kenya webhook if configured
+        env:
+          WEBHOOK_URL: ${{ secrets.KE_ALERT_WEBHOOK_URL }}
+          COMMIT_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
         run: |
-          if [ -n "${{ secrets.SENDGRID_API_KEY }}" ] && [ -n "${{ secrets.ALERT_EMAIL_FROM }}" ] && [ -n "${{ secrets.ALERT_EMAIL_TO }}" ]; then
-            echo "configured=true" >> "$GITHUB_OUTPUT"
+          if [ -n "$WEBHOOK_URL" ]; then
+            PAYLOAD=$(jq -nc \
+              --arg service "nut04-ci-cd" \
+              --arg status "failed" \
+              --arg sha "$COMMIT_SHA" \
+              --arg ref "$REF_NAME" \
+              --arg run_id "$RUN_ID" \
+              '{service: $service, status: $status, sha: $sha, ref: $ref, run_id: $run_id}')
+            curl -fsS -X POST "$WEBHOOK_URL" \
+              -H 'Content-Type: application/json' \
+              -d "$PAYLOAD" || true
           else
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "SendGrid secrets (SENDGRID_API_KEY, ALERT_EMAIL_FROM, ALERT_EMAIL_TO) not configured. Skipping email notification."
+            echo "KE_ALERT_WEBHOOK_URL not configured; failure logged in GitHub Actions."
           fi
-
-      - name: Send failure email via SendGrid
-        if: steps.check-secrets.outputs.configured == 'true'
-        uses: dawidd6/action-send-mail@v3
-        with:
-          server_address: smtp.sendgrid.net
-          server_port: 587
-          username: apikey
-          password: ${{ secrets.SENDGRID_API_KEY }}
-          subject: '🔴 NUT-04 Deployment Failed — ${{ github.repository }}'
-          to: ${{ secrets.ALERT_EMAIL_TO }}
-          from: ${{ secrets.ALERT_EMAIL_FROM }}
-          content_type: text/html
-          body: |
-            <h2 style="color: #dc3545;">⚠️ Deployment Failed</h2>
-            <table style="border-collapse: collapse; font-family: sans-serif;">
-              <tr><td style="padding: 4px 12px; font-weight: bold;">Repository</td><td>${{ github.repository }}</td></tr>
-              <tr><td style="padding: 4px 12px; font-weight: bold;">Branch</td><td>${{ github.ref_name }}</td></tr>
-              <tr><td style="padding: 4px 12px; font-weight: bold;">Commit</td><td><code>${{ github.sha }}</code></td></tr>
-              <tr><td style="padding: 4px 12px; font-weight: bold;">Author</td><td>${{ github.actor }}</td></tr>
-              <tr><td style="padding: 4px 12px; font-weight: bold;">Workflow</td><td><a href="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}">View Run #${{ github.run_number }}</a></td></tr>
-              <tr><td style="padding: 4px 12px; font-weight: bold;">Timestamp</td><td>${{ github.event.head_commit.timestamp }}</td></tr>
-            </table>
-            <br/>
-            <p>The deployment to Chrome Web Store failed. Click the workflow link above to investigate.</p>
-            <p style="color: #6c757d; font-size: 12px;">— NUT-04 CI/CD Pipeline</p>

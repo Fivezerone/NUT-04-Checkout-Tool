@@ -1,4 +1,4 @@
-import * as React from 'react'
+import * as React from 'preact/compat';
 import { Check } from 'lucide-react'
 
 export interface CheckboxProps {
@@ -50,7 +50,7 @@ export function Checkbox({
           >
             {label}
           </label>
-          {description && <span className="text-[12px] text-muted mt-0.5">{description}</span>}
+          {description && <span className="text-[12px] text-muted-foreground mt-0.5">{description}</span>}
         </div>
       )}
     </div>

@@ -1,15 +1,38 @@
 (function() {
   try {
-    var stored = localStorage.getItem('nutriscore_theme_mode');
-    var isDark = stored === 'dark' || (!stored && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-    if (isDark) {
+    var surfaceMeta = document.querySelector('meta[name="ns-surface"]');
+    var surface = (surfaceMeta && surfaceMeta.getAttribute('content')) || 'shopper';
+    document.documentElement.setAttribute('data-surface', surface);
+
+    var mode = 'light';
+    var rawPrefs = localStorage.getItem('ns.prefs');
+    if (rawPrefs) {
+      var parsed = JSON.parse(rawPrefs);
+      if (parsed && (parsed.mode === 'light' || parsed.mode === 'dark' || parsed.mode === 'system')) {
+        mode = parsed.mode;
+      }
+    } else {
+      var legacyMode = localStorage.getItem('nutriscore_theme_mode');
+      if (legacyMode === 'light' || legacyMode === 'dark' || legacyMode === 'system') {
+        mode = legacyMode;
+      }
+    }
+
+    var resolved =
+      mode === 'system'
+        ? window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+          ? 'dark'
+          : 'light'
+        : mode;
+
+    document.documentElement.setAttribute('data-mode', resolved);
+    if (resolved === 'dark') {
       document.documentElement.classList.add('dark');
-      document.documentElement.setAttribute('data-mode', 'dark');
     } else {
       document.documentElement.classList.remove('dark');
-      document.documentElement.setAttribute('data-mode', 'light');
     }
-  } catch(e) {
-    console.debug('[ThemeInit] Error detecting theme:', e);
+  } catch (e) {
+    console.debug('[ThemeInit] Error applying initial theme:', e);
+    document.documentElement.setAttribute('data-mode', 'light');
   }
 })();

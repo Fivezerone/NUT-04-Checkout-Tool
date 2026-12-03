@@ -121,57 +121,50 @@ describe("F-06: capturedAt ordering — runtime simulation", () => {
 });
 
 // ---------------------------------------------------------------------------
-// F-09: atomic swap — static analysis of catalog-sync.js
+// F-09: atomic swap & staging verification — catalog-sync.js
 // ---------------------------------------------------------------------------
-describe("F-09: premium sync atomicity", () => {
-  it("does NOT call db.clear('premium_assessments') before pulling data", () => {
-    const premStart = csSrc.indexOf("needsPremiumSync");
+describe("F-09: catalog & premium staging verification atomicity", () => {
+  it("syncProducts pulls into catalog_staging and runs verifyStaging BEFORE applyStaging", () => {
+    const syncStart = csSrc.indexOf("async function syncProducts(");
+    expect(syncStart).toBeGreaterThan(-1);
+    const syncBlock = csSrc.slice(syncStart, syncStart + 1400);
+
+    const pullIdx = syncBlock.indexOf('pullUpdates(supabase, "catalog_products"');
+    const verifyIdx = syncBlock.indexOf("await verifyStaging(manifest, db)");
+    const applyIdx = syncBlock.indexOf("await applyStaging(db)");
+
+    expect(pullIdx).toBeGreaterThan(-1);
+    expect(verifyIdx).toBeGreaterThan(pullIdx);
+    expect(applyIdx).toBeGreaterThan(verifyIdx);
+  });
+
+  it("syncProducts clears catalog_staging on verification failure (fail-closed)", () => {
+    const syncStart = csSrc.indexOf("async function syncProducts(");
+    const syncBlock = csSrc.slice(syncStart, syncStart + 1400);
+    const catchIdx = syncBlock.indexOf("catch (err)");
+    const clearIdx = syncBlock.indexOf("discardTx.store.clear()", catchIdx);
+    expect(catchIdx).toBeGreaterThan(-1);
+    expect(clearIdx).toBeGreaterThan(catchIdx);
+  });
+
+  it("verifyPremiumStaging verifies per-row hashes and aggregate hash against manifest", () => {
+    const premStart = csSrc.indexOf("async function verifyPremiumStaging(");
     expect(premStart).toBeGreaterThan(-1);
-    const premBlock = csSrc.slice(premStart, premStart + 3500); // assessStore.clear at ~2797
-
-    const stagingClearIdx  = premBlock.indexOf('clear("premium_staging")');
-    // pullUpdates call targeting premium_staging (distinct from the clear call above it)
-    const pullTargetIdx    = premBlock.indexOf("catalog_premium");
-    const assessClearIdx   = premBlock.indexOf("assessStore.clear()");
-    const hashCheckIdx     = premBlock.indexOf("manifest.premium_hash");
-
-    expect(stagingClearIdx).toBeGreaterThan(-1);   // staging is cleared first
-    expect(pullTargetIdx).toBeGreaterThan(-1);      // pull goes into staging
-    expect(assessClearIdx).toBeGreaterThan(-1);     // live store cleared inside tx
-    expect(hashCheckIdx).toBeGreaterThan(-1);       // hash verified
-
-    // ORDER: staging clear → pull(catalog_premium) → hash check → assessments clear (swap)
-    expect(stagingClearIdx).toBeLessThan(pullTargetIdx);
-    expect(pullTargetIdx).toBeLessThan(hashCheckIdx);
-    expect(hashCheckIdx).toBeLessThan(assessClearIdx);
+    const premBlock = csSrc.slice(premStart, premStart + 2000);
+    expect(premBlock).toContain('transaction("premium_staging"');
+    expect(premBlock).toContain("manifest.premium_hash_v2");
+    expect(premBlock).toContain("manifest.premium_hash");
+    expect(premBlock).toContain("AGGREGATE_HASH_MISMATCH");
   });
 
-  it("uses premium_staging as the pull target (never pulls directly into premium_assessments)", () => {
-    // pullUpdates for premium must target "premium_staging", not "premium_assessments"
-    const pullCall = csSrc.match(/pullUpdates\([^)]+catalog_premium[^)]+\)/);
-    expect(pullCall).not.toBeNull();
-    expect(pullCall![0]).toContain("premium_staging");
-    expect(pullCall![0]).not.toContain("premium_assessments");
-  });
-
-  it("clears staging after a hash mismatch to avoid stale rows on next attempt", () => {
-    const premBlock = csSrc.slice(csSrc.indexOf("needsPremiumSync"), csSrc.indexOf("needsPremiumSync") + 2500);
-    const mismatchBlock = premBlock.slice(
-      premBlock.indexOf("manifest.premium_hash"),
-      premBlock.indexOf("manifest.premium_hash") + 400
-    );
-    expect(mismatchBlock).toContain('clear("premium_staging")');
-  });
-
-  it("verifies hash BEFORE touching premium_assessments (F-09 core invariant)", () => {
-    const premStart = csSrc.indexOf("needsPremiumSync");
-    const premBlock = csSrc.slice(premStart, premStart + 3500); // swapTx at ~2568
-    const hashIdx   = premBlock.indexOf("manifest.premium_hash");
-    const swapTxIdx = premBlock.indexOf("swapTx");
-    // Hash check must appear before the swap transaction
-    expect(hashIdx).toBeGreaterThan(-1);
-    expect(swapTxIdx).toBeGreaterThan(-1);
-    expect(hashIdx).toBeLessThan(swapTxIdx);
+  it("applyStaging preserves live stores and writes hashes before committing product stores", () => {
+    const applyStart = csSrc.indexOf("async function applyStaging(");
+    expect(applyStart).toBeGreaterThan(-1);
+    const applyBlock = csSrc.slice(applyStart, applyStart + 2600);
+    const hashTxIdx = applyBlock.indexOf('db.transaction("catalog_hashes"');
+    const prodTxIdx = applyBlock.indexOf("db.transaction(store");
+    expect(hashTxIdx).toBeGreaterThan(-1);
+    expect(prodTxIdx).toBeGreaterThan(hashTxIdx);
   });
 
   it("IDB schema v16 adds premium_staging store", () => {

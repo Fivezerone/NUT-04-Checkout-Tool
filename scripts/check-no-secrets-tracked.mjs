@@ -53,7 +53,12 @@ try {
   }
 
   const violatingFiles = lines.filter((line) => {
-    return /(^|\/)\.env($|\.)(?!example)/.test(line) || /^supabase\/\.temp\//.test(line)
+    return (
+      /(^|\/)\.env($|\.)(?!example)/.test(line) ||
+      /(^|\/)\.secrets\/(?!README\.md$)/.test(line) ||
+      /(^|\/)\.mock-credentials\.json$/.test(line) ||
+      /^supabase\/\.temp\//.test(line)
+    )
   })
 
   if (violatingFiles.length > 0) {

@@ -1,175 +1,160 @@
-# Technical Design Document (TDD): NutriScore Checkout Tool (Kenya)
+# NUT-04 — Nutri-Score Checkout Tool
+## Technical Design Document (TDD)
 
-## 1. System Overview
-
-**High-Level Summary:**
-The NutriScore Checkout Tool (Kenya) is a browser extension that intercepts grocery items on retailer websites (such as Naivas and Carrefour) to provide real-time nutritional grading and disease-specific dietary warnings. It evaluates product health risks locally, calculates a NutriScore grade, and suggests healthier alternatives directly within the shopper's e-commerce interface.
-
-**Tech Stack:**
-*   **Languages:** JavaScript (vanilla, `importScripts`-based for the service worker/content scripts/engines/adapters), TypeScript (application code for the popup and dashboard — `db.ts`, `domain.ts`, `nutriscore.ts`, `products.ts`, `analytics.ts`, not just build config), HTML, CSS.
-*   **Frameworks & Build Tools:** **React** (popup + dashboard) via Vite, TailwindCSS. The requirements spec's NFR-004 mandates Preact instead — this is a confirmed, unreconciled conflict (see System Architecture doc ADR-006), not a "React/Preact" either-or in practice. What ships today is React.
-*   **Storage:** IndexedDB (via the `idb` library, wrapped in `db.js`/`db.ts`) for local dataset storage, the shopping ledger, and a live scan-time price cache.
-*   **Architecture:** Chrome Extension Manifest V3 (Background Service Worker, per-retailer Content Scripts, Options Page, and Popup). No server-side component and no external network calls exist in the current build — see §2 and §3.
+> **Document Owner:** Lead Systems Architect & Core Engine Team, NUT-04  
+> **Status:** Approved — Production Baseline (v2.0)  
+> **Standards:** Diátaxis Architecture / Technical Design Document, IEEE 1016-2009  
+> **Related Docs:** [System Architecture](./02_System_Architecture_NUT-04.md) · [API Reference](./03_API_Reference_NUT-04.md) · [Android Architecture Plan](../../android/MOBILE_ARCHITECTURE_PLAN.md)
 
 ---
 
-## 2. Architecture Diagrams (Mermaid)
+## 1. System Overview & Technical Stack
 
-### System Context Diagram
-```mermaid
-graph TD
-    User([Shopper]) -->|Browses & Adds to Cart| Browser[Browser Extension<br/>NutriScore Checkout Tool]
-    Browser -->|Parses DOM & Injects Badges| Retailer[Retailer Website<br/>Naivas / Carrefour]
-    Browser -->|Queries Local DB| LocalDB[(IndexedDB<br/>NutriScore Datasets)]
-    Browser -->|Checks Settings| Options[Extension Dashboard<br/>Settings & User Profile]
-```
+The **NutriScore Kenya Digital Health Platform (`NUT-04`)** is a multi-platform digital health solution operating across digital e-commerce and physical retail environments.
 
-### Container Diagram
-```mermaid
-flowchart LR
-    subgraph PAGE["Retailer Page — Content-Script Context"]
-        direction TB
-        ADAPT["Retailer Adapter<br/><i>naivas.js / carrefour.js</i>"]
-        CS["Content Script<br/><i>content.js</i>"]
-        UI["Shared UI Renderer<br/><i>grade-colors.js + shared-ui.js</i>"]
-        ADAPT <--> CS
-        CS --> UI
-    end
+### 1.1 Technical Stack Summary
 
-    subgraph WORKER["Service Worker — background.js"]
-        direction TB
-        ORCH(["Orchestrator<br/><i>getProductInfo()</i>"])
-    end
-
-    subgraph ENGINES["Core Engine Modules"]
-        direction TB
-        FC["FoodClassifier"]
-        SE["ScoreEngine"]
-        DE["DiseaseEngine"]
-        AE["AlternativesEngine"]
-    end
-
-    DB[("IndexedDB v8<br/><i>via db.js</i>")]
-
-    CS <-->|"CHECK_PRODUCT_SCORE ⇄ result"| ORCH
-    ORCH --> FC
-    FC --> SE
-    FC --> DE
-    SE --> AE
-    ORCH <-->|read / write| DB
-    AE -.->|read candidates + live prices| DB
-```
-
-*Note: `FoodClassifier` gates the pipeline — if a product is SPF-excluded, `ScoreEngine` and `AlternativesEngine` are skipped entirely and a `LetterGrade: "UNKNOWN"` result is returned; only `DiseaseEngine` still runs. No Firebase/Firestore container exists in the current build — it was scaffolded early on and has since been fully removed (see System Architecture doc, ADR-004).*
+| Subsystem | Primary Languages | Frameworks & Libraries | Storage & Drivers | Key Responsibilities |
+| :--- | :--- | :--- | :--- | :--- |
+| **Chrome Extension** | TypeScript 5.8, JavaScript | Manifest V3, Preact 10, Tailwind CSS v4, W3C DTCG Tokens | IndexedDB (`idb` v8 wrapper `db.js`), `chrome.storage.local` | In-page DOM card discovery, Shadow DOM badge injection, client-side FSA-NPS grading. |
+| **Android Application** | Kotlin 2.0+ | Jetpack Compose, Material 3, Dagger Hilt 2.51, CameraX 1.3, Google ML Kit | SQLite via Room ORM 2.6+, Jetpack DataStore (Preferences) | In-store barcode scanning, Android Share Sheet receiver, multi-store basket optimizer. |
+| **Clinic Admin Dashboard** | TypeScript 5.8 | Preact 10, Vite 6, Tailwind CSS v4, Keycloak JS OIDC | NGINX 1.27 static distribution | Multi-tenant clinician management, patient dietary prescription, audit inspection. |
+| **API Microservice** | Node.js 22 LTS | Native Node HTTP, Server-Sent Events, Web Cryptography API | In-memory store + Postgres TCP client | Telemetry batch ingestion, consent register, BFF session store, SSE stream. |
+| **Relational Database** | SQL | PostgreSQL 16 (Bookworm), PostgREST 12.2.3, `dbmate` | Docker volume on host storage | Multi-tenant isolation, RLS policies, append-only WORM audit chain. |
+| **Ingress & Security** | Caddyfile script | Caddy 2.9.1 (Alpine Linux) | Automated TLS cache | Reverse proxy, path prefix stripping, TLS termination on port 8443. |
+| **Identity Authority** | Java (Quarkus) | Keycloak 26.2.5 | PostgreSQL `keycloak` database | OIDC + PKCE authentication, tenant management, RBAC role issuance. |
 
 ---
 
-## 3. Data Flow Analysis
+## 2. Core Engine Subsystem Design
 
-**Lifecycle of a Product Entity:**
-1.  **Input:** The `NutriScoreContentEngine` (via `MutationObserver` in `content.js`) detects a new product DOM element on the retailer page. It delegates to the `RetailerAdapter` to extract metadata like `product_name`, `url`, `retailer_product_id`, and `price`.
-2.  **Transmission:** The Content Script sends a message payload to the Background Service Worker (`background.js`) to evaluate the product.
-3.  **Lookup & Caching:** The Service Worker queries `NutriScoreDB` to check if the product is already cached. If not, it executes `resolveProductMatch` to find the corresponding dataset entry locally.
-4.  **Processing (Orchestration):** 
-    *   `FoodClassifier.classify()` categorizes the item (e.g., Beverage vs. General Food).
-    *   `DiseaseEngine.evaluate()` assesses the nutritional data against active disease warnings (Diabetes, Hypertension, etc.).
-    *   `ScoreEngine.score()` calculates the final FSA-NPS numeric score and letter grade.
-    *   `AlternativesEngine.getAlternatives()` finds healthier substitutes within the same category. It runs whenever the product isn't SPF-excluded — not only when the grade is poor — filtering candidates to a strictly better letter grade (or an equal A) and a price within ±30% (widened to ±50% if fewer than 3 results), using a live scan-time price cache rather than the static dataset's price field.
-5.  **Output & UI Injection:** The enriched product object is cached and returned to the Content Script, which utilizes the adapter and `shared-ui.js` to render the interactive badge (Grade and Disease Warnings) back into the DOM.
-
-### Level 1 Data Flow Diagram (DFD)
 ```mermaid
-flowchart TD
-    subgraph FE["Retailer Page Context"]
-        OBS(["DOM MutationObserver"])
-        EXT["Retailer Adapter<br/>extracts {id, name, price}"]
-        INJ["UI Injector<br/>renders badge + warnings"]
+flowchart TB
+    subgraph EngineKernel["Core Engine Kernel (:core:model & src/extension/engine)"]
+        FSA["FsaNpsCalculator<br/>Pure FSA-NPS 2023 Scorer"]
+        DISEASE["DiseaseEvaluator<br/>Chronic Condition Guardrails"]
+        CATALOG["CommercialCatalogue<br/>Fail-Closed Swap Evaluator"]
+        DPT_VERIFY["DptVerifier<br/>Ed25519 & Banding Validator"]
     end
 
-    subgraph BE["Service Worker Context"]
-        MATCH["NutriScoreDB Matcher<br/>resolveProductMatch()"]
-        CLASS["FoodClassifier"]
-        DISEASE["DiseaseEngine"]
-        SCORE["ScoreEngine"]
-        ALTS["AlternativesEngine"]
+    subgraph Adapters["Retailer Adapter Engine"]
+        REGISTRY["AdapterRegistry<br/>Static Adapter Map"]
+        SPEC_QM["specs/quickmart.json"]
+        SPEC_NV["specs/naivas.json"]
+        SPEC_CF["specs/carrefour.json"]
     end
 
-    DB[("IndexedDB<br/>datasets + price_cache")]
+    REGISTRY --> SPEC_QM
+    REGISTRY --> SPEC_NV
+    REGISTRY --> SPEC_CF
 
-    OBS --> EXT
-    EXT -->|CHECK_PRODUCT_SCORE| MATCH
-    MATCH -.->|reads product record| DB
-    MATCH --> CLASS
-    CLASS -->|"category + isExcluded"| DISEASE
-    CLASS -->|"category (skipped if excluded)"| SCORE
-    SCORE -->|grade + score| ALTS
-    ALTS -.->|reads candidates + live prices| DB
-    DISEASE --> INJ
-    ALTS --> INJ
+    Adapters -->|"Extracted NutrientVector"| EngineKernel
 ```
 
-**Correction from the prior revision of this diagram:** `DiseaseEngine` and `ScoreEngine` are independent, parallel branches off `FoodClassifier`'s output — `DiseaseEngine` does **not** feed into `ScoreEngine`, and disease warnings play no role in the score calculation. `AlternativesEngine` also performs its own read from `IndexedDB` (a full same-retailer product list plus cached live prices), which the prior diagram omitted entirely.
+### 2.1 Pure FSA-NPS 2023 Scoring Kernel (`fsa-nps.js` / `FsaNpsCalculator.kt`)
+The grading algorithm is implemented as a pure mathematical function with zero I/O and zero framework dependencies:
+1. **Canonical Input:** Accepts a `NutrientVector` containing energy (kJ or kcal $\times 4.184$), sugars (g), saturated fat (g), effective sodium (mg), fibre (g), and protein (g) per 100g/ml.
+2. **Category Variants:** Evaluates five specialized category calculations:
+   - `GENERAL_FOOD`: Standard solid foods.
+   - `BEVERAGE`: Liquid beverages with adjusted energy and sugar thresholds.
+   - `ADDED_FAT`: Vegetable oils and cooking fats.
+   - `CHEESE`: Specialized protein capping exemptions.
+   - `RED_MEAT`: Protein limitation rules strictly capped.
+3. **Protein Boundary Rule:** In `GENERAL_FOOD`, if negative component points exceed 11 points, protein points are excluded from the positive score unless the product is classified under `CHEESE`.
+
+### 2.2 Disease Risk Evaluator (`health-modes.js` / `DiseaseEvaluator.kt`)
+Evaluates products against active clinical health focuses:
+- **Diabetes:** Sugars $>22.5\text{g}$, carbohydrates $>60\text{g}$, energy $>400\text{kcal}$.
+- **Hypertension:** Sodium $>600\text{mg}$ (or salt $>1.5\text{g}$), saturated fat $>5\text{g}$.
+- **Kidney Disease:** Sodium $>600\text{mg}$, potassium $>200\text{mg}$, protein $>15\text{g}$.
+- **Obesity:** Energy $>400\text{kcal}$, sugars $>22.5\text{g}$, saturated fat $>5\text{g}$.
+
+### 2.3 Fail-Closed Commercial Catalogue Filter (`src/shared/commercial-catalogue.ts`)
+In compliance with **Prime Rule 4**:
+- **Review State Guard:** A candidate product swap is **strictly rejected** unless its review state is verified (`review_state >= VERIFIED`).
+- **Completeness Guard:** Constrained nutrients must be present in the candidate's profile. Missing or null values are never considered conforming.
 
 ---
 
-## 4. Component Deep Dive
+## 3. Cryptographic Design: Dietary Profile Tokens (DPT)
 
-### Background Service Worker (`background.js`)
-*   **Responsibility:** Acts as the central orchestrator (Component Architecture v2.0). It handles all heavy lifting, enforces business logic, coordinates the various analysis engines, and manages communication with the databases and content scripts.
-*   **Key Functions:**
-    1.  `initializeDatabases()`: Bootstraps the IndexedDB environment via `NutriScoreDB` and imports static datasets if they are not already populated.
-    2.  `getProductInfo(payload, retailerCode)`: The primary orchestration function. It takes raw product payloads, fetches matched records from the DB, routes them through the classifiers and engines, and returns the final computed score and alternatives.
-    3.  `Message Listeners`: Listens for `chrome.runtime.onMessage` events, routing on `message.action`: `CHECK_PRODUCT_SCORE` (score a product), `LOG_CART_ADD`, `SYNC_CART_STATE`, `REMOVE_CART_ITEM`, `CART_CLEARED`, and `ORDER_PLACED` (cart/ledger lifecycle events from the frontend).
+Implemented in `src/shared/dpt.ts` and `src/shared/dpop.ts` (`ADR-010`).
 
-### NutriScore Content Engine (`content.js`)
-*   **Responsibility:** The client-facing extension layer. It observes DOM mutations (debounced by 300ms to maintain performance), extracts product data using retailer-specific adapters, relays requests to the background worker, and handles UI interactions (flyouts, cart clicks) without containing any core business logic.
-*   **Key Functions:**
-    1.  `init()`: Sets up document-level click listeners for cart interactions, handles flyout UI state, and prepares the MutationObserver.
-    2.  `scanAndInject()`: Triggered by the MutationObserver. It scans the DOM for unprocessed product cards and delegates to the adapter for data extraction and eventual UI injection.
-    3.  `syncCart()`: Monitors the user's shopping cart state and relays lifecycle events (`LOG_CART_ADD`, `REMOVE_CART_ITEM`, `CART_CLEARED`) to the background worker.
-
-### Sequence Diagram: Product Evaluation
 ```mermaid
 sequenceDiagram
-    autonumber
-    actor User
-    participant Page as Retailer DOM
-    participant CS as Content Script (content.js)
-    participant Adapter as Retailer Adapter (naivas.js)
-    participant SW as Service Worker (background.js)
-    participant DB as NutriScoreDB (db.js)
-    participant Engines as Analysis Engines
+    participant Clinician as Clinician (CAD Web)
+    participant Server as CAD Backend (API)
+    participant Client as Client App (Chrome / Android)
+    participant Engine as Commercial Filter
 
-    User->>Page: Scrolls to new products on page
-    Page->>CS: MutationObserver triggered (addedNodes)
-    CS->>Adapter: detectProducts()
-    Adapter-->>CS: [{ product_name, retailer_product_id, price, domElement }]
-    CS->>SW: sendMessage(action: "CHECK_PRODUCT_SCORE")
-
-    SW->>DB: getCachedProduct(cacheKey)
-    alt Product is cached
-        DB-->>SW: cached result
-    else Not cached
-        SW->>DB: resolveProductMatch(retailer, id, url, name)
-        DB-->>SW: Matched Product (Nutrition, Identity)
-        SW->>Engines: FoodClassifier.classify()
-        Engines-->>SW: { isExcluded, fsaCategory }
-        SW->>Engines: DiseaseEngine.evaluate()
-        Engines-->>SW: disease warnings
-        opt Product not excluded
-            SW->>Engines: ScoreEngine.score()
-            Engines-->>SW: grade, numeric score
-            SW->>DB: getAllProducts(retailer)
-            DB-->>SW: same-retailer candidates + cached prices
-            SW->>Engines: AlternativesEngine.getAlternatives()
-            Engines-->>SW: ranked alternatives
-        end
-        SW->>DB: saveProduct(cacheKey, result)
-    end
-
-    SW-->>CS: { status: "SUCCESS", data: result }
-    CS->>Adapter: injectBadge(card, result, price)
-    Adapter->>Page: Renders NutriScore Badge & Warnings
+    Clinician->>Server: Selects numerical thresholds (e.g. sodium <= 600mg)
+    Server->>Server: Bands values upward to discrete tiers (BANDS)
+    Server->>Server: Assembles DPT payload (Zero diagnosis strings)
+    Server->>Server: Signs payload with Ed25519 private key
+    Server-->>Clinician: Displays DPT QR Code
+    Client->>Clinician: Scans DPT QR Code
+    Client->>Client: Verifies Ed25519 signature & DPoP proof
+    Client->>Engine: Evaluates candidate SKU against banded constraints
+    Engine-->>Client: Returns conforming swap candidates
 ```
 
-**Corrections from the prior revision:** the message action is `CHECK_PRODUCT_SCORE`, not `GET_PRODUCT_INFO` — no `GET_PRODUCT_INFO` action exists anywhere in the source. The adapter's real entry point is the bulk `detectProducts()` scan (content.js calls it once per mutation batch and iterates the results), not a per-node `extractProduct(node)` method. `ScoreEngine` and `AlternativesEngine` only run when the product is not SPF-excluded, and `AlternativesEngine` requires its own `getAllProducts()` round trip to `IndexedDB` — both omitted from the prior version of this diagram.
+### 3.1 Privacy Invariants
+1. **Zero Medical Diagnoses:** Network tokens contain **no medical condition strings** (`/diabetes/i`, `/hypertension/i`, `/renal/i`).
+2. **Dimension Allowlist:** Tokens permit only the 6 coarse allowlisted dimensions (`ALLOWLISTED_KEYS`). Sensitive renal dimensions (`protein`, `potassium`, `phosphorus`) are kept strictly on-device (`DEVICE_ONLY_KEYS`).
+3. **Discrete Step-Up Banding:** Continuous thresholds are rounded upward to standardized discrete tiers (`BANDS`), preventing attribute inference attacks.
+
+---
+
+## 4. Tamper-Evident WORM Audit Ledger Design
+
+Implemented in `db/migrations/0001_baseline.sql` and `services/api/src/audit/verifier.mjs` (`ADR-012`).
+
+### 4.1 Cryptographic Hash Chaining
+Every write to `audit.audit_entry` calculates a cryptographic SHA-256 hash chaining the current row with the previous row:
+$$\text{RowHash}_n = \text{SHA-256}(\text{RowHash}_{n-1} \mathbin{\Vert} \text{TenantID} \mathbin{\Vert} \text{ActorID} \mathbin{\Vert} \text{Action} \mathbin{\Vert} \text{Payload} \mathbin{\Vert} \text{Timestamp})$$
+
+### 4.2 Immutability Guarantees
+- Multi-tenant application roles are created with `NOLOGIN NOBYPASSRLS`.
+- PostgreSQL triggers block any `UPDATE`, `DELETE`, or `TRUNCATE` operations against `audit.audit_entry`.
+- Periodic audit roots are anchored in `audit.audit_roots` for external verification via `.\bin\nut.ps1 verify:audit`.
+
+---
+
+## 5. Android Mobile Architecture & Offline Storage
+
+Detailed specification in `android/MOBILE_ARCHITECTURE_PLAN.md`.
+
+```mermaid
+flowchart TD
+    subgraph UI["UI & Feature Layer (Jetpack Compose)"]
+        ScannerView["BarcodeScannerScreen (CameraX Viewfinder)"]
+        ShareView["ShareReceiverActivity (Modal Bottom Sheet)"]
+        CartView["CartScreen (Smart Basket Hub)"]
+        SearchView["SearchScreen (Omni-Search)"]
+    end
+
+    subgraph Domain["Domain Layer (:core:model)"]
+        FSA_KOTLIN["FsaNpsCalculator"]
+        DISEASE_KOTLIN["DiseaseEvaluator"]
+    end
+
+    subgraph Data["Data & Persistence Layer"]
+        ROOM_DB[("Room ORM SQLite<br/>(CartItemEntity, ProductCacheEntity)")]
+        DATASTORE["Jetpack DataStore<br/>(Health Modes, Auth Tokens)"]
+        WORKER["WorkManager Jobs<br/>(90-Day Retention, Catalog Delta Sync)"]
+    end
+
+    ScannerView --> FSA_KOTLIN
+    ShareView --> FSA_KOTLIN
+    CartView --> FSA_KOTLIN
+    SearchView --> ROOM_DB
+
+    FSA_KOTLIN --> ROOM_DB
+    DISEASE_KOTLIN --> ROOM_DB
+    WORKER --> ROOM_DB
+```
+
+### 5.1 Offline Room Database Topology
+- **`CartItemEntity`:** Composite primary key `[retailer, product_id]`, storing quantity, price snapshot, and grade snapshot.
+- **`ProductCacheEntity`:** Embedded offline SKU index with secondary index on `ean_13` for instant physical barcode lookup.
+- **90-Day Retention Enforcement (`ADR-005`):** Android `WorkManager` runs a daily scheduled worker executing `DELETE FROM cart_items WHERE added_at < :ninetyDaysCutoff`.

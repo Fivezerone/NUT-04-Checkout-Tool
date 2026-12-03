@@ -198,20 +198,25 @@ export class RetailerAdapter {
     let gtin = null
     let sku = null
 
-    // Tier 1: Microdata check (itemprop)
-    const microName = card.querySelector?.('[itemprop="name"]')?.textContent?.trim()
-    if (microName) {
-      name = microName
-      nameSource = 'microdata'
-    }
-
-    const microPrice = card.querySelector?.('[itemprop="price"]')?.getAttribute?.('content') ||
-      card.querySelector?.('[itemprop="price"]')?.textContent
-    if (microPrice) {
-      const parsed = parsePriceText(microPrice)
-      if (parsed !== null) {
-        price = parsed
-        priceSource = 'microdata'
+    // Tier 1: schema.org JSON-LD Product (gtin13, sku, name, brand, offers) — Spec §1.3
+    const jsonLdNodes = card.ownerDocument ? extractJsonLdProducts(card.ownerDocument) : []
+    if (jsonLdNodes.length === 1) {
+      const ld = jsonLdNodes[0]
+      if (ld.name && !name) {
+        name = ld.name
+        nameSource = 'jsonld'
+      }
+      if (ld.gtin && !gtin) gtin = ld.gtin
+      if (ld.sku && !sku) {
+        sku = ld.sku
+        if (!id) {
+          id = ld.sku
+          idSource = 'jsonld'
+        }
+      }
+      if (ld.price !== null && price === null) {
+        price = ld.price
+        priceSource = 'jsonld'
       }
     }
 
@@ -252,15 +257,35 @@ export class RetailerAdapter {
     }
 
     // Direct data attribute fallbacks for SKU and GTIN
-    sku = card.getAttribute?.('data-sku') || card.querySelector?.('[data-sku]')?.getAttribute?.('data-sku') || null
-    gtin = card.getAttribute?.('data-gtin') || card.querySelector?.('[data-gtin]')?.getAttribute?.('data-gtin') || null
+    sku = sku || card.getAttribute?.('data-sku') || card.querySelector?.('[data-sku]')?.getAttribute?.('data-sku') || null
+    gtin = gtin || card.getAttribute?.('data-gtin') || card.querySelector?.('[data-gtin]')?.getAttribute?.('data-gtin') || null
 
     if (!id && sku) {
       id = sku
       idSource = 'data-sku'
     }
 
-    // Tier 3: Ranked visible text selectors for Name
+    // Tier 3: Microdata check (itemprop)
+    const microName = !name ? card.querySelector?.('[itemprop="name"]')?.textContent?.trim() : null
+    if (microName) {
+      name = microName
+      nameSource = 'microdata'
+    }
+
+    const microPrice =
+      price === null
+        ? card.querySelector?.('[itemprop="price"]')?.getAttribute?.('content') ||
+          card.querySelector?.('[itemprop="price"]')?.textContent
+        : null
+    if (microPrice) {
+      const parsed = parsePriceText(microPrice)
+      if (parsed !== null) {
+        price = parsed
+        priceSource = 'microdata'
+      }
+    }
+
+    // Tier 4: Ranked visible text selectors for Name
     if (!name && Array.isArray(this.spec.name)) {
       for (const sel of this.spec.name) {
         try {

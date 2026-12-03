@@ -1,7 +1,7 @@
 // src/ui/src/app/components/ui/KpiCard.tsx
 // NUT-04 Dashboard Metric Cards (§4.1 / §4.10)
 
-import React from 'react';
+import * as React from 'preact/compat';
 import { ArrowUpRight, ArrowDownRight, Minus } from 'lucide-react';
 
 export interface KpiCardProps {

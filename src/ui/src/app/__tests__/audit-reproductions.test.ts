@@ -44,23 +44,28 @@ describe('Appendix A: Pre-Fix Audit Reproductions', () => {
     expect(combinedCss).toMatch(/\.border-control\b|\.border-border-control\b/)
   })
 
-  // A2: Cascade (F-06) - CLOSED in Phase 1
-  it('A2: no custom property is declared twice in :root with conflicting values and legacy tokens.css is removed', () => {
-    const legacyPath = resolve(ROOT, 'src/ui/src/styles/tokens.css')
-    expect(existsSync(legacyPath)).toBe(false)
+  // A2: Cascade (F-06) - DTCG tokens without legacy overrides
+  it('A2: no custom property is declared twice in :root with conflicting values and legacy tokens.css/theme.css are removed', () => {
+    expect(existsSync(resolve(ROOT, 'src/ui/src/styles/tokens.css'))).toBe(false)
+    expect(existsSync(resolve(ROOT, 'src/ui/src/styles/theme.css'))).toBe(false)
+    expect(existsSync(resolve(ROOT, 'src/ui/src/styles/tokens.generated.css'))).toBe(true)
+    expect(existsSync(resolve(ROOT, 'src/ui/src/styles/tokens.theme.css'))).toBe(true)
 
-    const themeCss = readFileSync(resolve(ROOT, 'src/ui/src/styles/theme.css'), 'utf8')
-    // theme.css no longer sets --input: transparent
-    expect(themeCss).not.toMatch(/--input:\s*transparent/)
+    const genCss = readFileSync(resolve(ROOT, 'src/ui/src/styles/tokens.generated.css'), 'utf8')
+    const themeCss = readFileSync(resolve(ROOT, 'src/ui/src/styles/tokens.theme.css'), 'utf8')
+    expect(genCss).not.toMatch(/--input:\s*transparent/)
+    expect(themeCss).toContain('@theme inline')
   })
 
-  // A3: MFA (F-02) - CLOSED in Phase 2
-  it('A3: CAD MFA rejects arbitrary six-digit inputs and does not trust client sessionStorage', () => {
+  // A3: MFA (F-02) - Server verification required
+  it('A3: CAD MFA requires server /v1/auth/mfa/verify approval and never trusts client sessionStorage', () => {
     const authContextSrc = readFileSync(resolve(ROOT, 'src/ui/src/cad/context/AuthContext.tsx'), 'utf8')
 
-    // Post-fix code derives MFA strictly from server tokens without trusting sessionStorage
+    // Post-fix code derives MFA strictly from server tokens/endpoint without trusting sessionStorage
     expect(authContextSrc).not.toMatch(/sessionStorage\.setItem\(['"]cad_mfa_verified['"]/)
-    expect(authContextSrc).not.toMatch(/^\s*setMfaVerified\(true\)/m)
+    expect(authContextSrc).not.toMatch(/sessionStorage\.getItem\(['"]cad_mfa_verified['"]/)
+    expect(authContextSrc).toContain('/v1/auth/mfa/verify')
+    expect(authContextSrc).toContain('if (!resData?.mfaVerified)')
     expect(authContextSrc).not.toMatch(/defaultClaims[\s\S]*role:\s*['"]patient['"]/)
   })
 

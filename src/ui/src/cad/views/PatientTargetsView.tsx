@@ -1,23 +1,37 @@
 // src/ui/src/cad/views/PatientTargetsView.tsx
-// Clinician Nutrient Target Prescription & Bundle Management
-// Reference: Reports/Plans/CAD_IMPLEMENTATION_PLAN.md (§8.1, §8.2, §8.3)
+// Clinician Nutrient Target Prescription & Server-Signed Bundle Management
+// References: F-05, D-11 (zero client Math.random(), explicit error/retry states)
 
-import React, { useState, useRef, useEffect } from 'react'
+import * as React from 'preact/compat'
+import { useState, useRef, useEffect, useCallback } from 'preact/hooks'
 import { useCadAuth } from '../context/AuthContext'
 import type { NutrientTarget } from '../types'
-import { Plus, CheckCircle, X } from 'lucide-react'
+import { Plus, CheckCircle, X, AlertTriangle, RefreshCw } from 'lucide-react'
 import { PageHeader } from '../components/Primitives'
 import { DataTable } from '../../app/components/ui/DataTable'
 import { Badge } from '../../app/components/ui/Badge'
 import { Button } from '../../app/components/ui/Button'
 import { Input } from '../../app/components/ui/Input'
 import { Select } from '../../app/components/ui/Select'
+import { cadApi } from '../api/cad-api'
+
+const COMPARATOR_SYMBOL: Record<NutrientTarget['comparator'], string> = {
+  lte: '≤',
+  lt: '<',
+  gte: '≥',
+  gt: '>',
+  between: '↔',
+}
 
 export const PatientTargetsView: React.FC = () => {
   const { claims, activeTenant } = useCadAuth()
-  const isWritingClinician = claims.role === 'writing_clinician' || claims.role === 'super_admin'
+  const isWritingClinician = claims.role === 'writing_clinician'
 
   const [targets, setTargets] = useState<NutrientTarget[]>([])
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [submitting, setSubmitting] = useState(false)
   const [showModal, setShowModal] = useState(false)
   const dialogRef = useRef<HTMLDialogElement>(null)
 
@@ -29,62 +43,71 @@ export const PatientTargetsView: React.FC = () => {
   const [severity, setSeverity] = useState<'info' | 'caution' | 'critical'>('critical')
   const [reason, setReason] = useState('')
 
+  const loadTargets = useCallback(async () => {
+    setLoading(true)
+    setLoadError(null)
+    try {
+      const data = await cadApi.getTargets()
+      setTargets(data)
+    } catch (err: any) {
+      setTargets([])
+      setLoadError(err?.message || 'Unable to load prescribed clinical targets.')
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    loadTargets()
+  }, [loadTargets, claims.tenantId])
+
   useEffect(() => {
     const dialog = dialogRef.current
     if (!dialog) return
     if (showModal) {
-      if (!dialog.open) {
-        dialog.showModal()
-      }
-    } else {
-      if (dialog.open) {
-        dialog.close()
-      }
+      if (!dialog.open) dialog.showModal()
+    } else if (dialog.open) {
+      dialog.close()
     }
   }, [showModal])
 
-  const handleCreateTarget = (e: React.FormEvent) => {
+  const handleCreateTarget = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!reason || !patientRef) return
+    if (!reason || !patientRef || submitting) return
 
-    const isRenalOrPaediatric = nutrientCode === 'PotassiumMG' || nutrientCode === 'PhosphorusMG'
-    const newTarget: NutrientTarget = {
-      target_id: 'tgt-' + Math.random().toString(36).slice(2, 9),
-      tenant_id: claims.tenantId,
-      version: 1,
-      scope: 'patient',
-      subject_ref: patientRef,
-      nutrient_code: nutrientCode,
-      unit,
-      basis: 'per_day',
-      comparator,
-      value: Number(value),
-      severity,
-      valid_from: new Date().toISOString().slice(0, 10),
-      status: isRenalOrPaediatric ? 'pending_cosign' : 'active',
-      set_by: claims.userId || 'clinician',
-      reason,
-      created_at: new Date().toISOString(),
+    setSubmitting(true)
+    setActionError(null)
+    try {
+      const created = await cadApi.createTarget({
+        scope: 'patient',
+        subject_ref: patientRef.trim(),
+        nutrient_code: nutrientCode,
+        unit,
+        basis: 'per_day',
+        comparator,
+        value: Number(value),
+        severity,
+        reason: reason.trim(),
+      })
+      setTargets((prev) => [created, ...prev])
+      setShowModal(false)
+      setPatientRef('')
+      setReason('')
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to prescribe clinical target.')
+    } finally {
+      setSubmitting(false)
     }
-
-    setTargets([newTarget, ...targets])
-    setShowModal(false)
-    setPatientRef('')
-    setReason('')
   }
 
-  const handleCosign = (targetId: string) => {
-    setTargets((prev) =>
-      prev.map((t) =>
-        t.target_id === targetId
-          ? {
-              ...t,
-              status: 'active',
-              cosigned_by: claims.userId || 'clinician',
-            }
-          : t,
-      ),
-    )
+  const handleCosign = async (targetId: string) => {
+    setActionError(null)
+    try {
+      const updated = await cadApi.cosignTarget(targetId)
+      setTargets((prev) => prev.map((t) => (t.target_id === targetId ? updated : t)))
+    } catch (err: any) {
+      setActionError(err?.message || 'Dual clinician co-sign failed.')
+    }
   }
 
   return (
@@ -99,16 +122,39 @@ export const PatientTargetsView: React.FC = () => {
           </>
         }
         actions={
-          isWritingClinician ? (
-            <Button variant="primary" onClick={() => setShowModal(true)}>
-              <Plus size={17} /> Prescribe target
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" onClick={loadTargets}>
+              <RefreshCw size={15} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
+              Refresh
             </Button>
-          ) : undefined
+            {isWritingClinician && (
+              <Button variant="primary" onClick={() => setShowModal(true)}>
+                <Plus size={17} aria-hidden="true" /> Prescribe target
+              </Button>
+            )}
+          </div>
         }
       />
 
-      {/* Targets DataTable: No truncation, Reason placed second */}
+      {(loadError || actionError) && (
+        <div
+          role="alert"
+          className="rounded-2xl border border-status-critical/30 bg-status-critical-subtle p-4 flex items-center justify-between gap-3 text-[12px] text-status-critical font-medium"
+        >
+          <span className="inline-flex items-center gap-2">
+            <AlertTriangle size={16} aria-hidden="true" />
+            {actionError || loadError}
+          </span>
+          {loadError && (
+            <Button size="sm" variant="secondary" onClick={loadTargets}>
+              Retry
+            </Button>
+          )}
+        </div>
+      )}
+
       <DataTable<NutrientTarget>
+        isLoading={loading}
         columns={[
           {
             id: 'subject_ref',
@@ -134,8 +180,8 @@ export const PatientTargetsView: React.FC = () => {
             cell: (_v, r) => (
               <div className="flex items-center gap-1.5 font-semibold text-strong">
                 <span>{r.nutrient_code.replace('MG', '').replace('G', '')}</span>
-                <span className="font-mono text-muted">
-                  {r.comparator === 'lte' ? '≤' : r.comparator === 'lt' ? '<' : '≥'}
+                <span className="font-mono text-muted-foreground">
+                  {COMPARATOR_SYMBOL[r.comparator] || r.comparator}
                 </span>
                 <span>
                   {r.value} {r.unit}/day
@@ -179,7 +225,7 @@ export const PatientTargetsView: React.FC = () => {
             cell: (id, r) =>
               r.status === 'pending_cosign' && isWritingClinician ? (
                 <Button size="sm" variant="secondary" onClick={() => handleCosign(id)}>
-                  <CheckCircle size={14} /> Cosign
+                  <CheckCircle size={14} aria-hidden="true" /> Cosign
                 </Button>
               ) : null,
             priority: 1,
@@ -195,7 +241,6 @@ export const PatientTargetsView: React.FC = () => {
         caption="Active clinical nutrient prescription rules"
       />
 
-      {/* Native <dialog> Modal with showModal() */}
       <dialog
         ref={dialogRef}
         onClose={() => setShowModal(false)}
@@ -207,9 +252,9 @@ export const PatientTargetsView: React.FC = () => {
             type="button"
             onClick={() => setShowModal(false)}
             aria-label="Close dialog"
-            className="p-1 rounded-lg text-muted hover:text-strong hover:bg-surface-raised cursor-pointer"
+            className="p-1 rounded-lg text-muted-foreground hover:text-strong hover:bg-surface-raised cursor-pointer"
           >
-            <X size={18} />
+            <X size={18} aria-hidden="true" />
           </button>
         </div>
 
@@ -217,9 +262,9 @@ export const PatientTargetsView: React.FC = () => {
           <Input
             label="Patient identifier ref"
             required
-            placeholder="patient-test-01"
+            placeholder="patient-ref"
             value={patientRef}
-            onChange={(e) => setPatientRef(e.target.value)}
+            onChange={(e) => setPatientRef(e.currentTarget.value)}
           />
 
           <div className="grid grid-cols-2 gap-3">
@@ -227,12 +272,13 @@ export const PatientTargetsView: React.FC = () => {
               label="Nutrient"
               value={nutrientCode}
               onChange={(e) => {
-                setNutrientCode(e.target.value)
-                if (e.target.value === 'SodiumMG' || e.target.value === 'PotassiumMG') {
-                  setUnit('mg')
-                } else {
-                  setUnit('g')
-                }
+                const nextCode = e.currentTarget.value
+                setNutrientCode(nextCode)
+                setUnit(
+                  nextCode === 'SodiumMG' || nextCode === 'PotassiumMG' || nextCode === 'PhosphorusMG'
+                    ? 'mg'
+                    : 'g',
+                )
               }}
             >
               <option value="SodiumMG">Sodium (mg)</option>
@@ -244,11 +290,12 @@ export const PatientTargetsView: React.FC = () => {
             </Select>
 
             <div className="flex flex-col gap-1">
-              <label className="text-[12px] font-medium text-strong">Comparator & Limit</label>
+              <span className="text-[12px] font-medium text-strong">Comparator &amp; Limit</span>
               <div className="flex gap-2">
                 <select
+                  aria-label="Comparator"
                   value={comparator}
-                  onChange={(e) => setComparator(e.target.value as any)}
+                  onChange={(e) => setComparator(e.currentTarget.value as any)}
                   className="h-10 px-2.5 bg-surface text-foreground text-[12px] rounded-xl border border-border-control outline-none focus-visible:ring-2 focus-visible:ring-focus"
                 >
                   <option value="lte">≤</option>
@@ -256,10 +303,11 @@ export const PatientTargetsView: React.FC = () => {
                   <option value="gte">≥</option>
                 </select>
                 <input
+                  aria-label="Target numeric limit"
                   type="number"
                   required
                   value={value}
-                  onChange={(e) => setValue(Number(e.target.value))}
+                  onChange={(e) => setValue(Number(e.currentTarget.value))}
                   className="h-10 px-3 bg-surface text-foreground font-bold text-[12px] rounded-xl border border-border-control outline-none focus-visible:ring-2 focus-visible:ring-focus w-full"
                 />
               </div>
@@ -269,7 +317,7 @@ export const PatientTargetsView: React.FC = () => {
           <Select
             label="Severity"
             value={severity}
-            onChange={(e) => setSeverity(e.target.value as any)}
+            onChange={(e) => setSeverity(e.currentTarget.value as any)}
           >
             <option value="critical">Critical (Breach triggers emergency alert)</option>
             <option value="caution">Caution (Warning on high concentration)</option>
@@ -277,15 +325,16 @@ export const PatientTargetsView: React.FC = () => {
           </Select>
 
           <div className="flex flex-col gap-1">
-            <label className="text-[12px] font-medium text-strong">
-              Clinical rationale & evidence reference
+            <label htmlFor="patient-target-reason" className="text-[12px] font-medium text-strong">
+              Clinical rationale &amp; evidence reference
             </label>
             <textarea
+              id="patient-target-reason"
               required
               rows={3}
-              placeholder="Clinical indication (e.g. KDIGO 2024 Guidelines, Stage 3 CKD management)..."
+              placeholder="Clinical indication and guideline reference..."
               value={reason}
-              onChange={(e) => setReason(e.target.value)}
+              onChange={(e) => setReason(e.currentTarget.value)}
               className="p-3 bg-surface text-foreground text-[12px] rounded-xl border border-border-control outline-none focus-visible:ring-2 focus-visible:ring-focus leading-relaxed"
             />
           </div>
@@ -294,8 +343,8 @@ export const PatientTargetsView: React.FC = () => {
             <Button type="button" variant="secondary" onClick={() => setShowModal(false)}>
               Cancel
             </Button>
-            <Button type="submit" variant="primary">
-              Publish Target
+            <Button type="submit" variant="primary" disabled={submitting}>
+              {submitting ? 'Publishing...' : 'Publish Target'}
             </Button>
           </div>
         </form>
@@ -303,3 +352,4 @@ export const PatientTargetsView: React.FC = () => {
     </div>
   )
 }
+export default PatientTargetsView

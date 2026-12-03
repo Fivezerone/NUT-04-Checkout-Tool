@@ -113,8 +113,12 @@ describe('WP-19: Phase 2 Harnesses, Fire Drills & Runbooks Suite', () => {
 
   describe('7. Operational Runbooks Alignment', () => {
     const root = process.cwd()
-    const rollbackPath = resolve(root, 'docs/operations/rollback-procedures.md')
-    const envRunbookPath = resolve(root, 'docs/operations/environment-runbook.md')
+    const resolveDocsPath = (rel: string): string => {
+      const lower = resolve(root, rel)
+      return existsSync(lower) ? lower : resolve(root, rel.replace(/^docs\//, 'Docs/'))
+    }
+    const rollbackPath = resolveDocsPath('docs/operations/rollback-procedures.md')
+    const envRunbookPath = resolveDocsPath('docs/operations/environment-runbook.md')
 
     it('confirms rollback-procedures.md contains SEV1-3 classification and Canary rollback protocols', () => {
       expect(existsSync(rollbackPath)).toBe(true)

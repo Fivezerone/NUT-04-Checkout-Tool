@@ -13,7 +13,7 @@
  * - Zero patient PII logged or stored.
  */
 
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'preact/hooks';
 import { isCadFlagEnabled } from '../flags'
 
 export interface StreamEvent {

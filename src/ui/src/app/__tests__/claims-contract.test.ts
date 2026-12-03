@@ -75,12 +75,24 @@ describe('canonical claims contract', () => {
 })
 
 describe('auth provider seam', () => {
-  it('keeps the OIDC PKCE implementation inert before the Stage B cutover', async () => {
+  it('blocks direct password grant and enforces OIDC PKCE S256 authorization flow', async () => {
     const provider = new OidcCodePkceProvider()
     await expect(provider.currentClaims()).resolves.toBeNull()
     await expect(
-      provider.signInWithClinicCredentials({ email: 'patient@clinic.test', password: 'password' }),
-    ).rejects.toThrow('not yet configured')
+      provider.signInWithClinicCredentials({ email: 'patient@example.test', password: 'password' }),
+    ).rejects.toThrow('Direct password grant is disabled')
+
+    const authUrl = await provider.buildAuthorizeUrl({
+      issuerUrl: 'https://auth.example.test/realms/nutriscore',
+      clientId: 'cad-web-ui',
+      redirectUri: 'https://cad.example.test/callback',
+      acrValues: 'aal2',
+    })
+    const parsed = new URL(authUrl)
+    expect(parsed.searchParams.get('response_type')).toBe('code')
+    expect(parsed.searchParams.get('code_challenge_method')).toBe('S256')
+    expect(parsed.searchParams.get('code_challenge')).toBeTruthy()
+    expect(parsed.searchParams.get('acr_values')).toBe('aal2')
   })
 })
 

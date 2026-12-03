@@ -10,6 +10,22 @@ export const MAX_CLOCK_SKEW_MS = 24 * 60 * 60 * 1000 // 24 hours
 export const MAX_QUEUE_DEPTH_THRESHOLD = 5000
 
 export const ALLOWED_SCHEMAS = new Set(['nutriscore.telemetry/1.1', 'nutriscore.telemetry/1.0'])
+const ALLOWED_REASON_CLASSES = new Set(['safety_hard', 'clinical_soft', 'confidence_low'])
+const CANONICAL_EVENT_TYPES = new Set([
+  'session_start',
+  'session_end',
+  'product_impression',
+  'warning_shown',
+  'add_to_cart_blocked',
+  'add_to_cart_overridden',
+  'substitution_offered',
+  'substitution_accepted',
+  'cart_snapshot',
+  'checkout_completed',
+  'consent_changed',
+])
+const FORBIDDEN_TELEMETRY_KEY_RE =
+  /^(?:sodium|sugars|free_sugars|sat_?fat|potassium|phosphorus|diagnosis|diagnoses|condition|icd10|hba1c|patient_uuid|constraint_max|constraint_min)$/i
 
 export class RateLimiter {
   constructor(limit = MAX_DEVICE_RATE_PER_SEC) {
@@ -75,7 +91,7 @@ export class TelemetryGatewayService {
     this.rateLimiter.reset()
   }
 
-  validateEventSchema(ev) {
+  validateEventSchema(ev, options = {}) {
     if (!ev || typeof ev !== 'object' || Array.isArray(ev)) {
       return { valid: false, code: 'SCHEMA', reason: 'Event must be a non-null object' }
     }
@@ -98,6 +114,9 @@ export class TelemetryGatewayService {
     if (typeof ev.type !== 'string' || ev.type.trim().length === 0) {
       return { valid: false, code: 'SCHEMA', reason: 'Missing event type' }
     }
+    if (options.strictEventTypes && !CANONICAL_EVENT_TYPES.has(ev.type)) {
+      return { valid: false, code: 'SCHEMA', reason: `Unsupported event type: ${ev.type}` }
+    }
     if (typeof ev.consent_ref !== 'string' || ev.consent_ref.trim().length === 0) {
       return { valid: false, code: 'SCHEMA', reason: 'Missing consent_ref' }
     }
@@ -113,6 +132,25 @@ export class TelemetryGatewayService {
     }
     if (!ev.payload || typeof ev.payload !== 'object' || Array.isArray(ev.payload)) {
       return { valid: false, code: 'SCHEMA', reason: 'payload must be a JSON object' }
+    }
+    if (
+      ev.payload.reason_class !== undefined &&
+      !ALLOWED_REASON_CLASSES.has(String(ev.payload.reason_class))
+    ) {
+      return {
+        valid: false,
+        code: 'SCHEMA',
+        reason: `Invalid reason_class "${ev.payload.reason_class}"`,
+      }
+    }
+    for (const k of Object.keys(ev.payload)) {
+      if (FORBIDDEN_TELEMETRY_KEY_RE.test(k)) {
+        return {
+          valid: false,
+          code: 'SCHEMA',
+          reason: `Forbidden nutrient or diagnostic field "${k}" in telemetry payload`,
+        }
+      }
     }
     return { valid: true }
   }

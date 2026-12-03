@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "NutriScore Checkout Tool (Kenya)",
   "version": "1.1.0",
-  "description": "Real-time NutriScore grades with disease-specific dietary flags for Naivas and Carrefour Kenya.",
-  "minimum_chrome_version": "114",
+  "description": "Real-time NutriScore grades with personalized nutrient threshold advisories for Naivas, Carrefour Kenya, and Quickmart.",
+  "minimum_chrome_version": "116",
   "permissions": ["alarms", "storage", "scripting", "sidePanel"],
   "host_permissions": [
     "https://*.naivas.online/*",
@@ -24,10 +24,18 @@
         "https://*.naivas.online/*",
         "https://*.naivas.co.ke/*"
       ],
+      "exclude_matches": [
+        "*://*/*checkout/payment*",
+        "*://*/*customer/account*",
+        "*://*/*customer/login*",
+        "*://*/*account*",
+        "*://*/*login*"
+      ],
       "js": [
         "health-modes.js",
         "obs/obs.js",
         "flags.js",
+        "adapters/nutriscore-svgs.js",
         "adapters/grade-colors.js",
         "adapters/shared-ui.js",
         "adapters/naivas.js",
@@ -41,10 +49,16 @@
         "https://*.carrefour.ke/*",
         "https://*.carrefourkenya.com/*"
       ],
+      "exclude_matches": [
+        "*://*/*checkout/payment*",
+        "*://*/*account*",
+        "*://*/*login*"
+      ],
       "js": [
         "health-modes.js",
         "obs/obs.js",
         "flags.js",
+        "adapters/nutriscore-svgs.js",
         "adapters/grade-colors.js",
         "adapters/shared-ui.js",
         "adapters/carrefour.js",
@@ -57,10 +71,16 @@
       "matches": [
         "https://*.quickmart.co.ke/*"
       ],
+      "exclude_matches": [
+        "*://*/*checkout/payment*",
+        "*://*/*account*",
+        "*://*/*login*"
+      ],
       "js": [
         "health-modes.js",
         "obs/obs.js",
         "flags.js",
+        "adapters/nutriscore-svgs.js",
         "adapters/grade-colors.js",
         "adapters/shared-ui.js",
         "adapters/quickmart.js",
@@ -93,7 +113,9 @@
     {
       "resources": [
         "data/*.json",
-        "icons/*"
+        "icons/*",
+        "styles/portal-tokens.css",
+        "assets/*.woff2"
       ],
       "matches": [
         "https://*.naivas.online/*",

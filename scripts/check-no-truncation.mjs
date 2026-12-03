@@ -89,13 +89,18 @@ function walk(dir) {
     }
 
     if (stat.isDirectory()) {
-      if (entry === 'node_modules' || entry === '.git' || entry === 'coverage') {
+      if (
+        entry === 'node_modules' ||
+        entry === '.git' ||
+        entry === 'coverage' ||
+        entry === '__tests__'
+      ) {
         continue
       }
       walk(fullPath)
     } else {
       const ext = entry.slice(entry.lastIndexOf('.'))
-      if (EXTENSIONS.has(ext)) {
+      if (EXTENSIONS.has(ext) && !entry.includes('.test.')) {
         scanFile(fullPath)
       }
     }

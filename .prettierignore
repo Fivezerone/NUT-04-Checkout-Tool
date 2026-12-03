@@ -21,3 +21,5 @@ supabase/.temp/
 supabase/.branches/
 eslint-report.*
 publish-report.json
+test-results/
+playwright-report/

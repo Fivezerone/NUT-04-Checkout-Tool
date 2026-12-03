@@ -2,8 +2,10 @@
 // Clinician Health Mode Designer, Versioning & Nutrient Rules Engine
 // Reference: CAD-Only Identity & Onboarding Rollback (Phase 5)
 
-import React, { useState, useRef, useEffect } from 'react'
+import * as React from 'preact/compat'
+import { useState, useRef, useEffect, useCallback } from 'preact/hooks'
 import { useCadAuth } from '../context/AuthContext'
+import { cadApi } from '../api/cad-api'
 import {
   ShieldCheck,
   Plus,
@@ -15,6 +17,8 @@ import {
   Layers,
   ChevronRight,
   X,
+  RefreshCw,
+  AlertTriangle,
 } from 'lucide-react'
 import { DataTable } from '../../app/components/ui/DataTable'
 import { Badge } from '../../app/components/ui/Badge'
@@ -213,48 +217,52 @@ export const HEALTH_MODE_PRESETS: Record<string, { name: string; description: st
   },
 }
 
+const COMPARATOR_SYMBOL: Record<HealthModeRule['comparator'], string> = {
+  lte: '≤',
+  lt: '<',
+  gte: '≥',
+  gt: '>',
+  eq: '=',
+}
+
+const BASIS_LABEL: Record<HealthModeRule['basis'], string> = {
+  per_100g: '100g',
+  per_serving: 'serving',
+  per_day: 'day',
+}
+
 export const HealthModesView: React.FC = () => {
   const { claims } = useCadAuth()
-  const isClinician = claims.role === 'writing_clinician' || claims.role === 'super_admin'
+  const isClinician = claims.role === 'writing_clinician' || claims.role === 'tenant_admin'
 
-  const [modes, setModes] = useState<HealthMode[]>([
-    {
-      id: 'hm-1',
-      tenantId: claims.tenantId,
-      code: 'diabetes',
-      name: HEALTH_MODE_PRESETS.diabetes.name,
-      version: 1,
-      status: 'active',
-      description: HEALTH_MODE_PRESETS.diabetes.description,
-      rules: HEALTH_MODE_PRESETS.diabetes.rules,
-      updatedAt: new Date().toISOString(),
-    },
-    {
-      id: 'hm-2',
-      tenantId: claims.tenantId,
-      code: 'hypertension',
-      name: HEALTH_MODE_PRESETS.hypertension.name,
-      version: 1,
-      status: 'active',
-      description: HEALTH_MODE_PRESETS.hypertension.description,
-      rules: HEALTH_MODE_PRESETS.hypertension.rules,
-      updatedAt: new Date().toISOString(),
-    },
-    {
-      id: 'hm-3',
-      tenantId: claims.tenantId,
-      code: 'kidney',
-      name: HEALTH_MODE_PRESETS.kidney.name,
-      version: 1,
-      status: 'active',
-      description: HEALTH_MODE_PRESETS.kidney.description,
-      rules: HEALTH_MODE_PRESETS.kidney.rules,
-      updatedAt: new Date().toISOString(),
-    },
-  ])
+  const [modes, setModes] = useState<HealthMode[]>([])
+  const [loading, setLoading] = useState<boolean>(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
 
-  const [selectedModeId, setSelectedModeId] = useState<string>('hm-1')
+  const [selectedModeId, setSelectedModeId] = useState<string>('')
   const activeMode = modes.find((m) => m.id === selectedModeId) || modes[0]
+
+  const loadModes = useCallback(async () => {
+    setLoading(true)
+    setLoadError(null)
+    try {
+      const list = await cadApi.getHealthModes<HealthMode>()
+      setModes(list || [])
+      if (list && list.length > 0) {
+        setSelectedModeId((prev) => (list.some((m) => m.id === prev) ? prev : list[0].id))
+      }
+    } catch (err: any) {
+      setModes([])
+      setLoadError(err?.message || 'Unable to load clinical health modes.')
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    loadModes()
+  }, [loadModes, claims.tenantId])
 
   const [showAddModal, setShowAddModal] = useState<boolean>(false)
   const addModalRef = useRef<HTMLDialogElement>(null)
@@ -273,14 +281,13 @@ export const HealthModesView: React.FC = () => {
   const [ruleSeverity, setRuleSeverity] = useState<'advisory' | 'warning' | 'high' | 'critical'>('critical')
   const [ruleRationale, setRuleRationale] = useState<string>('')
 
-  // Control dialogs
   useEffect(() => {
     const d = addModalRef.current
     if (!d) return
     if (showAddModal) {
       if (!d.open) d.showModal()
-    } else {
-      if (d.open) d.close()
+    } else if (d.open) {
+      d.close()
     }
   }, [showAddModal])
 
@@ -289,8 +296,8 @@ export const HealthModesView: React.FC = () => {
     if (!d) return
     if (showAddRule) {
       if (!d.open) d.showModal()
-    } else {
-      if (d.open) d.close()
+    } else if (d.open) {
+      d.close()
     }
   }, [showAddRule])
 
@@ -304,73 +311,73 @@ export const HealthModesView: React.FC = () => {
     }
   }
 
-  const handleCreateMode = (e: React.FormEvent) => {
+  const handleCreateMode = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!newModeCode || !newModeName) return
+    setActionError(null)
 
     const initialRules =
       selectedPreset !== 'none' && HEALTH_MODE_PRESETS[selectedPreset]
         ? HEALTH_MODE_PRESETS[selectedPreset].rules
         : []
 
-    const newMode: HealthMode = {
-      id: `hm-${Date.now().toString(36)}`,
-      tenantId: claims.tenantId,
-      code: newModeCode.toLowerCase().trim().replace(/\s+/g, '_'),
-      name: newModeName.trim(),
-      version: 1,
-      status: 'active',
-      description: newModeDesc.trim(),
-      rules: initialRules,
-      updatedAt: new Date().toISOString(),
+    try {
+      const saved = await cadApi.createHealthMode<HealthMode>({
+        code: newModeCode.toLowerCase().trim().replace(/\s+/g, '_'),
+        name: newModeName.trim(),
+        version: 1,
+        status: 'active',
+        description: newModeDesc.trim(),
+        rules: initialRules,
+      })
+      setModes((prev) => [saved, ...prev])
+      setSelectedModeId(saved.id)
+      setShowAddModal(false)
+      setNewModeCode('')
+      setNewModeName('')
+      setNewModeDesc('')
+      setSelectedPreset('none')
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to create health mode.')
     }
-
-    setModes((prev) => [newMode, ...prev])
-    setSelectedModeId(newMode.id)
-    setShowAddModal(false)
-    setNewModeCode('')
-    setNewModeName('')
-    setNewModeDesc('')
-    setSelectedPreset('none')
   }
 
-  const handleVersionBump = () => {
+  const handleVersionBump = async () => {
     if (!activeMode) return
-    setModes((prev) =>
-      prev.map((m) =>
-        m.id === activeMode.id
-          ? {
-              ...m,
-              version: m.version + 1,
-              updatedAt: new Date().toISOString(),
-            }
-          : m,
-      ),
-    )
+    setActionError(null)
+    try {
+      const saved = await cadApi.updateHealthMode<HealthMode>(activeMode.id, {
+        ...activeMode,
+        version: activeMode.version + 1,
+      })
+      setModes((prev) => prev.map((m) => (m.id === activeMode.id ? saved : m)))
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to bump health mode version.')
+    }
   }
 
-  const handleRetireMode = () => {
+  const handleRetireMode = async () => {
     if (!activeMode) return
-    setModes((prev) =>
-      prev.map((m) =>
-        m.id === activeMode.id
-          ? {
-              ...m,
-              status: 'retired',
-              updatedAt: new Date().toISOString(),
-            }
-          : m,
-      ),
-    )
+    setActionError(null)
+    try {
+      const saved = await cadApi.updateHealthMode<HealthMode>(activeMode.id, {
+        ...activeMode,
+        status: 'retired',
+      })
+      setModes((prev) => prev.map((m) => (m.id === activeMode.id ? saved : m)))
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to retire health mode.')
+    }
   }
 
-  const handleAddRule = (e: React.FormEvent) => {
+  const handleAddRule = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!activeMode || !ruleRationale) return
+    setActionError(null)
 
     const nutrientMeta = TRACKED_NUTRIENTS.find((n) => n.code === ruleNutrient)
     const newRule: HealthModeRule = {
-      id: `r-${Date.now().toString(36)}`,
+      id: `r-${crypto.randomUUID().slice(0, 8)}`,
       nutrientCode: ruleNutrient,
       comparator: ruleComparator,
       threshold: ruleThreshold,
@@ -380,36 +387,32 @@ export const HealthModesView: React.FC = () => {
       clinicalRationale: ruleRationale.trim(),
     }
 
-    setModes((prev) =>
-      prev.map((m) =>
-        m.id === activeMode.id
-          ? {
-              ...m,
-              rules: [...m.rules, newRule],
-              updatedAt: new Date().toISOString(),
-            }
-          : m,
-      ),
-    )
-
-    setShowAddRule(false)
-    setRuleRationale('')
-    setRuleThreshold(600)
+    try {
+      const saved = await cadApi.updateHealthMode<HealthMode>(activeMode.id, {
+        ...activeMode,
+        rules: [...activeMode.rules, newRule],
+      })
+      setModes((prev) => prev.map((m) => (m.id === activeMode.id ? saved : m)))
+      setShowAddRule(false)
+      setRuleRationale('')
+      setRuleThreshold(600)
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to persist new nutrient rule.')
+    }
   }
 
-  const handleDeleteRule = (ruleId: string) => {
+  const handleDeleteRule = async (ruleId: string) => {
     if (!activeMode) return
-    setModes((prev) =>
-      prev.map((m) =>
-        m.id === activeMode.id
-          ? {
-              ...m,
-              rules: m.rules.filter((r) => r.id !== ruleId),
-              updatedAt: new Date().toISOString(),
-            }
-          : m,
-      ),
-    )
+    setActionError(null)
+    try {
+      const saved = await cadApi.updateHealthMode<HealthMode>(activeMode.id, {
+        ...activeMode,
+        rules: activeMode.rules.filter((r) => r.id !== ruleId),
+      })
+      setModes((prev) => prev.map((m) => (m.id === activeMode.id ? saved : m)))
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to delete nutrient rule.')
+    }
   }
 
   return (
@@ -424,18 +427,41 @@ export const HealthModesView: React.FC = () => {
             </span>
           </div>
           <h1 className="text-[20px] font-bold text-strong mt-1">Health Mode Designer & Rules Engine</h1>
-          <p className="text-[12px] text-muted max-w-2xl mt-0.5">
+          <p className="text-[12px] text-muted-foreground max-w-2xl mt-0.5">
             Configure disease-specific nutrient threshold profiles. Rules calibrate real-time alerts
             and smart swap recommendations.
           </p>
         </div>
 
-        {isClinician && (
-          <Button variant="primary" onClick={() => setShowAddModal(true)}>
-            <Plus size={16} /> Create Mode
+        <div className="flex items-center gap-2">
+          <Button variant="secondary" onClick={loadModes}>
+            <RefreshCw size={15} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
+            Refresh
           </Button>
-        )}
+          {isClinician && (
+            <Button variant="primary" onClick={() => setShowAddModal(true)}>
+              <Plus size={16} aria-hidden="true" /> Create Mode
+            </Button>
+          )}
+        </div>
       </div>
+
+      {(loadError || actionError) && (
+        <div
+          role="alert"
+          className="rounded-2xl border border-status-critical/30 bg-status-critical-subtle p-4 flex items-center justify-between gap-3 text-xs text-status-critical font-medium"
+        >
+          <span className="inline-flex items-center gap-2">
+            <AlertTriangle size={16} aria-hidden="true" />
+            {actionError || loadError}
+          </span>
+          {loadError && (
+            <Button size="sm" variant="secondary" onClick={loadModes}>
+              Retry
+            </Button>
+          )}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 items-start">
         {/* Left Column: Mode Selector Cards */}
@@ -444,7 +470,7 @@ export const HealthModesView: React.FC = () => {
             <h2 className="text-[12px] font-bold text-strong uppercase tracking-wider">
               Health Modes ({modes.length})
             </h2>
-            <span className="text-[12px] text-muted">Clinic Tenant</span>
+            <span className="text-[12px] text-muted-foreground">Clinic Tenant</span>
           </div>
 
           <div className="flex flex-col gap-2">
@@ -455,30 +481,30 @@ export const HealthModesView: React.FC = () => {
                 onClick={() => setSelectedModeId(mode.id)}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
                   selectedModeId === mode.id
-                    ? 'border-brand-mint bg-surface-raised shadow-xs'
+                    ? 'border-brand bg-surface-raised shadow-xs'
                     : 'border-border-control/20 hover:bg-surface-raised/50'
                 }`}
               >
                 <div className="flex flex-col gap-0.5 min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="font-semibold text-strong text-[12px]">{mode.name}</span>
-                    <span className="text-[12px] font-mono font-bold bg-surface px-1.5 py-0.5 rounded border border-border-control text-muted">
+                    <span className="text-[12px] font-mono font-bold bg-surface px-1.5 py-0.5 rounded border border-border-control text-muted-foreground">
                       v{mode.version}
                     </span>
                   </div>
-                  <div className="flex items-center gap-2 text-[12px] text-muted">
+                  <div className="flex items-center gap-2 text-[12px] text-muted-foreground">
                     <span>{mode.rules.length} rules</span>
                     <span>&middot;</span>
                     <span
                       className={`capitalize font-semibold ${
-                        mode.status === 'active' ? 'text-status-success' : 'text-muted'
+                        mode.status === 'active' ? 'text-status-success' : 'text-muted-foreground'
                       }`}
                     >
                       {mode.status}
                     </span>
                   </div>
                 </div>
-                <ChevronRight size={16} className="text-muted shrink-0" />
+                <ChevronRight size={16} className="text-muted-foreground shrink-0" />
               </button>
             ))}
           </div>
@@ -500,7 +526,7 @@ export const HealthModesView: React.FC = () => {
                       {activeMode.status}
                     </Badge>
                   </div>
-                  <p className="text-[12px] text-muted mt-1">{activeMode.description}</p>
+                  <p className="text-[12px] text-muted-foreground mt-1">{activeMode.description}</p>
                 </div>
 
                 {isClinician && activeMode.status === 'active' && (
@@ -540,7 +566,7 @@ export const HealthModesView: React.FC = () => {
                       cell: (v, r) => (
                         <div className="flex flex-col">
                           <span className="font-semibold text-strong">{v}</span>
-                          <span className="font-mono text-[12px] text-muted">{r.nutrientCode}</span>
+                          <span className="font-mono text-[12px] text-muted-foreground">{r.nutrientCode}</span>
                         </div>
                       ),
                       sortable: true,
@@ -576,8 +602,9 @@ export const HealthModesView: React.FC = () => {
                       header: 'Constraint',
                       accessor: (r) => `${r.comparator} ${r.threshold} ${r.unit}`,
                       cell: (_v, r) => (
-                        <span className="font-mono font-bold text-strong">
-                          {r.comparator.toUpperCase()} {r.threshold} {r.unit} / {r.basis.replace('_', ' ')}
+                        <span className="font-mono font-bold text-strong tabular-nums">
+                          {COMPARATOR_SYMBOL[r.comparator] || r.comparator} {r.threshold} {r.unit} /{' '}
+                          {BASIS_LABEL[r.basis] || r.basis}
                         </span>
                       ),
                       priority: 2,
@@ -607,7 +634,7 @@ export const HealthModesView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => handleDeleteRule(id)}
-                            className="p-1 rounded text-muted hover:text-status-critical cursor-pointer"
+                            className="p-1 rounded text-muted-foreground hover:text-status-critical cursor-pointer"
                             title="Delete rule"
                           >
                             <Trash2 size={15} />
@@ -641,7 +668,7 @@ export const HealthModesView: React.FC = () => {
             type="button"
             onClick={() => setShowAddModal(false)}
             aria-label="Close dialog"
-            className="p-1 rounded-lg text-muted hover:text-strong cursor-pointer"
+            className="p-1 rounded-lg text-muted-foreground hover:text-strong cursor-pointer"
           >
             <X size={18} />
           </button>
@@ -651,7 +678,7 @@ export const HealthModesView: React.FC = () => {
           <Select
             label="Preset Template"
             value={selectedPreset}
-            onChange={(e) => handleApplyPreset(e.target.value)}
+            onChange={(e) => handleApplyPreset(e.currentTarget.value)}
           >
             <option value="none">Custom Blank Mode</option>
             <option value="diabetes">Diabetes (Sugars, Carbs, Calories, Fibre)</option>
@@ -666,7 +693,7 @@ export const HealthModesView: React.FC = () => {
             required
             placeholder="e.g. cardio_metabolic"
             value={newModeCode}
-            onChange={(e) => setNewModeCode(e.target.value)}
+            onChange={(e) => setNewModeCode(e.currentTarget.value)}
           />
 
           <Input
@@ -675,18 +702,19 @@ export const HealthModesView: React.FC = () => {
             required
             placeholder="e.g. Cardio-Metabolic Protocol"
             value={newModeName}
-            onChange={(e) => setNewModeName(e.target.value)}
+            onChange={(e) => setNewModeName(e.currentTarget.value)}
           />
 
           <div className="flex flex-col gap-1">
-            <label className="text-[12px] font-medium text-strong">
+            <label htmlFor="health-mode-desc" className="text-[12px] font-medium text-strong">
               Clinical Objective / Description
             </label>
             <textarea
+              id="health-mode-desc"
               rows={2}
               placeholder="Clinical objectives and patient cohort suitability..."
               value={newModeDesc}
-              onChange={(e) => setNewModeDesc(e.target.value)}
+              onChange={(e) => setNewModeDesc(e.currentTarget.value)}
               className="p-3 bg-surface text-foreground text-[12px] rounded-xl border border-border-control outline-none focus-visible:ring-2 focus-visible:ring-focus leading-relaxed"
             />
           </div>
@@ -714,13 +742,13 @@ export const HealthModesView: React.FC = () => {
             type="button"
             onClick={() => setShowAddRule(false)}
             aria-label="Close dialog"
-            className="p-1 rounded-lg text-muted hover:text-strong cursor-pointer"
+            className="p-1 rounded-lg text-muted-foreground hover:text-strong cursor-pointer"
           >
             <X size={18} />
           </button>
         </div>
 
-        <p className="mt-2 text-[12px] text-muted">
+        <p className="mt-2 text-[12px] text-muted-foreground">
           Select a tracked nutrient and calibrate its threshold based on clinical evidence.
         </p>
 
@@ -728,7 +756,7 @@ export const HealthModesView: React.FC = () => {
           <Select
             label="Tracked Nutrient (Catalog Coverage)"
             value={ruleNutrient}
-            onChange={(e) => setRuleNutrient(e.target.value)}
+            onChange={(e) => setRuleNutrient(e.currentTarget.value)}
           >
             {TRACKED_NUTRIENTS.map((n) => (
               <option key={n.code} value={n.code}>
@@ -741,7 +769,7 @@ export const HealthModesView: React.FC = () => {
             <Select
               label="Comparator"
               value={ruleComparator}
-              onChange={(e) => setRuleComparator(e.target.value as any)}
+              onChange={(e) => setRuleComparator(e.currentTarget.value as any)}
             >
               <option value="lte">≤ (Less than or equal - Max limit)</option>
               <option value="lt">&lt; (Strictly less than)</option>
@@ -755,14 +783,14 @@ export const HealthModesView: React.FC = () => {
               step="0.1"
               required
               value={ruleThreshold}
-              onChange={(e) => setRuleThreshold(parseFloat(e.target.value))}
+              onChange={(e) => setRuleThreshold(parseFloat(e.currentTarget.value))}
             />
           </div>
 
           <Select
             label="Alert Severity"
             value={ruleSeverity}
-            onChange={(e) => setRuleSeverity(e.target.value as any)}
+            onChange={(e) => setRuleSeverity(e.currentTarget.value as any)}
           >
             <option value="critical">Critical (Hard warning on card & flyout)</option>
             <option value="high">High (Elevated warning)</option>
@@ -771,13 +799,14 @@ export const HealthModesView: React.FC = () => {
           </Select>
 
           <div className="flex flex-col gap-1">
-            <label className="text-[12px] font-medium text-strong">Clinical Rationale & Evidence</label>
+            <label htmlFor="health-rule-rationale" className="text-[12px] font-medium text-strong">Clinical Rationale & Evidence</label>
             <textarea
+              id="health-rule-rationale"
               rows={2}
               required
               placeholder="e.g. MOH Kenya salt reduction guidelines for hypertension management"
               value={ruleRationale}
-              onChange={(e) => setRuleRationale(e.target.value)}
+              onChange={(e) => setRuleRationale(e.currentTarget.value)}
               className="p-3 bg-surface text-foreground text-[12px] rounded-xl border border-border-control outline-none focus-visible:ring-2 focus-visible:ring-focus leading-relaxed"
             />
           </div>

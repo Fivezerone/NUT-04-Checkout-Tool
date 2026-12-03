@@ -1,43 +1,45 @@
 // src/ui/src/cad/views/TenantOperationsView.tsx
-import { useEffect, useState } from 'react'
-import { CalendarClock, ClipboardCheck, UserCheck, Users } from 'lucide-react'
+import { useEffect, useState, useCallback } from 'preact/hooks'
+import { CalendarClock, ClipboardCheck, RefreshCw, UserCheck, Users } from 'lucide-react'
 import { MetricCard, PageHeader, StatusBadge } from '../components/Primitives'
 import { useCadAuth } from '../context/AuthContext'
-import { cadApi, type TenantMember } from '../api/cad-api'
+import { cadApi, type OverviewMetrics, type TenantMember } from '../api/cad-api'
 
 export function TenantOperationsView({ onNavigate }: { onNavigate: (tab: string) => void }) {
   const { activeTenant } = useCadAuth()
   const [members, setMembers] = useState<TenantMember[]>([])
+  const [metrics, setMetrics] = useState<OverviewMetrics | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
-  useEffect(() => {
-    let mounted = true
-    if (activeTenant?.id) {
-      cadApi
-        .getMembers(activeTenant.id)
-        .then((data) => {
-          if (mounted) {
-            setMembers(data || [])
-            setLoading(false)
-          }
-        })
-        .catch(() => {
-          if (mounted) {
-            setMembers([])
-            setLoading(false)
-          }
-        })
-    } else {
+  const loadOps = useCallback(async () => {
+    setLoading(true)
+    setLoadError(null)
+    try {
+      const [memberList, overview] = await Promise.all([
+        cadApi.getMembers(activeTenant?.id),
+        cadApi.getOverviewMetrics(),
+      ])
+      setMembers(memberList || [])
+      setMetrics(overview)
+    } catch (err: any) {
+      setMembers([])
+      setMetrics(null)
+      setLoadError(err?.message || 'Unable to load tenant operations data.')
+    } finally {
       setLoading(false)
-    }
-    return () => {
-      mounted = false
     }
   }, [activeTenant?.id])
 
-  const activeStaff = members.filter((m) => m.status === 'active').length
-  const pendingInvites = members.filter((m) => m.status === 'invited').length
-  const licencesDue = members.filter((m) => !m.licence_verified || m.status === 'invited').length
+  useEffect(() => {
+    loadOps()
+  }, [loadOps])
+
+  const activeStaff = metrics?.active_staff ?? members.filter((m) => m.status === 'active').length
+  const pendingInvites = metrics?.pending_invites ?? members.filter((m) => m.status === 'invited').length
+  const licencesDue = metrics?.licences_due ?? members.filter((m) => !m.licence_verified || m.status === 'invited').length
+  const activeLinks = metrics?.active_links ?? 0
+  const pendingCosign = metrics?.pending_cosign ?? 0
 
   return (
     <div className="space-y-6">
@@ -51,11 +53,25 @@ export function TenantOperationsView({ onNavigate }: { onNavigate: (tab: string)
           </>
         }
         actions={
-          <button className="ui-button ui-button-primary" onClick={() => onNavigate('users')}>
-            Manage staff
-          </button>
+          <div className="flex items-center gap-2">
+            <button type="button" className="ui-button ui-button-secondary" onClick={loadOps}>
+              <RefreshCw size={15} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
+              Refresh
+            </button>
+            <button type="button" className="ui-button ui-button-primary" onClick={() => onNavigate('users')}>
+              Manage staff
+            </button>
+          </div>
         }
       />
+      {loadError && (
+        <div role="alert" className="rounded-xl border border-status-critical/30 bg-status-critical-subtle p-4 flex items-center justify-between text-xs text-status-critical">
+          <span>{loadError}</span>
+          <button type="button" onClick={loadOps} className="px-3 py-1 rounded-lg border border-status-critical/40 bg-surface text-strong cursor-pointer font-semibold">
+            Retry
+          </button>
+        </div>
+      )}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <MetricCard
           label="Active staff"
@@ -81,17 +97,17 @@ export function TenantOperationsView({ onNavigate }: { onNavigate: (tab: string)
         />
         <MetricCard
           label="Patient links"
-          value="—"
+          value={loading ? '…' : String(activeLinks)}
           detail="Consent-confirmed clinician links"
           icon={UserCheck}
-          tone="neutral"
+          tone={activeLinks > 0 ? 'success' : 'neutral'}
         />
         <MetricCard
           label="Care tasks"
-          value="—"
-          detail="Assignments awaiting triage"
+          value={loading ? '…' : String(pendingCosign)}
+          detail="Targets awaiting clinician co-sign"
           icon={ClipboardCheck}
-          tone="neutral"
+          tone={pendingCosign > 0 ? 'warning' : 'neutral'}
         />
       </section>
       <section className="grid grid-cols-1 gap-4 xl:grid-cols-3">

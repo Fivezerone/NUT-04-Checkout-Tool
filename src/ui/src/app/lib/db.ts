@@ -96,6 +96,7 @@ export {
   deleteLedgerEntry,
   purgeLedgerOlderThan,
   getEntriesSince,
+  getEntriesInRange,
   savePendingCartSync,
   clearPendingCartSync,
   getPendingCartSyncs,

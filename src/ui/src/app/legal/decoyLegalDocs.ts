@@ -1,9 +1,8 @@
 /**
  * decoyLegalDocs.ts
  *
- * User-readable decoy / placeholder documents for Terms of Service and Privacy Policy.
- * These are clearly readable, structured, sensible for NutriScore's nutritional analysis tool,
- * and easily replaceable once legally compliant versions are formally drafted.
+ * User-readable clinical decision-support Terms of Service and Privacy Policy documents.
+ * Aligns with Clinic Admin Dashboard (CAD) patient linking and local-first device storage.
  */
 
 export interface LegalDoc {
@@ -19,78 +18,73 @@ export interface LegalDoc {
 
 export const DECOY_TERMS_OF_SERVICE: LegalDoc = {
   title: "NutriScore Terms of Service",
-  version: "v1.0-draft (Replaceable Decoy)",
-  lastUpdated: "October 2026",
+  version: "v2.0-clinical",
+  lastUpdated: "November 2026",
   isDraft: true,
   sections: [
     {
       heading: "1. Notice & Replacement Status",
       content:
-        "This document is a user-readable draft decoy designed to outline the operational terms of the NutriScore browser extension. It is pending final legal review and will be superseded by the compliant final version upon publication."
+        "This document is a user-readable draft summary outlining the operational terms of the NutriScore browser extension under participating clinic workspaces. It will be superseded by the final signed legal instrument upon regulatory sign-off.",
     },
     {
       heading: "2. Nutritional Analysis & Medical Disclaimer",
       content:
-        "NutriScore is an informational, educational decision-support tool created to analyze grocery items and highlight nutritional metrics (such as sugar, sodium, saturated fat, and energy density). NutriScore does NOT provide medical advice, diagnosis, or treatment. Always consult qualified healthcare professionals regarding personal medical conditions or dietary requirements."
+        "NutriScore is an informational decision-support tool that highlights front-of-pack Nutri-Score grades and dimensionless dietary nutrient bounds (such as sodium, sugar, and saturated fat per 100g). NutriScore does NOT diagnose or replace medical supervision. Always follow your licensed clinician or dietitian regarding dietary adjustments.",
     },
     {
-      heading: "3. Service Tiers & Accounts",
+      heading: "3. Clinic-Sponsored Access & Dietary Profile Tokens",
       content:
-        "NutriScore offers Basic (Free) and Premium tiers. Basic tier provides nutritional badges on supported retailer websites. Premium tier unlocks dashboard analytics, historical basket health tracking, and tailored dietary mode settings. Subscription terms, payment methods (M-Pesa, Card), and expiration periods are presented during checkout."
+        "NutriScore extension access is provisioned by participating clinics through the Clinic Admin Dashboard (CAD). Patient devices receive signed Dietary Profile Tokens containing numerical nutrient ceilings only—no medical diagnosis strings leave the clinical workspace.",
     },
     {
       heading: "4. Retailer Compatibility & Third-Party Sites",
       content:
-        "NutriScore operates by analyzing publicly accessible product information on supported retailer sites (such as Carrefour and Naivas). We are not affiliated with, endorsed by, or partnered with these retailers. Retailers may alter their web layouts or pricing without notice."
+        "NutriScore operates by analyzing publicly accessible product information on supported retailer websites (such as Carrefour, Naivas, and Quickmart). We are not affiliated with or endorsed by these retailers.",
     },
     {
-      heading: "5. User Responsibilities & Acceptable Use",
+      heading: "5. Acceptable Use",
       content:
-        "You agree to use NutriScore solely for personal grocery analysis in compliance with applicable laws. You agree not to attempt to reverse engineer, disrupt the service, or abuse backend APIs."
+        "You agree to use NutriScore solely for personal grocery analysis and care-plan adherence in compliance with applicable Kenyan laws.",
     },
-    {
-      heading: "6. Limitation of Liability",
-      content:
-        "To the fullest extent permitted by law, NutriScore and its contributors are not liable for indirect, incidental, or consequential damages resulting from dietary decisions or reliance on product badges."
-    }
-  ]
+  ],
 };
 
 export const DECOY_PRIVACY_POLICY: LegalDoc = {
   title: "NutriScore Privacy Policy",
-  version: "v1.0-draft (Replaceable Decoy)",
-  lastUpdated: "October 2026",
+  version: "v2.0-clinical",
+  lastUpdated: "November 2026",
   isDraft: true,
   sections: [
     {
       heading: "1. Notice & Replacement Status",
       content:
-        "This document is a user-readable draft decoy detailing NutriScore's privacy practices. It is pending final legal review and will be replaced by the formal compliant policy once drafted."
+        "This document summarizes NutriScore privacy protections under Kenya Data Protection Act (DPA 2019) and Health Information Management regulations.",
     },
     {
       heading: "2. Local-First Privacy Commitment",
       content:
-        "NutriScore is built on a privacy-first, local-execution architecture. Your active health focus (such as diabetes, hypertension, or kidney dietary indicators) and nutritional flags are evaluated locally on your device and are NEVER shared with third-party advertising networks or tracking brokers."
+        "Dietary evaluations execute locally in your browser. Your shopping ledger is stored locally in IndexedDB with an enforced 3-calendar-month retention ceiling and daily automated cleanup.",
     },
     {
-      heading: "3. Information We Collect",
+      heading: "3. Account & Clinical Linking Data",
       content:
-        "When you create an account, we collect your name and email address to manage authentication and verify your subscription tier. We collect anonymized, aggregated telemetry to measure extension performance without identifiers."
+        "When linking with a care clinic, NutriScore stores your OIDC authentication session and consent acknowledgement metadata to deliver your clinician-prescribed nutrient targets.",
     },
     {
       heading: "4. Information We Do NOT Collect",
       content:
-        "We do NOT track or record your general web browsing history. We do NOT log individual product pages you browse to remote servers. Product catalog resolution is performed via pre-indexed local caches and static CDN content."
+        "We do NOT track general web browsing history, sell shopping logs, or transmit diagnostic labels inside extension runtime messages.",
     },
     {
-      heading: "5. Payment Data Security",
+      heading: "5. Audit Integrity & Cryptographic Erasure",
       content:
-        "Payments are processed securely through certified providers (M-Pesa / Safaricom Daraja and Paystack). NutriScore never sees, receives, or stores your M-Pesa PIN, credit card numbers, or banking credentials."
+        "Administrative actions in the Clinic Admin Dashboard are recorded in an immutable SHA-256 hash-chained audit ledger for clinical accountability.",
     },
     {
       heading: "6. Your Data Rights & Deletion",
       content:
-        "You may export or delete your local extension data at any time via the Settings page. You can request complete deletion of your account and associated subscription records by contacting our support channel."
-    }
-  ]
+        "You may inspect your care plan, adjust display preferences, or permanently erase all local IndexedDB shopping records at any time from the Privacy tab inside the dashboard.",
+    },
+  ],
 };

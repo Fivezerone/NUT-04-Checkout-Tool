@@ -1,0 +1,13 @@
+{
+  "packName": "nutriscore-graphic-pack",
+  "registrationStatus": "pending_trademark_registration",
+  "source": "placeholder-pending-spf-registration",
+  "officialCharterUrl": "https://www.santepubliquefrance.fr/en/Nutri-Score",
+  "grades": {
+    "A": "nutriscore-a.svg",
+    "B": "nutriscore-b.svg",
+    "C": "nutriscore-c.svg",
+    "D": "nutriscore-d.svg",
+    "E": "nutriscore-e.svg"
+  }
+}

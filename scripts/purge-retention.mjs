@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env node
+#!/usr/bin/env node
 /**
  * NutriScore CAD Phase 9 — Retention Purge Engine (Decision D5)
  *

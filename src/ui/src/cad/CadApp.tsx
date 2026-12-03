@@ -2,9 +2,13 @@
 // Root application layout for NutriScore Clinic Admin Dashboard (CAD)
 // Reference: Reports/Plans/CAD_IMPLEMENTATION_PLAN.md (§6.6)
 
-import React, { useState } from 'react'
+import * as React from 'preact/compat';
+import { Suspense, lazy } from 'preact/compat';
+import { useState } from 'preact/hooks';
 import { Router, Route, Switch, useLocation } from 'wouter'
+import { ThemeProvider } from '../app/context/ThemeContext'
 import { CadAuthProvider, useCadAuth } from './context/AuthContext'
+import { ThemeToggle } from '../app/components/ui/ThemeToggle'
 import { AppShell } from './components/AppShell'
 import { MfaChallenge } from './components/MfaChallenge'
 import { PatientTargetsView } from './views/PatientTargetsView'
@@ -20,13 +24,15 @@ import { ClinicianWorkspaceView } from './views/ClinicianWorkspaceView'
 import { DieticianInsightsView } from './views/DieticianInsightsView'
 import { CommercialInsightsView } from './views/CommercialInsightsView'
 import { PatientCareSummaryView } from './views/PatientCareSummaryView'
+
+const HospitalDigestAdaptationView = lazy(() => import('./views/HospitalDigestAdaptationView'))
 import { Lock, LogIn, AlertCircle } from 'lucide-react'
 import { getCadNavigationIds, type CadNavigationId } from './navigation'
 import { useCapabilities } from './hooks/useCapabilities'
 import { isCadFlagEnabled } from './flags'
 
 const CadMainContent: React.FC = () => {
-  const { user, claims, isLoading, mfaRequired, signIn } = useCadAuth()
+  const { user, claims, isLoading, mfaRequired, authError, signIn } = useCadAuth()
   const [location, navigate] = useLocation()
   const { nav: dynamicNav } = useCapabilities({ role: claims.role || undefined })
 
@@ -38,43 +44,39 @@ const CadMainContent: React.FC = () => {
     navigate(tab === 'overview' ? '/' : `/${tab}`)
   }
 
-  // Login form state
-  const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
   const [loginError, setLoginError] = useState('')
-  const [isSubmitting, setIsSubmitting] = useState(false)
+  const [isRedirecting, setIsRedirecting] = useState(false)
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setIsSubmitting(true)
+  const handlePkceLogin = async () => {
+    setIsRedirecting(true)
     setLoginError('')
-    const res = await signIn(email, password)
+    const res = await signIn()
     if (!res.success) {
-      setLoginError(res.error || 'Invalid credentials')
+      setLoginError(res.error || 'Failed to launch Keycloak OIDC authentication')
+      setIsRedirecting(false)
     }
-    setIsSubmitting(false)
   }
 
   if (isLoading) {
     return (
-      <div className="min-h-screen bg-canvas flex items-center justify-center">
+      <main className="min-h-screen bg-canvas flex items-center justify-center">
         <div className="text-center space-y-3">
-          <div className="mx-auto h-8 w-8 animate-spin rounded-full border-4 border-brand-mint border-t-transparent" />
-          <p className="ui-eyebrow text-muted text-[12px]">
+          <div className="mx-auto h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
+          <h1 className="ui-eyebrow text-muted-foreground text-[12px]">
             Loading Clinic Admin Dashboard...
-          </p>
+          </h1>
         </div>
-      </div>
+      </main>
     )
   }
 
   // Not signed in -> Show CAD Clinical Login
   if (!user) {
     return (
-      <div className="min-h-screen bg-canvas flex flex-col justify-center py-12 sm:px-6 lg:px-8 font-sans text-xs">
+      <main className="min-h-screen bg-canvas flex flex-col justify-center py-12 sm:px-6 lg:px-8 font-sans text-xs">
         <div className="sm:mx-auto sm:w-full sm:max-w-md">
           <div className="flex justify-center items-center space-x-2">
-            <span className="bg-brand-mint text-brand-navy font-black text-2xl px-3 py-1 rounded-xl">
+            <span className="bg-brand text-on-brand font-black text-2xl px-3 py-1 rounded-xl">
               NutriScore
             </span>
             <span className="text-[12px] uppercase font-extrabold tracking-wider bg-surface-raised text-strong px-2 py-0.5 rounded-md border border-border-control/20">
@@ -84,65 +86,51 @@ const CadMainContent: React.FC = () => {
           <h1 className="mt-4 text-center text-2xl font-extrabold text-strong">
             Clinic Admin Dashboard
           </h1>
-          <p className="mt-2 text-center text-[12px] text-muted">
+          <p className="mt-2 text-center text-[12px] text-muted-foreground">
             Secure multi-tenant clinical portal &middot; Authorized medical personnel only
           </p>
         </div>
 
         <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
-          <div className="bg-surface border border-border-control/20 rounded-2xl shadow-sm py-8 px-4 sm:px-10">
-            {loginError && (
-              <div className="mb-4 flex items-center gap-2 rounded-xl bg-status-critical-subtle border border-status-critical/30 px-4 py-3 text-[12px] text-status-critical font-medium">
-                <AlertCircle className="w-4 h-4 flex-shrink-0" />
-                <span>{loginError}</span>
+          <div className="bg-surface border border-border-control rounded-2xl shadow-sm py-8 px-4 sm:px-10">
+            <div className="flex justify-end mb-4">
+              <ThemeToggle compact={true} />
+            </div>
+
+            {(loginError || authError) && (
+              <div
+                role="alert"
+                className="mb-4 flex items-center gap-2 rounded-xl bg-status-critical-subtle border border-status-critical/30 px-4 py-3 text-[12px] text-status-critical font-medium"
+              >
+                <AlertCircle className="w-4 h-4 flex-shrink-0" aria-hidden="true" />
+                <span>{loginError || authError}</span>
               </div>
             )}
 
-            <form onSubmit={handleLogin} className="space-y-4">
-              <div>
-                <label htmlFor="cad-login-email" className="text-[12px] font-semibold text-strong">Email address</label>
-                <input
-                  id="cad-login-email"
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="doctor@hospital.co.ke"
-                  className="mt-1 w-full h-10 px-3 py-2 bg-surface text-foreground text-[12px] rounded-xl border border-border-control outline-none focus-visible:ring-2 focus-visible:ring-focus"
-                />
-              </div>
+            <p className="text-[13px] text-foreground leading-relaxed mb-5">
+              Clinical and administrative access uses OAuth 2.1 Authorization Code + PKCE (S256)
+              with mandatory multi-factor authentication via Keycloak SSO.
+            </p>
 
-              <div>
-                <label htmlFor="cad-login-password" className="text-[12px] font-semibold text-strong">Password</label>
-                <input
-                  id="cad-login-password"
-                  type="password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="mt-1 w-full h-10 px-3 py-2 bg-surface text-foreground text-[12px] rounded-xl border border-border-control outline-none focus-visible:ring-2 focus-visible:ring-focus"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={isSubmitting}
-                className="w-full h-11 px-4 mt-2 bg-brand-mint text-brand-navy rounded-xl font-bold text-[12px] hover:bg-brand-mint/90 transition-colors flex items-center justify-center gap-2 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-focus"
-              >
-                <LogIn className="w-4 h-4" />
-                <span>{isSubmitting ? 'Authenticating...' : 'Sign In to CAD'}</span>
-              </button>
-            </form>
+            <button
+              type="button"
+              onClick={handlePkceLogin}
+              disabled={isRedirecting}
+              className="w-full h-11 px-4 bg-brand text-on-brand rounded-xl font-bold text-[12px] hover:bg-brand-hover transition-colors flex items-center justify-center gap-2 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-60"
+            >
+              <LogIn className="w-4 h-4" aria-hidden="true" />
+              <span>{isRedirecting ? 'Redirecting to Keycloak SSO...' : 'Sign In with Keycloak SSO (PKCE)'}</span>
+            </button>
 
             <div className="mt-6 border-t border-border-control/20 pt-4 text-center">
-              <span className="flex items-center justify-center gap-1 text-[12px] text-muted">
-                <Lock className="w-3.5 h-3.5" />
-                <span>DPA s.46 Processor Compliant &middot; TLS 1.3 Encrypted</span>
+              <span className="flex items-center justify-center gap-1 text-[12px] text-muted-foreground">
+                <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>DPA s.46 Processor Compliant &middot; PKCE S256 &middot; MFA Required</span>
               </span>
             </div>
           </div>
         </div>
-      </div>
+      </main>
     )
   }
 
@@ -180,6 +168,13 @@ const CadMainContent: React.FC = () => {
         {allowedTabs.includes('audit') && <Route path="/audit" component={AuditLogView} />}
         {allowedTabs.includes('settings') && <Route path="/settings" component={TenantSettingsView} />}
         {allowedTabs.includes('platform') && <Route path="/platform">{() => <PlatformOverviewView onNavigate={handleNavigate} />}</Route>}
+        <Route path="/digest">
+          {() => (
+            <Suspense fallback={<div className="p-6 text-sm text-muted-foreground">Loading Hospital Digest...</div>}>
+              <HospitalDigestAdaptationView />
+            </Suspense>
+          )}
+        </Route>
         {/* Fallback to role overview */}
         <Route component={() => overview} />
       </Switch>
@@ -187,13 +182,25 @@ const CadMainContent: React.FC = () => {
   )
 }
 
+/**
+ * Resolve runtime router base path dynamically so CAD works identically whether
+ * mounted behind a path-prefixed gateway (/cad/*) or at the origin root (/).
+ */
+export function getCadRouterBase(): string {
+  if (typeof window === 'undefined') return ''
+  const path = window.location.pathname
+  return path === '/cad' || path.startsWith('/cad/') ? '/cad' : ''
+}
+
 export const CadApp: React.FC = () => {
   return (
-    <CadAuthProvider>
-      <Router>
-        <CadMainContent />
-      </Router>
-    </CadAuthProvider>
+    <ThemeProvider>
+      <CadAuthProvider>
+        <Router base={getCadRouterBase()}>
+          <CadMainContent />
+        </Router>
+      </CadAuthProvider>
+    </ThemeProvider>
   )
 }
 export default CadApp

@@ -67,8 +67,17 @@ export function generateUlid(ts: number = Date.now()): string {
 
 // ── Types & Contracts ──────────────────────────────────────────────────────────
 export type TelemetryEventType =
+  | "session_start"
+  | "session_end"
+  | "product_impression"
+  | "warning_shown"
+  | "add_to_cart_blocked"
+  | "add_to_cart_overridden"
+  | "substitution_offered"
+  | "substitution_accepted"
   | "cart_snapshot"
   | "checkout_completed"
+  | "consent_changed"
   | "swap_accepted"
   | "swap_declined"
   | "obs_metric";
@@ -88,6 +97,7 @@ export interface TelemetryEvent {
   profile_ver: number | null;
   versions: { scoring: string; catalogue: string; ext: string };
   payload: unknown; // validated against a JSON Schema per type
+  sig?: string;
 }
 
 export interface QueuedTelemetryRecord extends TelemetryEvent {
@@ -209,17 +219,24 @@ export interface EnqueueOptions {
   occurredAt?: string;
 }
 
-export async function enqueueTelemetryEvent(options: EnqueueOptions): Promise<string | null> {
-  // 1. Mandatory consent check (T-08: 100% linkage required, no unlinked telemetry)
-  if (!options.consentRef || !options.consentRef.trim()) {
+export async function enqueueTelemetryEvent(options: EnqueueOptions & { consentActive?: boolean }): Promise<string | null> {
+  // 1. Mandatory consent check (Spec §2.3 & T-08: 100% linkage required, wipe on revocation)
+  if (options.consentActive === false || !options.consentRef || !options.consentRef.trim()) {
     telemetryDroppedCount++;
-    console.warn("[Telemetry] Event dropped: missing mandatory consent_ref receipt");
+    console.warn("[Telemetry] Event dropped: missing or inactive consent_ref receipt");
     return null;
   }
   if (!options.shopperRef || !options.shopperRef.trim()) {
     telemetryDroppedCount++;
     console.warn("[Telemetry] Event dropped: missing shopper_ref alias");
     return null;
+  }
+  if (typeof chrome !== "undefined" && chrome.storage?.local) {
+    const c2State = await chrome.storage.local.get("telemetry_consent_c2_active").catch(() => null);
+    if (c2State && c2State.telemetry_consent_c2_active === false) {
+      await purgeTelemetryQueue();
+      return null;
+    }
   }
 
   // 2. Rate guard: 20 events per second per device
@@ -257,6 +274,13 @@ export async function enqueueTelemetryEvent(options: EnqueueOptions): Promise<st
   const eventId = generateUlid(now);
   const clientSeq = await getNextClientSeq();
 
+  const sig =
+    typeof (globalThis as any).NutriSecureTokenStore?.signTelemetryPayload === "function"
+      ? await (globalThis as any).NutriSecureTokenStore.signTelemetryPayload(
+          `${eventId}|${clientSeq}|${options.type}|${options.shopperRef}|${options.consentRef}`,
+        ).catch(() => undefined)
+      : undefined;
+
   const record: QueuedTelemetryRecord = {
     schema: "nutriscore.telemetry/1.1",
     event_id: eventId,
@@ -274,6 +298,7 @@ export async function enqueueTelemetryEvent(options: EnqueueOptions): Promise<st
       ext: options.extVersion || "1.1.0",
     },
     payload: options.payload,
+    ...(sig ? { sig } : {}),
     status: "pending",
     attempts: 0,
     createdAt: now,

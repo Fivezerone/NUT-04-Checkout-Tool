@@ -1,0 +1,8 @@
+@import 'tailwindcss' source(none);
+@source '../dashboard.tsx';
+@source '../options.tsx';
+@source '../app/';
+@source '../../dashboard.html';
+@source '../../options.html';
+@import 'tw-animate-css';
+@import './base.css';

@@ -8,7 +8,7 @@
  */
 
 import { describe, test, expect } from 'vitest';
-import { readFileSync } from 'fs';
+import { readFileSync, existsSync } from 'fs';
 import { resolve, join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -21,13 +21,14 @@ function read(rel: string) { return readFileSync(join(REPO_ROOT, rel), 'utf8'); 
 // ---------------------------------------------------------------------------
 // D-20
 // ---------------------------------------------------------------------------
-describe('D-20 — premium fields race into cache', () => {
-  test('saveProduct uses structuredClone before appendPremiumAssessment', () => {
+describe('D-20 — advisory fields race into cache', () => {
+  test('saveProduct uses structuredClone before appendThresholdAdvisories', () => {
     const src = read('src/extension/background.js');
-    expect(src).toContain('structuredClone(result)');
-    // Must appear BEFORE appendPremiumAssessment call
-    const cloneIdx   = src.indexOf('structuredClone(result)');
-    const enrichIdx  = src.indexOf('appendPremiumAssessment(result');
+    const gpStart = src.indexOf('async function getProductInfo(');
+    expect(gpStart).toBeGreaterThan(-1);
+    const gpBody = src.slice(gpStart, gpStart + 3500);
+    const cloneIdx  = gpBody.indexOf('structuredClone(result)');
+    const enrichIdx = gpBody.indexOf('appendThresholdAdvisories(result');
     expect(cloneIdx).toBeGreaterThan(-1);
     expect(enrichIdx).toBeGreaterThan(cloneIdx);
   });
@@ -56,15 +57,31 @@ describe('D-22 — PII purge on sign-out', () => {
     expect(src).toContain('USER_STORAGE_KEYS');
   });
 
-  test('signOutUser removes USER_STORAGE_KEYS (not just nutri_entitlement)', () => {
+  test('signOutUser removes USER_STORAGE_KEYS from localStorage and chrome.storage.local', async () => {
     const src = read('src/ui/src/services/storage.ts');
     const fnStart = src.indexOf('export const signOutUser');
-    const fnEnd   = src.indexOf('\n};\n', fnStart);
-    const body    = src.slice(fnStart, fnEnd + 5);
+    const fnEnd   = src.indexOf('/** Mark onboarding', fnStart);
+    const body    = src.slice(fnStart, fnEnd);
     expect(body).toContain('USER_STORAGE_KEYS');
     expect(body).toContain('localStorage.removeItem');
-    // Must NOT still use the old .set({ nutriscore_is_premium: false })
     expect(body).not.toContain('nutriscore_is_premium: false');
+
+    const { signOutUser, USER_STORAGE_KEYS } = await import('../../services/storage');
+    const memStore: Record<string, string> = {};
+    for (const k of USER_STORAGE_KEYS) memStore[k] = 'seeded';
+    const prevLS = (globalThis as any).localStorage;
+    (globalThis as any).localStorage = {
+      removeItem: (k: string) => { delete memStore[k]; },
+      getItem: (k: string) => memStore[k] ?? null,
+    };
+    try {
+      await signOutUser();
+      for (const k of USER_STORAGE_KEYS) {
+        expect(memStore[k]).toBeUndefined();
+      }
+    } finally {
+      (globalThis as any).localStorage = prevLS;
+    }
   });
 
   test('setPartialOnboardingData strips mpesaPhone, dob, gender', () => {
@@ -92,20 +109,25 @@ describe('D-22 — PII purge on sign-out', () => {
 // ---------------------------------------------------------------------------
 // D-23
 // ---------------------------------------------------------------------------
-describe('D-23 — CSS @import order', () => {
-  test('index.css imports health-modes.generated.css before theme.css', () => {
-    const src = read('src/ui/src/styles/index.css');
-    const hmIdx = src.indexOf('health-modes.generated.css');
-    const thIdx = src.indexOf('theme.css');
-    expect(hmIdx).toBeGreaterThan(-1);
-    expect(thIdx).toBeGreaterThan(-1);
-    expect(hmIdx).toBeLessThan(thIdx);
-  });
+describe('D-23 — DTCG CSS @import architecture', () => {
+  test('base.css imports Inter Variable, tokens.generated.css, tokens.theme.css, and globals.css without legacy overrides', () => {
+    expect(existsSync(join(REPO_ROOT, 'src/ui/src/styles/index.css'))).toBe(false);
+    expect(existsSync(join(REPO_ROOT, 'src/ui/src/styles/theme.css'))).toBe(false);
+    expect(existsSync(join(REPO_ROOT, 'src/ui/src/styles/tokens.css'))).toBe(false);
+    expect(existsSync(join(REPO_ROOT, 'src/ui/src/styles/health-modes.generated.css'))).toBe(false);
 
-  test('theme.css does NOT contain a @import rule (moved to index.css)', () => {
-    const src = read('src/ui/src/styles/theme.css');
-    // The old import line must be absent
-    expect(src).not.toContain('@import url("./health-modes.generated.css")');
+    const baseCss = read('src/ui/src/styles/base.css');
+    const fontIdx = baseCss.indexOf("@fontsource-variable/inter");
+    const genIdx  = baseCss.indexOf('./tokens.generated.css');
+    const thmIdx  = baseCss.indexOf('./tokens.theme.css');
+    const glbIdx  = baseCss.indexOf('./globals.css');
+    expect(fontIdx).toBeGreaterThan(-1);
+    expect(genIdx).toBeGreaterThan(fontIdx);
+    expect(thmIdx).toBeGreaterThan(genIdx);
+    expect(glbIdx).toBeGreaterThan(thmIdx);
+
+    expect(read('src/ui/src/styles/shopper.css')).toContain("@import './base.css'");
+    expect(read('src/ui/src/styles/cad.css')).toContain("@import './base.css'");
   });
 });
 

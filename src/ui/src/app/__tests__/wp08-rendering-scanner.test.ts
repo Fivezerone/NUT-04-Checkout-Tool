@@ -145,17 +145,17 @@ describe('WP-08: Rendering Hardening & Scanner Resilience Suite', () => {
         message: 'High in sugars: above recommended limit',
       };
 
-      // Under closed shadow:
+      // Under both closed and open shadows (Rule 4 diagnosis stripping is unconditional):
       const renderedClosed = NutriSharedUI._renderWarning(warning, 'Diabetes Risk', true);
       expect(renderedClosed).toContain('Nutritional Advisory');
       expect(renderedClosed).toContain('High in sugars');
-      // Crucial: No condition / disease diagnosis in DOM text
       expect(renderedClosed).not.toContain('Diabetes Risk');
       expect(renderedClosed).not.toMatch(/diabet|hypertens|kidney|renal|obes/i);
 
-      // Under legacy open shadow:
-      const renderedLegacy = NutriSharedUI._renderWarning(warning, 'Diabetes Risk', false);
-      expect(renderedLegacy).toContain('Diabetes Risk');
+      const renderedOpen = NutriSharedUI._renderWarning(warning, 'Diabetes Risk', false);
+      expect(renderedOpen).toContain('Nutritional Advisory');
+      expect(renderedOpen).not.toContain('Diabetes Risk');
+      expect(renderedOpen).not.toMatch(/diabet|hypertens|kidney|renal|obes/i);
     });
 
     it('injectNeutral renders valid neutral state without throwing', () => {

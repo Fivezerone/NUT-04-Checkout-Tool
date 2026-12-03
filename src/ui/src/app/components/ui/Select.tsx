@@ -1,4 +1,4 @@
-import * as React from 'react'
+import * as React from 'preact/compat';
 import { ChevronDown } from 'lucide-react'
 
 export interface SelectOption {
@@ -43,7 +43,7 @@ export const Select = React.forwardRef<HTMLSelectElement, SelectProps>(
                 ))
               : children}
           </select>
-          <ChevronDown className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted" />
+          <ChevronDown className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
         </div>
         {error && <p className="text-[12px] text-status-critical font-medium">{error}</p>}
       </div>

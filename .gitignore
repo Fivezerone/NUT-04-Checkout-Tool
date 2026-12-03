@@ -1,4 +1,4 @@
-﻿node_modules/
+node_modules/
 dist/
 dist-ui/
 .env
@@ -17,6 +17,8 @@ supabase/.cache/
 eslint-report.json
 eslint-report.txt
 publish-report.json
+test-results/
+playwright-report/
 *.zip
 
 # Assessment / log exports (may contain user data)

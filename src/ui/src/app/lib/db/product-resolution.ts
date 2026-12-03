@@ -18,6 +18,7 @@ export interface Observation {
   name: string | null;
   sizeText?: string | null;
   price_minor?: number | null;
+  categoryHint?: string | null;
 }
 
 export interface Resolution {
@@ -200,11 +201,11 @@ export function buildNmeIndexForProduct(retailer: string, p: any): Array<{ key: 
   const entries: Array<{ key: string; value: any }> = [];
   const ret = retailer.toUpperCase();
   const identity = p.Identity || {};
-  const prodId = identity.ProductID || p.productId || p.id;
+  const prodId = identity.ProductID || p.product_id || p.productId || p.id;
   if (!prodId) return entries;
 
   // 1. SKU index
-  const sku = identity.RetailerProductId || identity.ProductID;
+  const sku = identity.RetailerProductId || p.retailer_sku || p.sku || identity.ProductID;
   if (sku) {
     entries.push({ key: `sku:${ret}:${String(sku)}`, value: { product_id: String(prodId) } });
   }
@@ -223,7 +224,7 @@ export function buildNmeIndexForProduct(retailer: string, p: any): Array<{ key: 
   }
 
   // 4. Deterministic K3 index
-  const rawName = identity.ProductName || p.name || "";
+  const rawName = identity.ProductName || p.canonical_name || p.name || "";
   const normName = normalizeProductName(rawName);
   const brand = extractBrand(rawName, identity.Brand || p.brand);
   const size = extractSize(identity.PackageSize || p.package_size || rawName);
@@ -236,6 +237,88 @@ export function buildNmeIndexForProduct(retailer: string, p: any): Array<{ key: 
   entries.push({ key: blk, value: { product_id: String(prodId), is_blk: true } });
 
   return entries;
+}
+
+// ── M4 Scoring Helpers ────────────────────────────────────────────────────────
+
+function jaroWinkler(s1: string, s2: string): number {
+  if (s1 === s2) return 1.0;
+  if (!s1 || !s2) return 0;
+  const maxDist = Math.floor(Math.max(s1.length, s2.length) / 2) - 1;
+  const m1 = new Array(s1.length).fill(false);
+  const m2 = new Array(s2.length).fill(false);
+  let matches = 0;
+  for (let i = 0; i < s1.length; i++) {
+    const start = Math.max(0, i - maxDist);
+    const end = Math.min(i + maxDist + 1, s2.length);
+    for (let j = start; j < end; j++) {
+      if (!m2[j] && s1[i] === s2[j]) {
+        m1[i] = true;
+        m2[j] = true;
+        matches++;
+        break;
+      }
+    }
+  }
+  if (matches === 0) return 0;
+  let k = 0;
+  let transpositions = 0;
+  for (let i = 0; i < s1.length; i++) {
+    if (!m1[i]) continue;
+    while (!m2[k]) k++;
+    if (s1[i] !== s2[k]) transpositions++;
+    k++;
+  }
+  const jaro =
+    (matches / s1.length + matches / s2.length + (matches - transpositions / 2) / matches) / 3;
+  let prefix = 0;
+  for (let i = 0; i < Math.min(4, s1.length, s2.length); i++) {
+    if (s1[i] === s2[i]) prefix++;
+    else break;
+  }
+  return jaro + prefix * 0.1 * (1 - jaro);
+}
+
+function char3GramCosine(a: string, b: string): number {
+  const grams = (str: string): Map<string, number> => {
+    const map = new Map<string, number>();
+    const clean = `  ${str.toLowerCase()}  `;
+    for (let i = 0; i <= clean.length - 3; i++) {
+      const g = clean.slice(i, i + 3);
+      map.set(g, (map.get(g) || 0) + 1);
+    }
+    return map;
+  };
+  const ga = grams(a);
+  const gb = grams(b);
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (const [k, v] of ga.entries()) {
+    na += v * v;
+    const vb = gb.get(k);
+    if (vb) dot += v * vb;
+  }
+  for (const v of gb.values()) nb += v * v;
+  const denom = Math.sqrt(na) * Math.sqrt(nb);
+  return denom > 0 ? dot / denom : 0;
+}
+
+function calibratedMatchProbability(features: {
+  tokenJw: number;
+  trigramCos: number;
+  sizeRatio: number;
+  brandEq: number;
+  catAgree: number;
+}): number {
+  const z =
+    -4.8 +
+    3.6 * features.tokenJw +
+    2.4 * features.trigramCos +
+    1.8 * features.sizeRatio +
+    1.1 * features.brandEq +
+    0.7 * features.catAgree;
+  return 1 / (1 + Math.exp(-z));
 }
 
 // ── NME v2 Batch Resolution (M1–M5 Cascade) ───────────────────────────────────
@@ -340,7 +423,7 @@ export async function resolveBatch(
       }
     }
 
-    // ── M4: Candidates from blocking key scored by token similarity & size/brand agreement ──
+    // ── M4: Candidates from blocking key scored by calibrated logistic M4 ───────
     if (!resolved && obs.name && indexStore) {
       const brand = extractBrand(obs.name);
       const size = extractSize(obs.sizeText || obs.name);
@@ -358,15 +441,36 @@ export async function resolveBatch(
           const cand = await fetchProduct(cid);
           if (!cand) continue;
           const candName = cand.Identity?.ProductName || cand.name || "";
-          const tokenSim = computeTokenSetSimilarity(obs.name, candName);
+          const normObs = normalizeProductName(obs.name);
+          const normCand = normalizeProductName(candName);
+          const tokenSim = Math.max(
+            computeTokenSetSimilarity(obs.name, candName),
+            jaroWinkler(normObs, normCand),
+          );
+          const trigramCos = char3GramCosine(normObs, normCand);
           const candSize = extractSize(cand.Identity?.PackageSize || candName);
-          const sizeAgreement = (size.value && candSize.value && size.value === candSize.value) ? 1.0 : (size.value && candSize.value) ? 0.3 : 0.7;
+          const sizeRatio =
+            size.value && candSize.value
+              ? Math.min(size.value, candSize.value) / Math.max(size.value, candSize.value)
+              : 0.7;
           const candBrand = extractBrand(candName, cand.Identity?.Brand);
-          const brandAgreement = brand === candBrand ? 1.0 : 0.5;
+          const brandEq = brand === candBrand ? 1.0 : 0.0;
+          const catAgree =
+            obs.categoryHint &&
+            cand.Classification?.NutritionCategory &&
+            obs.categoryHint.toLowerCase() === String(cand.Classification.NutritionCategory).toLowerCase()
+              ? 1.0
+              : 0.5;
 
-          const combined = 0.6 * tokenSim + 0.25 * sizeAgreement + 0.15 * brandAgreement;
-          if (combined > bestScore) {
-            bestScore = combined;
+          const prob = calibratedMatchProbability({
+            tokenJw: tokenSim,
+            trigramCos,
+            sizeRatio,
+            brandEq,
+            catAgree,
+          });
+          if (prob > bestScore) {
+            bestScore = prob;
             bestProd = cand;
           }
         }
@@ -396,7 +500,23 @@ export async function resolveBatch(
       }
     }
 
-    // ── M5: Category fallback / Unresolved ──
+    // ── M5: Generic KFCT category fallback (display-only; never blocks/swaps) ─
+    if (!resolved && obs.categoryHint && indexStore) {
+      const catKey = `cat:${obs.categoryHint.trim().toLowerCase()}`;
+      const catHit = await indexStore.get(catKey);
+      if (catHit?.generic_product) {
+        resolved = {
+          productId: String(catHit.generic_product.productId || catKey),
+          method: "M5",
+          p: 0.5,
+          product: {
+            ...catHit.generic_product,
+            Validation: { ReviewState: "ESTIMATED" },
+            displayOnly: true,
+          },
+        };
+      }
+    }
     if (!resolved) {
       resolved = {
         productId: null,
@@ -411,6 +531,82 @@ export async function resolveBatch(
 
   await tx.done;
   return resolutions;
+}
+
+/**
+ * Pure in-memory M1–M4 resolution helper reusing `buildNmeIndexForProduct` and calibrated scoring.
+ */
+export function resolveProductIdentity(
+  obs: Observation,
+  catalog: any[],
+): { productId: string | null; method: string | null; p: number; reviewState: string } {
+  const ret = String(obs.retailer || "NAIVAS").toUpperCase();
+  const byId = new Map<string, any>();
+  const singleIdx = new Map<string, string>();
+  const blkIdx = new Map<string, string[]>();
+
+  for (const prod of catalog) {
+    const pid = String(prod.Identity?.ProductID || prod.product_id || prod.productId || prod.id || "");
+    if (!pid) continue;
+    byId.set(pid, prod);
+    for (const entry of buildNmeIndexForProduct(ret, prod)) {
+      if (entry.value?.is_blk) {
+        const list = blkIdx.get(entry.key) || [];
+        list.push(pid);
+        blkIdx.set(entry.key, list);
+      } else if (entry.value?.product_id && !singleIdx.has(entry.key)) {
+        singleIdx.set(entry.key, String(entry.value.product_id));
+      }
+    }
+  }
+
+  const pick = (pid: string | undefined, method: string, p: number) => {
+    if (!pid) return null;
+    const prod = byId.get(pid);
+    if (!prod) return null;
+    const rs = String(prod.Validation?.ReviewState || prod.review_state || "ESTIMATED").toUpperCase();
+    return { productId: pid, method, p, reviewState: p >= 0.92 ? rs : "ESTIMATED" };
+  };
+
+  if (obs.gtin) {
+    const hit = pick(singleIdx.get(`gtin:${String(obs.gtin).trim()}`), "M1", 1.0);
+    if (hit) return hit;
+  }
+  if (obs.sku) {
+    const hit = pick(singleIdx.get(`sku:${ret}:${String(obs.sku).trim()}`), "M2", 0.99);
+    if (hit) return hit;
+  }
+  if (obs.name) {
+    const normName = normalizeProductName(obs.name);
+    const brand = extractBrand(obs.name);
+    const size = extractSize(obs.sizeText || obs.name);
+    const hit = pick(singleIdx.get(buildK3Key(ret, brand, normName, size)), "M3", 0.99);
+    if (hit) return hit;
+
+    const cands = blkIdx.get(buildBlkKey(ret, brand, getSizeBucket(size))) || [];
+    let bestPid: string | null = null;
+    let bestScore = 0;
+    for (const cid of cands) {
+      const c = byId.get(cid);
+      const cName = c?.Identity?.ProductName || c?.canonical_name || c?.name || "";
+      const nCand = normalizeProductName(cName);
+      const score = calibratedMatchProbability({
+        tokenJw: Math.max(computeTokenSetSimilarity(obs.name, cName), jaroWinkler(normName, nCand)),
+        trigramCos: char3GramCosine(normName, nCand),
+        sizeRatio: 0.9,
+        brandEq: brand === extractBrand(cName, c?.brand) ? 1.0 : 0.0,
+        catAgree: 0.5,
+      });
+      if (score > bestScore) {
+        bestScore = score;
+        bestPid = cid;
+      }
+    }
+    if (bestPid && bestScore >= 0.80) {
+      return pick(bestPid, "M4", Number(bestScore.toFixed(3)))!;
+    }
+  }
+  return { productId: null, method: null, p: 0, reviewState: "UNVERIFIED" };
 }
 
 // ── Rebuild NME Index from Existing Product Stores ─────────────────────────────

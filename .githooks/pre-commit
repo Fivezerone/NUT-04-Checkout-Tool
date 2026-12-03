@@ -1,96 +1,76 @@
 #!/bin/sh
 # ─────────────────────────────────────────────────────────────────────────────
-# NUT-04 Pre-Commit Hook
-# Runs on every `git commit`. Enforces:
-#   1. Prettier formatting on staged files
-#   2. ESLint on staged JS/TS files
-#   3. Gitleaks secret scanning on staged diffs
-#   4. db.js rebuild if db.ts changed
+# NUT-04 Pre-Commit Hook (Rule 1 Docker-aware)
+# Enforces:
+#   1. Zero tracked secrets & zero hardcoded PII/clinic identifiers
+#   2. Prettier formatting
+#   3. ESLint static checks
+#   4. Gitleaks secret scanning on staged diffs
+#   5. db.js sync check when db.ts changes
 # ─────────────────────────────────────────────────────────────────────────────
 
-set -e
+set -eu
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
-echo ""
-echo "${YELLOW}═══════════════════════════════════════════════════${NC}"
-echo "${YELLOW}  NUT-04 Pre-Commit Quality Gates${NC}"
-echo "${YELLOW}═══════════════════════════════════════════════════${NC}"
-echo ""
-
-# Collect staged files (exclude deleted files)
 STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACM)
-
 if [ -z "$STAGED_FILES" ]; then
   echo "${GREEN}✓ No staged files to check.${NC}"
   exit 0
 fi
 
-# ─── Gate 1: Prettier Formatting ──────────────────────────────────────────────
-echo "${YELLOW}▸ Gate 1/4: Checking formatting (Prettier)...${NC}"
-if ! npx prettier --check .; then
-  echo ""
-  echo "${RED}✗ Formatting check failed.${NC}"
-  echo "  Run: npx prettier --write ."
+# Run checks inside running toolchain container if available (AGENTS.md Rule 1)
+run_in_toolchain() {
+  if command -v docker >/dev/null 2>&1 && docker compose ps --status running -q toolchain >/dev/null 2>&1 && [ -n "$(docker compose ps --status running -q toolchain 2>/dev/null || true)" ]; then
+    docker compose exec -T toolchain "$@"
+  elif command -v npm >/dev/null 2>&1; then
+    "$@"
+  else
+    echo "${RED}✗ Neither running Docker toolchain nor local npm available.${NC}"
+    echo "  Start the dev stack first: ./bin/nut up -d toolchain (or .\\bin\\nut.ps1 up -d toolchain)"
+    exit 1
+  fi
+}
+
+echo "${YELLOW}▸ Gate 1/5: Checking staged secrets & PII guards...${NC}"
+run_in_toolchain node scripts/check-no-secrets-tracked.mjs
+run_in_toolchain node scripts/check-no-hardcoded-data.mjs
+
+echo "${YELLOW}▸ Gate 2/5: Checking formatting (Prettier)...${NC}"
+if ! run_in_toolchain npx prettier --check .; then
+  echo "${RED}✗ Formatting check failed. Run Prettier inside toolchain.${NC}"
   exit 1
 fi
-echo "${GREEN}  ✓ All files formatted correctly.${NC}"
-echo ""
 
-# ─── Gate 2: ESLint ───────────────────────────────────────────────────────────
-echo "${YELLOW}▸ Gate 2/4: Linting files (ESLint)...${NC}"
-if ! npx eslint . --quiet; then
-  echo ""
+echo "${YELLOW}▸ Gate 3/5: Linting files (ESLint)...${NC}"
+if ! run_in_toolchain npm run lint; then
   echo "${RED}✗ Lint check failed. Fix errors above before committing.${NC}"
   exit 1
 fi
-echo "${GREEN}  ✓ No lint errors.${NC}"
-echo ""
 
-# ─── Gate 3: Gitleaks Secret Scan ─────────────────────────────────────────────
-echo "${YELLOW}▸ Gate 3/4: Scanning for secrets (Gitleaks)...${NC}"
-
-if command -v gitleaks >/dev/null 2>&1; then
+echo "${YELLOW}▸ Gate 4/5: Scanning staged diff for secrets (Gitleaks)...${NC}"
+if command -v docker >/dev/null 2>&1 && docker compose ps --status running -q toolchain >/dev/null 2>&1 && [ -n "$(docker compose ps --status running -q toolchain 2>/dev/null || true)" ]; then
+  if docker compose exec -T toolchain sh -c "command -v gitleaks >/dev/null 2>&1"; then
+    docker compose exec -T toolchain gitleaks protect --staged --config .gitleaks.toml --verbose
+  fi
+elif command -v gitleaks >/dev/null 2>&1; then
   gitleaks protect --staged --config .gitleaks.toml --verbose
-  if [ $? -ne 0 ]; then
-    echo ""
-    echo "${RED}✗ Gitleaks detected secrets in staged changes!${NC}"
-    echo "  Remove the secrets and try again."
-    exit 1
-  fi
-  echo "${GREEN}  ✓ No secrets detected.${NC}"
 else
-  echo "${YELLOW}  ⚠ Gitleaks not installed locally. Skipping.${NC}"
-  echo "    Install: https://github.com/gitleaks/gitleaks#installing"
+  echo "${YELLOW}  ⚠ Gitleaks unavailable on host; ensure CI security-gates runs on PR.${NC}"
 fi
-echo ""
 
-# ─── Gate 4: Rebuild db.js if db.ts Changed ───────────────────────────────────
-if echo "$STAGED_FILES" | grep -q "src/ui/src/app/lib/db.ts"; then
-  echo "${YELLOW}▸ Gate 4/4: db.ts changed — rebuilding db.js...${NC}"
-
-  npm run build:db
-  if [ $? -ne 0 ]; then
-    echo "${RED}✗ npm run build:db failed. Commit aborted.${NC}"
-    exit 1
-  fi
-
+if echo "$STAGED_FILES" | grep -q "src/ui/src/app/lib/db"; then
+  echo "${YELLOW}▸ Gate 5/5: db.ts changed — verifying db.js build...${NC}"
+  run_in_toolchain npm run build:db
   if git diff --name-only | grep -q "src/extension/db.js"; then
-    echo "  Auto-staging updated db.js..."
     git add src/extension/db.js
   fi
-  echo "${GREEN}  ✓ db.js rebuilt and staged.${NC}"
 else
-  echo "${GREEN}▸ Gate 4/4: db.ts unchanged. Skipping db.js rebuild.${NC}"
+  echo "${GREEN}▸ Gate 5/5: db sources unchanged.${NC}"
 fi
 
-echo ""
-echo "${GREEN}═══════════════════════════════════════════════════${NC}"
-echo "${GREEN}  All gates passed. Committing...${NC}"
-echo "${GREEN}═══════════════════════════════════════════════════${NC}"
-echo ""
-
+echo "${GREEN}✓ All pre-commit gates passed.${NC}"
 exit 0

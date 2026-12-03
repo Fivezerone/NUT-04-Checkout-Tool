@@ -3,8 +3,6 @@
 -- NUT-04 Checkout Tool — Real-Time Event Stream & Replay Buffer (N6, F-07, G-06)
 -- References: Blueprint §3.6 (N6), §4.2; ADR-002, ADR-004
 
-BEGIN;
-
 -- ---------------------------------------------------------------------------
 -- 1. Real-Time Stream Events Table (Replay Buffer, Blueprint §3.6)
 -- Buffer for Last-Event-ID resume (10m TTL / 5,000 events window per scope)
@@ -61,4 +59,7 @@ BEGIN
   END IF;
 END $$;
 
-COMMIT;
+-- migrate:down
+DROP POLICY IF EXISTS stream_events_tenant_isolation ON public.stream_events;
+DROP TABLE IF EXISTS public.stream_cursors CASCADE;
+DROP TABLE IF EXISTS public.stream_events CASCADE;

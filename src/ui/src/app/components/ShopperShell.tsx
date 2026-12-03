@@ -1,31 +1,53 @@
-import React, { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'preact/hooks'
+import { lazy, Suspense } from 'preact/compat'
+import { Route, Router, Switch } from 'wouter'
+import { useHashLocation } from 'wouter/use-hash-location'
 import {
   Home,
   Clock,
   HeartPulse,
   ShieldCheck,
   ArrowLeft,
-  Settings2,
-  Trash2,
   RefreshCw,
-  ShoppingBag,
-  AlertTriangle,
   Sparkles,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { ChartBox } from './ChartBox'
 import { DonutChart, LineTrend, StackedHBarChart, type StackedHBar } from './charts/Charts'
-import { GradeBadge, KpiCard, TargetMeter, ConfirmDialog, ConditionChip, DataTable, Badge, Banner } from './ui'
+import { GradeBadge } from './ui/GradeBadge'
+import { KpiCard } from './ui/KpiCard'
+import { TargetMeter } from './ui/TargetMeter'
+import { ConditionChip } from './ui/ConditionChip'
+import type { LegalDoc } from '../legal/decoyLegalDocs'
+
+const ShopperHistoryPanel = lazy(() => import('./ShopperHistoryPanel'))
+const ShopperCarePlanTab = lazy(() =>
+  import('./ShopperAccountTabs').then((m) => ({ default: m.ShopperCarePlanTab })),
+)
+const ShopperPrivacyTab = lazy(() =>
+  import('./ShopperAccountTabs').then((m) => ({ default: m.ShopperPrivacyTab })),
+)
+const ConsentDocModal = lazy(() =>
+  import('./ConsentDocModal').then((m) => ({ default: m.ConsentDocModal })),
+)
+const ConfirmDialog = lazy(() =>
+  import('./ui/ConfirmDialog').then((m) => ({ default: m.ConfirmDialog })),
+)
 import {
-  getAllEntries,
+  getEntriesInRange,
   purgeAll,
   deleteLedgerEntry,
   purgeLedgerOlderThan,
+  resolveTimeframe,
   calculateAnalytics,
 } from '../lib/db'
-import { getTimeframe, retentionCutoff, TIMEFRAME_OPTIONS, type TimeframeKey } from '../lib/timeframes'
 import {
-  GRADE_LABEL,
+  getTimeframe,
+  retentionCutoff,
+  TIMEFRAME_OPTIONS,
+  type TimeframeKey,
+} from '../lib/timeframes'
+import {
   GRADE_ORDER,
   gradeColorVar,
   type ShoppingLedgerRow,
@@ -33,7 +55,9 @@ import {
   type DashboardViewModel,
 } from '../lib/nutriscore'
 import { useTheme } from '../context/ThemeContext'
-import { ChromeExtensionStorage } from '../../services/storage'
+import type { ChromeExtensionStorage } from '../../services/storage'
+
+import type { DisplayLanguage } from './ShopperAccountTabs'
 
 export type ShopperDestination = 'home' | 'history' | 'careplan' | 'privacy'
 
@@ -50,25 +74,60 @@ const RETAILER_OPTIONS = [
 
 type RetailerKey = (typeof RETAILER_OPTIONS)[number]['value']
 
-export function ShopperShell({ onBack }: ShopperShellProps) {
-  const [destination, setDestination] = useState<ShopperDestination>('home')
+const ROUTE_BY_DEST: Record<ShopperDestination, string> = {
+  home: '/overview',
+  history: '/history',
+  careplan: '/care',
+  privacy: '/privacy',
+}
+
+function destinationFromPath(path: string): ShopperDestination {
+  const clean = (path || '/').toLowerCase()
+  if (clean.startsWith('/history')) return 'history'
+  if (clean.startsWith('/care')) return 'careplan'
+  if (clean.startsWith('/privacy')) return 'privacy'
+  return 'home'
+}
+
+function isEntryFlagged(item: ShoppingLedgerRow): boolean {
+  const rf = (item as ShoppingLedgerRow & { riskFlags?: Record<string, boolean> }).riskFlags
+  if (rf && (rf.diabetes || rf.hypertension || rf.renal || rf.obesity || rf.cvd)) {
+    return true
+  }
+  const snap = item.nutritionSnapshot
+  const sod = snap?.sodiumMg ?? null
+  const sug = snap?.sugarsG ?? null
+  const sat = snap?.satFatG ?? null
+  return (sod !== null && sod > 600) || (sug !== null && sug > 10) || (sat !== null && sat > 5)
+}
+
+function ShopperShellInner({ onBack }: ShopperShellProps) {
+  const [location, setLocation] = useHashLocation()
+  const destination = destinationFromPath(location)
+
   const [entries, setEntries] = useState<ShoppingLedgerRow[]>([])
   const [loading, setLoading] = useState(true)
   const [range, setRange] = useState<TimeframeKey>('week')
   const [retailerFilter, setRetailerFilter] = useState<RetailerKey>('all')
   const [selectedGrade, setSelectedGrade] = useState<string | null>(null)
   const [showClearConfirm, setShowClearConfirm] = useState(false)
+  const [activeLegalDoc, setActiveLegalDoc] = useState<LegalDoc | null>(null)
   const [userData, setUserData] = useState<Partial<ChromeExtensionStorage> | null>(null)
+  const [language, setLanguage] = useState<DisplayLanguage>('en')
+  const timeframeRefs = useRef<Array<HTMLButtonElement | null>>([])
   const { activeTheme } = useTheme()
 
-  // Load entries on mount with 90-day retention enforcement
+  const navigateTo = (dest: ShopperDestination) => {
+    setLocation(ROUTE_BY_DEST[dest])
+  }
+
   const loadData = async () => {
     try {
       setLoading(true)
-      // ADR-005 & §4.10: enforce 3-month retention on mount
-      await purgeLedgerOlderThan(retentionCutoff())
-      const all = await getAllEntries()
-      setEntries(all)
+      const cutoff = retentionCutoff()
+      await purgeLedgerOlderThan(cutoff)
+      const retained = await getEntriesInRange(cutoff, Date.now())
+      setEntries(retained)
     } catch (err) {
       console.warn('[ShopperShell] Load error:', err)
       toast.error('Failed to load shopping records')
@@ -81,41 +140,50 @@ export function ShopperShell({ onBack }: ShopperShellProps) {
     loadData()
     if (typeof chrome !== 'undefined' && chrome.storage?.local) {
       chrome.storage.local.get(null, (res) => {
-        setUserData(res as Partial<ChromeExtensionStorage>)
+        const stored = res as Partial<ChromeExtensionStorage>
+        setUserData(stored)
+        if (stored?.preferred_language === 'en' || stored?.preferred_language === 'sw') {
+          setLanguage(stored.preferred_language)
+        }
       })
+    } else if (typeof localStorage !== 'undefined') {
+      const savedLang = localStorage.getItem('ns_lang')
+      if (savedLang === 'en' || savedLang === 'sw') {
+        setLanguage(savedLang)
+      }
     }
   }, [])
 
-  // Filter entries: strictly exclude removed items and apply timeframe + retailer
+  const handleLanguageChange = (next: DisplayLanguage) => {
+    setLanguage(next)
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      chrome.storage.local.set({ preferred_language: next })
+    } else if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('ns_lang', next)
+    }
+    toast.success('Display language updated')
+  }
+
   const filtered = useMemo(() => {
     const tf = getTimeframe(range)
-    const start = tf.start
+    const cutoff = retentionCutoff()
+    const effectiveStart = Math.max(tf.start, cutoff)
     return entries.filter((e) => {
-      const inTime = e.addedAt >= start
+      const inTime = e.addedAt >= effectiveStart && e.addedAt <= tf.end
       const inRetailer =
         retailerFilter === 'all' || (e.retailer && e.retailer.toUpperCase() === retailerFilter)
-      const notRemoved = e.status !== 'removed'
-      return inTime && inRetailer && notRemoved
+      return inTime && inRetailer && e.status !== 'removed'
     })
   }, [entries, range, retailerFilter])
 
-  // Drilldown by grade if donut slice selected
   const drillDownFiltered = useMemo(() => {
     if (!selectedGrade) return filtered
-    return filtered.filter((e) => (e.gradeSnapshot || (e as any).grade) === selectedGrade)
+    return filtered.filter((e) => (e.gradeSnapshot || (e as { grade?: string }).grade) === selectedGrade)
   }, [filtered, selectedGrade])
 
   const analytics = useMemo<DashboardViewModel | null>(() => {
     if (!entries.length) return null
-    const tf = getTimeframe(range)
-    return calculateAnalytics(filtered, entries.length, {
-      windowStart: tf.start,
-      windowEnd: tf.end,
-      bucketUnit: tf.bucket,
-      bucketCount: tf.bucket === 'hour' ? 24 : tf.bucket === 'day' ? 30 : 12,
-      tickLabelFormat: 'short',
-      tickLabelFn: (ts: number) => new Date(ts).toLocaleDateString([], { month: 'short', day: 'numeric' }),
-    })
+    return calculateAnalytics(filtered, entries.length, resolveTimeframe(range))
   }, [filtered, entries.length, range])
 
   const basketData = useMemo(() => {
@@ -147,72 +215,65 @@ export function ShopperShell({ onBack }: ShopperShellProps) {
     cvd: 0,
     kidney: 0,
     obesity: 0,
+    flaggedItems: 0,
   }
   const totalAlerts =
+    alertCounts.flaggedItems ??
     alertCounts.diabetes +
-    alertCounts.hypertension +
-    alertCounts.cvd +
-    alertCounts.kidney +
-    alertCounts.obesity
+      alertCounts.hypertension +
+      alertCounts.cvd +
+      alertCounts.kidney +
+      alertCounts.obesity
 
-  // Longitudinal timeframe deltas (vs previous equivalent period)
+  // Delta eligibility: require >= 3 items in both current & previous periods, within 3-month cutoff
   const previousPeriodMetrics = useMemo(() => {
     const tf = getTimeframe(range)
-    if (!tf.previous) return null
+    const cutoff = retentionCutoff()
+    if (!tf.previous || tf.previous.end < cutoff) return null
 
+    const prevStart = Math.max(cutoff, tf.previous.start)
+    const prevEnd = tf.previous.end
     const prevEntries = entries.filter((e) => {
-      const inTime = e.addedAt >= tf.previous!.start && e.addedAt <= tf.previous!.end
+      const inTime = e.addedAt >= prevStart && e.addedAt <= prevEnd
       const inRetailer =
         retailerFilter === 'all' || (e.retailer && e.retailer.toUpperCase() === retailerFilter)
-      const notRemoved = e.status !== 'removed'
-      return inTime && inRetailer && notRemoved
+      return inTime && inRetailer && e.status !== 'removed'
     })
 
-    if (prevEntries.length === 0) return null
+    if (prevEntries.length < 3 || filtered.length < 3) return null
 
-    let prevA = 0
-    let prevB = 0
+    let prevGood = 0
     let prevTotal = 0
     let prevAlerts = 0
 
     for (const e of prevEntries) {
-      const g = (e.gradeSnapshot || (e as any).grade || '').toUpperCase()
-      if (g === 'A') {
-        prevA++
-        prevTotal++
-      } else if (g === 'B') {
-        prevB++
+      const g = (e.gradeSnapshot || (e as { grade?: string }).grade || '').toUpperCase()
+      if (g === 'A' || g === 'B') {
+        prevGood++
         prevTotal++
       } else if (g === 'C' || g === 'D' || g === 'E') {
         prevTotal++
       }
-
-      const snap = e.nutritionSnapshot
-      const sod = snap?.sodiumMg ?? (e as any).sodiumMg ?? null
-      const sug = snap?.sugarsG ?? (e as any).sugarsG ?? null
-      const sat = snap?.satFatG ?? (e as any).satFatG ?? null
-
-      if (sod !== null && sod > 600) prevAlerts++
-      if (sug !== null && sug > 10) prevAlerts++
-      if (sat !== null && sat > 5) prevAlerts++
+      if (isEntryFlagged(e)) prevAlerts++
     }
 
-    const prevQualityPct = prevTotal > 0 ? Math.round(((prevA + prevB) / prevTotal) * 100) : null
+    const prevQualityPct = prevTotal >= 3 ? Math.round((prevGood / prevTotal) * 100) : null
     const periodLabel =
       range === 'week' ? 'vs last week' : range === 'month' ? 'vs last month' : 'vs yesterday'
 
     return {
       prevTotal,
+      prevEntryCount: prevEntries.length,
       prevQualityPct,
       prevAlerts,
       periodLabel,
     }
-  }, [entries, range, retailerFilter])
+  }, [entries, filtered.length, range, retailerFilter])
 
   const abDelta =
     previousPeriodMetrics &&
     previousPeriodMetrics.prevQualityPct !== null &&
-    totalRated > 0
+    totalRated >= 3
       ? {
           value: qualityPct - previousPeriodMetrics.prevQualityPct,
           label: previousPeriodMetrics.periodLabel,
@@ -221,7 +282,7 @@ export function ShopperShell({ onBack }: ShopperShellProps) {
       : undefined
 
   const alertsDelta =
-    previousPeriodMetrics && filtered.length > 0
+    previousPeriodMetrics && filtered.length >= 3 && previousPeriodMetrics.prevEntryCount >= 3
       ? {
           value: totalAlerts - previousPeriodMetrics.prevAlerts,
           label: previousPeriodMetrics.periodLabel,
@@ -229,7 +290,6 @@ export function ShopperShell({ onBack }: ShopperShellProps) {
         }
       : undefined
 
-  // Nutrient adherence percentages
   const nutrientAdherence = useMemo(() => {
     let sodiumOk = 0
     let sugarOk = 0
@@ -238,9 +298,9 @@ export function ShopperShell({ onBack }: ShopperShellProps) {
 
     for (const item of filtered) {
       const snap = item.nutritionSnapshot
-      const sod = snap?.sodiumMg ?? (item as any).sodiumMg ?? null
-      const sug = snap?.sugarsG ?? (item as any).sugarsG ?? null
-      const sat = snap?.satFatG ?? (item as any).satFatG ?? null
+      const sod = snap?.sodiumMg ?? null
+      const sug = snap?.sugarsG ?? null
+      const sat = snap?.satFatG ?? null
 
       if (sod !== null || sug !== null || sat !== null) {
         totalWithData++
@@ -258,10 +318,8 @@ export function ShopperShell({ onBack }: ShopperShellProps) {
     }
   }, [filtered])
 
-  // Category breakdown for StackedHBarChart
   const categoryData = useMemo((): StackedHBar[] => {
     const VALID_GRADES = new Set(['A', 'B', 'C', 'D', 'E'])
-    const GRADE_ORDER_LOCAL = ['A', 'B', 'C', 'D', 'E']
     const catMap: Record<string, Record<string, { spend: number; count: number }>> = {}
     for (const item of drillDownFiltered) {
       const cat = item.category || 'Other'
@@ -276,14 +334,14 @@ export function ShopperShell({ onBack }: ShopperShellProps) {
 
     const result: StackedHBar[] = []
     for (const [catName, grades] of Object.entries(catMap)) {
-      const segments = GRADE_ORDER_LOCAL.filter((g) => (grades[g]?.spend ?? 0) > 0).map((g) => ({
+      const segments = GRADE_ORDER.filter((g) => (grades[g]?.spend ?? 0) > 0).map((g) => ({
         grade: g,
         price: Math.round(grades[g].spend),
         color: gradeColorVar(g as Grade),
       }))
       if (segments.length === 0) continue
       const totalPrice = segments.reduce((sum, seg) => sum + seg.price, 0)
-      const totalItems = GRADE_ORDER_LOCAL.reduce((sum, g) => sum + (grades[g]?.count ?? 0), 0)
+      const totalItems = GRADE_ORDER.reduce((sum, g) => sum + (grades[g]?.count ?? 0), 0)
       result.push({
         id: catName,
         label: `${catName} (${totalItems})`,
@@ -294,14 +352,13 @@ export function ShopperShell({ onBack }: ShopperShellProps) {
     return result.sort((a, b) => b.totalPrice - a.totalPrice).slice(0, 6)
   }, [drillDownFiltered])
 
-  // Trend data points
+  // Preserve null gaps instead of coercing missing buckets to 0 (D-36)
   const trendData = useMemo(() => {
     const raw = analytics?.nutrientTrends?.data || []
-    const firstNonZero = raw.findIndex(
-      (d) => (d.sodiumMg ?? 0) > 0 || (d.sugarsG ?? 0) > 0 || (d.satFatG ?? 0) > 0,
+    const firstNonNull = raw.findIndex(
+      (d) => d.sodiumMg !== null || d.sugarsG !== null || d.satFatG !== null,
     )
-    const sliced = firstNonZero <= 0 ? raw : raw.slice(firstNonZero)
-
+    const sliced = firstNonNull <= 0 ? raw : raw.slice(firstNonNull)
     const tickMap = new Map((analytics?.nutrientTrends?.ticks || []).map((t) => [t.ts, t.label]))
 
     return sliced.map((d, i) => {
@@ -313,15 +370,15 @@ export function ShopperShell({ onBack }: ShopperShellProps) {
         id: `bucket-${d.ts || i}`,
         ts: d.ts,
         label,
-        sodium: d.sodiumMg ?? 0,
-        sugar: d.sugarsG ?? 0,
-        satFat: d.satFatG ?? 0,
+        sodium: d.sodiumMg ?? null,
+        sugar: d.sugarsG ?? null,
+        satFat: d.satFatG ?? null,
         hasData: d.sodiumMg !== null || d.sugarsG !== null || d.satFatG !== null,
       }
     })
   }, [analytics])
 
-  const handleDeleteItem = async (id: string) => {
+  const handleDeleteItem = (id: string) => {
     const itemToDelete = entries.find((e) => e.id === id)
     if (!itemToDelete) return
     setEntries((prev) => prev.filter((e) => e.id !== id))
@@ -334,10 +391,10 @@ export function ShopperShell({ onBack }: ShopperShellProps) {
           console.warn('Failed to delete item from storage', err)
         }
       }
-    }, 5000)
+    }, 8000)
 
     toast('Removed item from ledger', {
-      duration: 5000,
+      duration: 8000,
       action: {
         label: 'Undo',
         onClick: () => {
@@ -361,597 +418,444 @@ export function ShopperShell({ onBack }: ShopperShellProps) {
     }
   }
 
+  const handleTimeframeKeyDown = (idx: number, e: KeyboardEvent) => {
+    const len = TIMEFRAME_OPTIONS.length
+    let nextIdx: number | null = null
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % len
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + len) % len
+    else if (e.key === 'Home') nextIdx = 0
+    else if (e.key === 'End') nextIdx = len - 1
+    if (nextIdx !== null) {
+      e.preventDefault()
+      setRange(TIMEFRAME_OPTIONS[nextIdx].key)
+      timeframeRefs.current[nextIdx]?.focus()
+    }
+  }
+
   const clinicName = userData?.tenant_name || 'Primary Care Clinical Unit'
 
-  return (
-    <div className="min-h-screen bg-canvas text-foreground pb-20 sm:pb-6 flex flex-col font-sans text-xs">
-      {/* 3px Brand gradient hairline */}
-      <div className="h-1 bg-gradient-to-r from-brand-mint via-brand-sun to-brand-coral shrink-0" />
+  const renderOverview = () => (
+    <>
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <KpiCard
+          variant="hero"
+          label="Basket Quality"
+          value={totalRated > 0 ? `${qualityPct}%` : '—'}
+          unit={totalRated > 0 ? 'rated A–B' : ''}
+          subtitle={
+            totalRated > 0 ? `Grade ${typicalGrade || '—'} typical` : 'No graded purchases'
+          }
+          delta={abDelta}
+          tone="mint"
+        />
+        <KpiCard
+          label="Items Chosen"
+          value={`${filtered.length}`}
+          unit="items"
+          subtitle={
+            totalRated > 0 ? `${totalRated} of ${filtered.length} graded` : 'Waiting for items'
+          }
+          tone="neutral"
+        />
+        <KpiCard
+          label="Health Heads-ups"
+          value={`${totalAlerts}`}
+          unit="flagged"
+          subtitle={
+            totalAlerts > 0 ? 'Crossed recommended thresholds' : 'Within planned thresholds'
+          }
+          delta={alertsDelta}
+          tone={totalAlerts > 0 ? 'coral' : 'mint'}
+          direction={totalAlerts === 0 ? 'favorable' : 'unfavorable'}
+        />
+        <KpiCard
+          label="Nutri-Score A/B"
+          value={`${goodCount}`}
+          unit="items"
+          subtitle={goodCount > 0 ? 'Healthy everyday choices' : 'Explore healthier swaps below'}
+          tone="mint"
+          direction="favorable"
+        />
+      </div>
 
-      {/* Sticky Top Header */}
-      <header className="sticky top-0 z-30 bg-surface/95 backdrop-blur-md border-b border-border-control/20 px-4 py-3 flex items-center justify-between shadow-xs">
-        <div className="flex items-center gap-3">
+      <section className="bg-surface rounded-2xl border border-border-subtle p-5 shadow-xs">
+        <div className="border-b border-border-subtle pb-3 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-brand" aria-hidden="true" />
+            <h2 className="text-[14px] font-bold text-strong">
+              Care Targets &amp; Nutrient Adherence
+            </h2>
+          </div>
+          <span className="text-[12px] text-muted-foreground">Per 100g guidelines</span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 pt-4">
+          <TargetMeter
+            label="Sodium"
+            current={nutrientAdherence.sodiumPct}
+            max={100}
+            unit="%"
+            helperText="≤ 600 mg / 100g target"
+          />
+          <TargetMeter
+            label="Sugar"
+            current={nutrientAdherence.sugarPct}
+            max={100}
+            unit="%"
+            helperText="≤ 10 g / 100g target"
+          />
+          <TargetMeter
+            label="Saturated Fat"
+            current={nutrientAdherence.satFatPct}
+            max={100}
+            unit="%"
+            helperText="≤ 5 g / 100g target"
+          />
+        </div>
+      </section>
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <section className="bg-surface rounded-2xl border border-border-subtle p-5 shadow-xs flex flex-col">
+          <div className="border-b border-border-subtle pb-2">
+            <h3 className="text-[14px] font-bold text-strong">Basket Grade Quality</h3>
+            <p className="text-[12px] text-muted-foreground mt-0.5">
+              {selectedGrade
+                ? `Grade ${selectedGrade}: tap again to clear`
+                : 'Nutri-Score breakdown for active items'}
+            </p>
+          </div>
+          <div className="flex-1 py-4 flex flex-col items-center justify-center">
+            <ChartBox height={190}>
+              {(size) => (
+                <DonutChart
+                  size={size}
+                  selectedId={selectedGrade}
+                  onSelect={(id) => setSelectedGrade((cur) => (cur === id ? null : id))}
+                  data={basketData.map((d) => ({
+                    id: d.grade,
+                    label: `Grade ${d.grade}`,
+                    value: d.value,
+                    color: gradeColorVar(d.grade),
+                  }))}
+                />
+              )}
+            </ChartBox>
+          </div>
+        </section>
+
+        <section className="bg-surface rounded-2xl border border-border-subtle p-5 shadow-xs lg:col-span-2 flex flex-col">
+          <div className="border-b border-border-subtle pb-2">
+            <h3 className="text-[14px] font-bold text-strong">Nutrient Trends</h3>
+            <p className="text-[12px] text-muted-foreground mt-0.5">
+              {filtered.length >= 3
+                ? `Average intake across ${TIMEFRAME_OPTIONS.find((o) => o.key === range)?.label.toLowerCase()}`
+                : 'Requires ≥ 3 items for comparison trends'}
+            </p>
+          </div>
+          <div className="flex-1 py-4">
+            <ChartBox height={216}>
+              {(size) => (
+                <LineTrend
+                  size={size}
+                  data={trendData}
+                  showSodium={['hypertension', 'kidney', 'general'].includes(activeTheme)}
+                  showSugar={['diabetes', 'obesity', 'general'].includes(activeTheme)}
+                  showSatFat={['obesity', 'general'].includes(activeTheme)}
+                  primaryKey={['diabetes', 'obesity'].includes(activeTheme) ? 'sugar' : 'sodium'}
+                />
+              )}
+            </ChartBox>
+          </div>
+        </section>
+      </div>
+
+      {categoryData.length > 0 && (
+        <section className="bg-surface rounded-2xl border border-border-subtle p-5 shadow-xs">
+          <div className="border-b border-border-subtle pb-2">
+            <h3 className="text-[14px] font-bold text-strong">Category Spend &amp; Quality</h3>
+            <p className="text-[12px] text-muted-foreground mt-0.5">
+              KES spend by category colored by Nutri-Score grade
+            </p>
+          </div>
+          <div className="pt-4">
+            <ChartBox height={Math.max(160, 52 * categoryData.length + 36)}>
+              {(size) => <StackedHBarChart data={categoryData} size={size} />}
+            </ChartBox>
+          </div>
+        </section>
+      )}
+
+      <section className="bg-surface rounded-2xl border border-border-subtle p-5 shadow-xs flex flex-col gap-3">
+        <div className="flex items-center justify-between border-b border-border-subtle pb-3">
+          <h3 className="text-[14px] font-bold text-strong">Recent Purchases</h3>
           <button
             type="button"
-            onClick={onBack}
-            aria-label="Back to store"
-            className="flex h-9 w-9 items-center justify-center rounded-xl border border-border-control text-strong hover:bg-surface-raised transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            onClick={() => navigateTo('history')}
+            className="text-[12px] font-semibold text-strong hover:underline cursor-pointer rounded px-1 py-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
           >
-            <ArrowLeft className="w-4 h-4" />
+            View full history &rarr;
           </button>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-[14px] font-bold text-strong leading-tight">
-                Shopping Analytics
-              </h1>
-              <ConditionChip condition={activeTheme} />
-            </div>
-            <p className="text-[12px] text-muted">
+        </div>
+        {filtered.slice(0, 5).length === 0 ? (
+          <div className="p-6 text-center text-muted-foreground text-[13px]">
+            No items in selected timeframe
+          </div>
+        ) : (
+          <ul className="divide-y divide-border-subtle">
+            {filtered.slice(0, 5).map((item) => (
+              <li key={item.id} className="py-2.5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <GradeBadge grade={(item.gradeSnapshot || null) as Grade | null} size="sm" />
+                  <div className="flex flex-col min-w-0">
+                    <span className="text-[13px] font-medium text-strong break-words">
+                      {item.name}
+                    </span>
+                    <span className="text-[12px] text-muted-foreground">
+                      {item.retailer} &bull; {new Date(item.addedAt).toLocaleDateString()}
+                    </span>
+                  </div>
+                </div>
+                <span className="text-[12px] font-semibold text-strong tabular-nums shrink-0">
+                  KES {((item.priceSnapshot || 0) * (item.quantity || 1)).toLocaleString()}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </>
+  )
+
+  return (
+    <div className="min-h-screen bg-canvas text-foreground pb-6 flex flex-col font-sans text-[1rem]">
+      <div className="h-[3px] bg-gradient-to-r from-brand via-status-info to-brand-hover shrink-0" />
+
+      <header className="sticky top-0 z-30 bg-surface border-b border-border-subtle px-4 py-3 shadow-xs">
+        <div className="max-w-7xl mx-auto w-full flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label="Back to store"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-border-control text-strong hover:bg-surface-raised transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            >
+              <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+            </button>
+            <h1 className="text-[15px] font-bold text-strong leading-tight">
+              Shopping Analytics
+            </h1>
+          </div>
+
+          <div className="flex flex-col items-start sm:items-end gap-1 min-w-0">
+            <ConditionChip condition={activeTheme} size="sm" />
+            <p className="text-[12px] text-muted-foreground">
               Care clinic: <span className="font-medium text-strong">{clinicName}</span>
             </p>
           </div>
         </div>
-
-        {/* Desktop Destination Nav (>= 560px) */}
-        <nav className="hidden min-[560px]:flex items-center gap-1 bg-surface-raised p-1 rounded-xl border border-border-control/20">
-          <button
-            type="button"
-            onClick={() => setDestination('home')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-semibold transition-all cursor-pointer ${
-              destination === 'home'
-                ? 'bg-surface text-strong shadow-xs'
-                : 'text-muted hover:text-foreground'
-            }`}
-          >
-            <Home className="w-3.5 h-3.5" />
-            Home
-          </button>
-          <button
-            type="button"
-            onClick={() => setDestination('history')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-semibold transition-all cursor-pointer ${
-              destination === 'history'
-                ? 'bg-surface text-strong shadow-xs'
-                : 'text-muted hover:text-foreground'
-            }`}
-          >
-            <Clock className="w-3.5 h-3.5" />
-            History ({entries.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setDestination('careplan')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-semibold transition-all cursor-pointer ${
-              destination === 'careplan'
-                ? 'bg-surface text-strong shadow-xs'
-                : 'text-muted hover:text-foreground'
-            }`}
-          >
-            <HeartPulse className="w-3.5 h-3.5" />
-            Care plan
-          </button>
-          <button
-            type="button"
-            onClick={() => setDestination('privacy')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-semibold transition-all cursor-pointer ${
-              destination === 'privacy'
-                ? 'bg-surface text-strong shadow-xs'
-                : 'text-muted hover:text-foreground'
-            }`}
-          >
-            <ShieldCheck className="w-3.5 h-3.5" />
-            Privacy
-          </button>
-        </nav>
-
-        {/* Options / Settings icon */}
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => typeof chrome !== 'undefined' && chrome.runtime?.openOptionsPage && chrome.runtime.openOptionsPage()}
-            aria-label="Settings"
-            className="flex h-9 w-9 items-center justify-center rounded-xl border border-border-control text-strong hover:bg-surface-raised transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-focus"
-          >
-            <Settings2 className="w-4 h-4" />
-          </button>
-        </div>
       </header>
 
-      {/* Main Content Area */}
-      <main className="max-w-6xl mx-auto w-full p-4 sm:p-6 flex-1 flex flex-col gap-6">
-        {loading ? (
-          <div className="p-12 text-center text-muted flex flex-col items-center justify-center gap-3">
-            <RefreshCw className="w-8 h-8 animate-spin text-brand-mint" />
-            <span className="text-[12px]">Loading your shopping records...</span>
-          </div>
-        ) : destination === 'home' ? (
-          <>
-            {/* Filter controls */}
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-              {/* Timeline selector */}
-              <div
-                role="tablist"
-                aria-label="Timeframe"
-                className="inline-flex items-center p-1 bg-surface rounded-xl border border-border-control/20 shadow-xs"
-              >
-                {TIMEFRAME_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    role="tab"
-                    aria-selected={range === opt.key}
-                    onClick={() => setRange(opt.key)}
-                    className={`px-3 py-1.5 rounded-lg text-[12px] font-semibold transition-all cursor-pointer ${
-                      range === opt.key
-                        ? 'bg-brand-mint text-brand-navy shadow-xs'
-                        : 'text-muted hover:text-foreground'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-
-              {/* Retailer filter pills */}
-              <div className="inline-flex items-center p-1 bg-surface rounded-xl border border-border-control/20 shadow-xs">
-                {RETAILER_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => setRetailerFilter(opt.value)}
-                    className={`px-3 py-1.5 rounded-lg text-[12px] font-semibold transition-all cursor-pointer ${
-                      retailerFilter === opt.value
-                        ? 'bg-surface-raised text-strong shadow-xs'
-                        : 'text-muted hover:text-foreground'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Inverted Pyramid Hero KPIs */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <KpiCard
-                variant="hero"
-                label="Basket Quality"
-                value={totalRated > 0 ? `${qualityPct}%` : '—'}
-                unit={totalRated > 0 ? 'rated A–B' : ''}
-                subtitle={
-                  totalRated > 0
-                    ? `Grade ${typicalGrade || '—'} typical`
-                    : 'No graded purchases'
-                }
-                delta={abDelta}
-                tone="mint"
-              />
-              <KpiCard
-                label="Items Chosen"
-                value={`${filtered.length}`}
-                unit="items"
-                subtitle={
-                  totalRated > 0
-                    ? `${totalRated} of ${filtered.length} graded`
-                    : 'Waiting for items'
-                }
-                tone="neutral"
-              />
-              <KpiCard
-                label="Health Heads-ups"
-                value={`${totalAlerts}`}
-                unit="flags"
-                subtitle={
-                  totalAlerts > 0
-                    ? 'Crossed recommended thresholds'
-                    : 'Within planned thresholds'
-                }
-                delta={alertsDelta}
-                tone={totalAlerts > 0 ? 'coral' : 'mint'}
-                direction={totalAlerts === 0 ? 'favorable' : 'unfavorable'}
-              />
-              <KpiCard
-                label="Nutri-Score A/B"
-                value={`${goodCount}`}
-                unit="items"
-                subtitle={
-                  goodCount > 0
-                    ? 'Healthy everyday choices'
-                    : 'Explore healthier swaps below'
-                }
-                tone="mint"
-                direction="favorable"
-              />
-            </div>
-
-            {/* Clinician Target Adherence Meters */}
-            <section className="bg-surface rounded-2xl border border-border-control/20 p-5 shadow-xs">
-              <div className="border-b border-border-control/10 pb-3 flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-brand-mint" />
-                  <h2 className="text-[14px] font-bold text-strong">
-                    Care Targets & Nutrient Adherence
-                  </h2>
-                </div>
-                <span className="text-[12px] text-muted">Per 100g guidelines</span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 pt-4">
-                <TargetMeter
-                  label="Sodium"
-                  current={nutrientAdherence.sodiumPct}
-                  max={100}
-                  unit="%"
-                  helperText="≤ 600 mg / 100g target"
-                />
-                <TargetMeter
-                  label="Sugar"
-                  current={nutrientAdherence.sugarPct}
-                  max={100}
-                  unit="%"
-                  helperText="≤ 10 g / 100g target"
-                />
-                <TargetMeter
-                  label="Saturated Fat"
-                  current={nutrientAdherence.satFatPct}
-                  max={100}
-                  unit="%"
-                  helperText="≤ 5 g / 100g target"
-                />
-              </div>
-            </section>
-
-            {/* Basket Quality Ring + Nutrient Trends (NO toggle hiding charts!) */}
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              {/* Basket Ring */}
-              <section className="bg-surface rounded-2xl border border-border-control/20 p-5 shadow-xs flex flex-col">
-                <div className="border-b border-border-control/10 pb-2">
-                  <h3 className="text-[14px] font-bold text-strong">Basket Grade Quality</h3>
-                  <p className="text-[12px] text-muted mt-0.5">
-                    {selectedGrade
-                      ? `Grade ${selectedGrade}: tap again to clear`
-                      : 'Nutri-Score breakdown for active items'}
-                  </p>
-                </div>
-                <div className="flex-1 py-4 flex flex-col items-center justify-center">
-                  <ChartBox height={190}>
-                    {(size) => (
-                      <DonutChart
-                        size={size}
-                        selectedId={selectedGrade}
-                        onSelect={(id) => setSelectedGrade((cur) => (cur === id ? null : id))}
-                        data={basketData.map((d) => ({
-                          id: d.grade,
-                          label: `Grade ${d.grade}`,
-                          value: d.value,
-                          color: gradeColorVar(d.grade),
-                        }))}
-                      />
-                    )}
-                  </ChartBox>
-                </div>
-              </section>
-
-              {/* Trend Chart */}
-              <section className="bg-surface rounded-2xl border border-border-control/20 p-5 shadow-xs lg:col-span-2 flex flex-col">
-                <div className="border-b border-border-control/10 pb-2">
-                  <h3 className="text-[14px] font-bold text-strong">Nutrient Trends</h3>
-                  <p className="text-[12px] text-muted mt-0.5">
-                    {filtered.length >= 3
-                      ? `Average intake across ${TIMEFRAME_OPTIONS.find((o) => o.key === range)?.label.toLowerCase()}`
-                      : 'Requires ≥ 3 items for trend comparison'}
-                  </p>
-                </div>
-                <div className="flex-1 py-4">
-                  <ChartBox height={216}>
-                    {(size) => (
-                      <LineTrend
-                        size={size}
-                        data={trendData}
-                        showSodium={['hypertension', 'kidney', 'general'].includes(activeTheme)}
-                        showSugar={['diabetes', 'obesity', 'general'].includes(activeTheme)}
-                        showSatFat={['obesity', 'general'].includes(activeTheme)}
-                        primaryKey={['diabetes', 'obesity'].includes(activeTheme) ? 'sugar' : 'sodium'}
-                      />
-                    )}
-                  </ChartBox>
-                </div>
-              </section>
-            </div>
-
-            {/* Category Insights */}
-            {categoryData.length > 0 && (
-              <section className="bg-surface rounded-2xl border border-border-control/20 p-5 shadow-xs">
-                <div className="border-b border-border-control/10 pb-2">
-                  <h3 className="text-[14px] font-bold text-strong">Category Spend & Quality</h3>
-                  <p className="text-[12px] text-muted mt-0.5">
-                    KES spend by category colored by Nutri-Score grade
-                  </p>
-                </div>
-                <div className="pt-4">
-                  <ChartBox height={Math.max(160, 52 * categoryData.length + 36)}>
-                    {(size) => <StackedHBarChart data={categoryData} size={size} />}
-                  </ChartBox>
-                </div>
-              </section>
-            )}
-
-            {/* Recent Shopping Activity Preview */}
-            <section className="bg-surface rounded-2xl border border-border-control/20 p-5 shadow-xs flex flex-col gap-3">
-              <div className="flex items-center justify-between border-b border-border-control/10 pb-3">
-                <h3 className="text-[14px] font-bold text-strong">Recent Purchases</h3>
-                <button
-                  type="button"
-                  onClick={() => setDestination('history')}
-                  className="text-[12px] font-semibold text-brand-navy hover:underline cursor-pointer"
-                >
-                  View full history →
-                </button>
-              </div>
-              {filtered.slice(0, 5).length === 0 ? (
-                <div className="p-6 text-center text-muted">No items in selected timeframe</div>
-              ) : (
-                <ul className="divide-y divide-border-control/10">
-                  {filtered.slice(0, 5).map((item) => (
-                    <li key={item.id} className="py-2.5 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <GradeBadge grade={(item.gradeSnapshot || null) as Grade | null} size="sm" />
-                        <div className="flex flex-col min-w-0">
-                          <span className="text-[12px] font-medium text-strong break-words">
-                            {item.name}
-                          </span>
-                          <span className="text-[12px] text-muted">
-                            {item.retailer} • {new Date(item.addedAt).toLocaleDateString()}
-                          </span>
-                        </div>
-                      </div>
-                      <span className="text-[12px] font-semibold text-strong tabular-nums shrink-0">
-                        KES {((item.priceSnapshot || 0) * (item.quantity || 1)).toLocaleString()}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-          </>
-        ) : destination === 'history' ? (
-          /* History Destination: Full DataTable with search and deletion */
-          <div className="flex flex-col gap-4">
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-              <div>
-                <h2 className="text-[16px] font-bold text-strong">Shopping History</h2>
-                <p className="text-[12px] text-muted">
-                  IndexedDB device storage • 90-day retention ceiling enforced
-                </p>
-              </div>
+      <main className="max-w-7xl mx-auto w-full p-4 sm:p-6 flex-1 flex flex-col gap-6">
+        <div className="w-full flex flex-wrap min-[1140px]:flex-nowrap items-center justify-between gap-3">
+          <div
+            role="tablist"
+            aria-label="Timeframe"
+            className="inline-flex flex-wrap items-center p-1 bg-surface rounded-xl border border-border-subtle shadow-xs max-w-full"
+          >
+            {TIMEFRAME_OPTIONS.map((opt, idx) => (
               <button
+                key={opt.key}
+                ref={(el) => {
+                  timeframeRefs.current[idx] = el
+                }}
                 type="button"
-                onClick={() => setShowClearConfirm(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-status-critical/30 text-status-critical hover:bg-status-critical-subtle text-[12px] font-semibold transition-colors cursor-pointer self-start sm:self-auto"
+                role="tab"
+                aria-selected={range === opt.key}
+                tabIndex={range === opt.key ? 0 : -1}
+                onKeyDown={(e) => handleTimeframeKeyDown(idx, e)}
+                onClick={() => setRange(opt.key)}
+                className={`px-2.5 py-1.5 rounded-lg text-[12px] font-semibold transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-focus whitespace-nowrap ${
+                  range === opt.key
+                    ? 'bg-brand text-on-brand shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                Clear shopping history
+                {opt.label}
               </button>
-            </div>
-
-            <DataTable<ShoppingLedgerRow>
-              columns={[
-                {
-                  id: 'addedAt',
-                  header: 'Date',
-                  accessor: (r) => r.addedAt,
-                  cell: (v) => new Date(v).toLocaleDateString([], { month: 'short', day: 'numeric' }),
-                  sortable: true,
-                  priority: 2,
-                  kind: 'datetime',
-                },
-                {
-                  id: 'name',
-                  header: 'Product Name',
-                  accessor: (r) => r.name,
-                  priority: 1,
-                  sortable: true,
-                  kind: 'text',
-                },
-                {
-                  id: 'retailer',
-                  header: 'Store',
-                  accessor: (r) => r.retailer || 'Unknown',
-                  cell: (v) => <Badge variant="neutral">{v}</Badge>,
-                  sortable: true,
-                  priority: 2,
-                  kind: 'enum',
-                },
-                {
-                  id: 'grade',
-                  header: 'Grade',
-                  accessor: (r) => (r.gradeSnapshot || null) as Grade | null,
-                  cell: (v) => <GradeBadge grade={v} size="sm" />,
-                  sortable: true,
-                  priority: 1,
-                  kind: 'status',
-                },
-                {
-                  id: 'price',
-                  header: 'Price',
-                  accessor: (r) => (r.priceSnapshot || 0) * (r.quantity || 1),
-                  cell: (v) => `KES ${v.toLocaleString()}`,
-                  sortable: true,
-                  priority: 2,
-                  kind: 'number',
-                },
-                {
-                  id: 'actions',
-                  header: '',
-                  accessor: (r) => r.id,
-                  cell: (id) => (
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteItem(id)}
-                      aria-label="Delete item"
-                      className="p-1 rounded text-muted hover:text-status-critical hover:bg-status-critical-subtle transition-colors cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  ),
-                  priority: 1,
-                  kind: 'actions',
-                },
-              ]}
-              data={entries}
-              keyExtractor={(r) => r.id}
-              searchable
-              searchPlaceholder="Filter items by product or store..."
-              emptyTitle="No shopping items recorded"
-              emptyDescription="Your cart items scanned on Naivas, Carrefour, or Quickmart will appear here automatically."
-            />
+            ))}
           </div>
-        ) : destination === 'careplan' ? (
-          /* Care Plan Destination: Read-Only Clinician Targets */
-          <div className="flex flex-col gap-6 max-w-3xl">
-            <div>
-              <h2 className="text-[16px] font-bold text-strong">Clinician Care Plan</h2>
-              <p className="text-[12px] text-muted">
-                Prescribed dietary thresholds from your healthcare provider
-              </p>
-            </div>
 
-            <Banner
-              tier={0}
-              title="Read-Only Patient View"
-              message="Dietary thresholds are prescribed by your clinician via the Clinic Admin Dashboard (CAD). They are stored locally on your device as a cryptographic Dietary Profile Token (DPT)."
-            />
+          <nav
+            aria-label="Primary destinations"
+            className="inline-flex flex-wrap items-center gap-1 bg-surface p-1 rounded-xl border border-border-subtle shadow-xs max-w-full"
+          >
+            <button
+              type="button"
+              aria-current={destination === 'home' ? 'page' : undefined}
+              onClick={() => navigateTo('home')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-semibold transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-focus whitespace-nowrap ${
+                destination === 'home'
+                  ? 'bg-brand text-on-brand shadow-xs'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <Home className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Home</span>
+            </button>
+            <button
+              type="button"
+              aria-current={destination === 'history' ? 'page' : undefined}
+              onClick={() => navigateTo('history')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-semibold transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-focus whitespace-nowrap ${
+                destination === 'history'
+                  ? 'bg-brand text-on-brand shadow-xs'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>History ({entries.length})</span>
+            </button>
+            <button
+              type="button"
+              aria-current={destination === 'careplan' ? 'page' : undefined}
+              onClick={() => navigateTo('careplan')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-semibold transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-focus whitespace-nowrap ${
+                destination === 'careplan'
+                  ? 'bg-brand text-on-brand shadow-xs'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <HeartPulse className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Care plan</span>
+            </button>
+            <button
+              type="button"
+              aria-current={destination === 'privacy' ? 'page' : undefined}
+              onClick={() => navigateTo('privacy')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-semibold transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-focus whitespace-nowrap ${
+                destination === 'privacy'
+                  ? 'bg-brand text-on-brand shadow-xs'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Privacy</span>
+            </button>
+          </nav>
 
-            <div className="bg-surface rounded-2xl border border-border-control/20 p-5 shadow-xs flex flex-col gap-4">
-              <h3 className="text-[14px] font-bold text-strong border-b border-border-control/10 pb-2">
-                Active Threshold Limits
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="bg-surface-raised p-4 rounded-xl border border-border-control/20 flex flex-col gap-1">
-                  <span className="text-muted font-medium text-[12px]">Maximum Sodium Ceiling</span>
-                  <span className="text-[16px] font-bold text-strong">600 mg / 100g</span>
-                  <span className="text-[12px] text-muted">Fail-closed: products exceeding 600mg trigger alerts</span>
-                </div>
-                <div className="bg-surface-raised p-4 rounded-xl border border-border-control/20 flex flex-col gap-1">
-                  <span className="text-muted font-medium text-[12px]">Maximum Sugar Ceiling</span>
-                  <span className="text-[16px] font-bold text-strong">10.0 g / 100g</span>
-                  <span className="text-[12px] text-muted">Fail-closed: products exceeding 10g trigger alerts</span>
-                </div>
-                <div className="bg-surface-raised p-4 rounded-xl border border-border-control/20 flex flex-col gap-1">
-                  <span className="text-muted font-medium text-[12px]">Maximum Saturated Fat</span>
-                  <span className="text-[16px] font-bold text-strong">5.0 g / 100g</span>
-                  <span className="text-[12px] text-muted">Fail-closed: products exceeding 5g trigger alerts</span>
-                </div>
-                <div className="bg-surface-raised p-4 rounded-xl border border-border-control/20 flex flex-col gap-1">
-                  <span className="text-muted font-medium text-[12px]">Assigned Care Clinic</span>
-                  <span className="text-[16px] font-bold text-strong">{clinicName}</span>
-                  <span className="text-[12px] text-muted">OIDC Tenant ID: verified</span>
-                </div>
-              </div>
-            </div>
+          <div
+            role="group"
+            aria-label="Filter by retailer"
+            className="inline-flex flex-wrap items-center p-1 bg-surface rounded-xl border border-border-subtle shadow-xs max-w-full"
+          >
+            {RETAILER_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                aria-pressed={retailerFilter === opt.value}
+                onClick={() => setRetailerFilter(opt.value)}
+                className={`px-2.5 py-1.5 rounded-lg text-[12px] font-semibold transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-focus whitespace-nowrap ${
+                  retailerFilter === opt.value
+                    ? 'bg-surface-raised text-strong shadow-xs border border-border-control'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {loading ? (
+          <div className="p-12 text-center text-muted-foreground flex flex-col items-center justify-center gap-3">
+            <RefreshCw className="w-8 h-8 animate-spin text-brand" aria-hidden="true" />
+            <span className="text-[13px]">Loading your shopping records...</span>
           </div>
         ) : (
-          /* Privacy Destination: DPA 2019 Rights, 90-Day Ceiling & Crypto-Shredding */
-          <div className="flex flex-col gap-6 max-w-3xl">
-            <div>
-              <h2 className="text-[16px] font-bold text-strong">Privacy & Data Governance</h2>
-              <p className="text-[12px] text-muted">
-                Kenya Data Protection Act (DPA 2019) compliance and device retention controls
-              </p>
-            </div>
-
-            <div className="bg-surface rounded-2xl border border-border-control/20 p-5 shadow-xs flex flex-col gap-3">
-              <h3 className="text-[14px] font-bold text-strong">3-Month Device Storage Ceiling</h3>
-              <p className="text-[12px] text-muted leading-relaxed">
-                In compliance with Digital Health Platform standards and ADR-005, your shopping ledger
-                is stored exclusively on your local device (IndexedDB) and is capped at a strict 3-calendar-month
-                window. Records older than 3 months are automatically purged daily.
-              </p>
-              <div className="mt-2 p-3 bg-surface-raised rounded-xl border border-border-control/20 flex items-center justify-between text-[12px]">
-                <span className="text-muted font-medium">Retention Status:</span>
-                <span className="font-semibold text-status-success">Active (Purging daily)</span>
-              </div>
-            </div>
-
-            <div className="bg-surface rounded-2xl border border-border-control/20 p-5 shadow-xs flex flex-col gap-3">
-              <h3 className="text-[14px] font-bold text-strong">DPA 2019 Section 40: Right of Erasure</h3>
-              <p className="text-[12px] text-muted leading-relaxed">
-                You hold the absolute legal right to erase all personal shopping records from your device
-                at any time. This action is irreversible and immediately wipes all IndexedDB shopping tables.
-              </p>
-              <div className="mt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowClearConfirm(true)}
-                  className="px-4 py-2 rounded-xl bg-status-critical text-white text-[12px] font-semibold hover:bg-status-critical/90 transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-focus"
-                >
-                  Delete all my shopping data
-                </button>
-              </div>
-            </div>
-          </div>
+          <Switch>
+            <Route path="/overview">{renderOverview()}</Route>
+            <Route path="/history">
+              <Suspense
+                fallback={
+                  <div className="p-8 text-center text-[13px] text-muted-foreground">
+                    Loading shopping history...
+                  </div>
+                }
+              >
+                <ShopperHistoryPanel
+                  entries={entries}
+                  onRequestClear={() => setShowClearConfirm(true)}
+                  onDeleteItem={handleDeleteItem}
+                />
+              </Suspense>
+            </Route>
+            <Route path="/care">
+              <Suspense
+                fallback={
+                  <div className="p-8 text-center text-[13px] text-muted-foreground">
+                    Loading care plan...
+                  </div>
+                }
+              >
+                <ShopperCarePlanTab
+                  clinicName={clinicName}
+                  language={language}
+                  onLanguageChange={handleLanguageChange}
+                  onOpenLegal={setActiveLegalDoc}
+                />
+              </Suspense>
+            </Route>
+            <Route path="/privacy">
+              <Suspense
+                fallback={
+                  <div className="p-8 text-center text-[13px] text-muted-foreground">
+                    Loading privacy controls...
+                  </div>
+                }
+              >
+                <ShopperPrivacyTab
+                  onRequestClear={() => setShowClearConfirm(true)}
+                  onOpenLegal={setActiveLegalDoc}
+                />
+              </Suspense>
+            </Route>
+            <Route>{renderOverview()}</Route>
+          </Switch>
         )}
       </main>
 
-      {/* Mobile Sticky Bottom Tab Bar (< 560px) */}
-      <nav
-        aria-label="Shopper navigation"
-        className="min-[560px]:hidden fixed bottom-0 left-0 right-0 z-40 bg-surface/95 backdrop-blur-md border-t border-border-control/20 flex items-center justify-around py-2 px-3 shadow-lg"
-      >
-        <button
-          type="button"
-          onClick={() => setDestination('home')}
-          className={`flex flex-col items-center gap-1 p-1 text-[12px] transition-colors cursor-pointer ${
-            destination === 'home' ? 'text-brand-navy font-bold' : 'text-muted'
-          }`}
-        >
-          <Home className="w-5 h-5" />
-          <span>Home</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setDestination('history')}
-          className={`flex flex-col items-center gap-1 p-1 text-[12px] transition-colors cursor-pointer ${
-            destination === 'history' ? 'text-brand-navy font-bold' : 'text-muted'
-          }`}
-        >
-          <Clock className="w-5 h-5" />
-          <span>History</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setDestination('careplan')}
-          className={`flex flex-col items-center gap-1 p-1 text-[12px] transition-colors cursor-pointer ${
-            destination === 'careplan' ? 'text-brand-navy font-bold' : 'text-muted'
-          }`}
-        >
-          <HeartPulse className="w-5 h-5" />
-          <span>Care plan</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setDestination('privacy')}
-          className={`flex flex-col items-center gap-1 p-1 text-[12px] transition-colors cursor-pointer ${
-            destination === 'privacy' ? 'text-brand-navy font-bold' : 'text-muted'
-          }`}
-        >
-          <ShieldCheck className="w-5 h-5" />
-          <span>Privacy</span>
-        </button>
-      </nav>
+      {showClearConfirm && (
+        <Suspense fallback={null}>
+          <ConfirmDialog
+            isOpen={showClearConfirm}
+            title="Delete All Shopping Records?"
+            description="This action is irreversible under Kenya DPA 2019 Section 40. All local purchase histories, basket scores, pending cart syncs, and trend entries will be permanently erased."
+            expectedPhrase="DELETE"
+            confirmButtonText="Permanently Erase"
+            isDestructive
+            onConfirm={handleClearAll}
+            onCancel={() => setShowClearConfirm(false)}
+            onClose={() => setShowClearConfirm(false)}
+          />
+        </Suspense>
+      )}
 
-      {/* Typed Confirmation Modal for DPA s.40 Crypto-shredding */}
-      <ConfirmDialog
-        isOpen={showClearConfirm}
-        title="Delete All Shopping Records?"
-        description="This action is irreversible under Kenya DPA 2019 Section 40. All local purchase histories, basket scores, and trend entries will be permanently erased."
-        expectedPhrase="DELETE"
-        confirmButtonText="Permanently Erase"
-        isDestructive
-        onConfirm={handleClearAll}
-        onCancel={() => setShowClearConfirm(false)}
-        onClose={() => setShowClearConfirm(false)}
-      />
+      {activeLegalDoc !== null && (
+        <Suspense fallback={null}>
+          <ConsentDocModal
+            doc={activeLegalDoc}
+            isOpen={activeLegalDoc !== null}
+            onClose={() => setActiveLegalDoc(null)}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }
 
+export function ShopperShell({ onBack }: ShopperShellProps) {
+  return (
+    <Router hook={useHashLocation}>
+      <ShopperShellInner onBack={onBack} />
+    </Router>
+  )
+}

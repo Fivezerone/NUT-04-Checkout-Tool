@@ -86,25 +86,27 @@ function base64UrlDecode(str: string): Buffer {
 }
 
 /**
- * Band a numeric constraint value upward to the next tier (or downward for minimums).
+ * Conservative banding (AGENTS.md Rule 4):
+ * - Upper limits (_max) NEVER round upward (e.g. a 500mg ceiling must never become 600mg).
+ * - Minimum targets (_min) NEVER round downward below the clinical floor.
  */
 export function bandValue(key: string, value: number): number {
   const tiers = BANDS[key]
   if (!tiers) return value
 
   if (key.endsWith('_min')) {
-    // For minimums, band downward to the lowest safe threshold
-    for (let i = tiers.length - 1; i >= 0; i--) {
-      if (value >= tiers[i]) return tiers[i]
+    // For minimums, round UP to the nearest tier >= value (capped at max tier)
+    for (const tier of tiers) {
+      if (value <= tier) return tier
     }
-    return tiers[0]
+    return tiers[tiers.length - 1]
   }
 
-  // For maximums, round UP to next available band
-  for (const tier of tiers) {
-    if (value <= tier) return tier
+  // For maximums, round DOWN to the highest tier <= value (never above value)
+  for (let i = tiers.length - 1; i >= 0; i--) {
+    if (value >= tiers[i]) return tiers[i]
   }
-  return tiers[tiers.length - 1]
+  return value
 }
 
 /**

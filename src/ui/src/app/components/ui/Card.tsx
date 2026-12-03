@@ -1,4 +1,4 @@
-import * as React from 'react'
+import * as React from 'preact/compat';
 
 export type CardProps = React.HTMLAttributes<HTMLDivElement>
 
@@ -31,7 +31,7 @@ export function CardTitle({ className = '', children, ...props }: React.HTMLAttr
 
 export function CardDescription({ className = '', children, ...props }: React.HTMLAttributes<HTMLParagraphElement>) {
   return (
-    <p className={`text-[12px] text-muted leading-relaxed ${className}`.trim()} {...props}>
+    <p className={`text-[12px] text-muted-foreground leading-relaxed ${className}`.trim()} {...props}>
       {children}
     </p>
   )

@@ -17,13 +17,13 @@ export default defineConfig({
     },
   },
   ssr: {
-    noExternal: ['lucide-react'],
+    noExternal: ['lucide-react', 'wouter'],
   },
   test: {
     environment: 'node',
     server: {
       deps: {
-        inline: ['lucide-react'],
+        inline: ['lucide-react', 'wouter'],
       },
     },
   },

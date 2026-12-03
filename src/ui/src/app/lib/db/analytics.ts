@@ -1,64 +1,52 @@
 /**
  * db/analytics.ts
  *
- * Shopping ledger analytics: timeframe resolution, bucket-slot generation,
- * nutrient-trend bucketing and health-alert counting.
- * Extracted from db.ts (SMELL-002 refactor).
+ * Shopping ledger analytics: timeframe resolution via date-fns calendar boundaries,
+ * bucket-slot generation, null-gap-preserving nutrient-trend bucketing,
+ * and deduplicated per-item health-alert counting.
  */
 import type { Grade } from "../nutriscore";
+import { getTimeframe, type TimeframeKey } from "../timeframes";
 
-// Removed MEDICAL_THRESHOLDS (moved entirely to publish pipeline/disease-engine).
+export interface ResolvedTimeframe {
+  windowStart: number;
+  windowEnd: number;
+  bucketUnit: "hour" | "day" | "week";
+  tickLabelFormat: "short";
+  tickLabelFn: (ts: number) => string;
+}
 
-export function resolveTimeframe(timeframeKey: string, now = Date.now()) {
-  const start = new Date(now);
-  let bucketUnit = "day";
-  let bucketCount: number;
-  const tickLabelFormat = "short";
+const VALID_TIMEFRAMES: ReadonlySet<string> = new Set(["today", "week", "month", "3months"]);
 
-  if (timeframeKey === "today") {
-    start.setHours(0, 0, 0, 0);
-    bucketUnit = "hour";
-    bucketCount = 24;
-  } else if (timeframeKey === "week") {
-    start.setDate(start.getDate() - 7);
-    bucketUnit = "day";
-    bucketCount = 7;
-  } else if (timeframeKey === "month") {
-    start.setMonth(start.getMonth() - 1);
-    bucketUnit = "day";
-    bucketCount = 30;
-  } else if (timeframeKey === "3months") {
-    start.setMonth(start.getMonth() - 3);
-    start.setHours(0, 0, 0, 0);
-    bucketUnit = "week";
-    bucketCount = 12;
-  } else {
-    // 90-day device ceiling (ADR-005): 'year' and 'all' are banned; fallback to 3-month window
-    start.setMonth(start.getMonth() - 3);
-    start.setHours(0, 0, 0, 0);
-    bucketUnit = "week";
-    bucketCount = 12;
-  }
+export function resolveTimeframe(timeframeKey: string, now = Date.now()): ResolvedTimeframe {
+  // 90-day / 3-calendar-month device ceiling (ADR-005): 'year', 'all', or unknown clamp to '3months'
+  const normalized: TimeframeKey = VALID_TIMEFRAMES.has(timeframeKey)
+    ? (timeframeKey as TimeframeKey)
+    : "3months";
+  const tf = getTimeframe(normalized, now);
 
   const tickLabelFn = (ts: number) => {
     const d = new Date(ts);
-    if (bucketUnit === "hour") return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    if (bucketUnit === "day") return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
-    if (bucketUnit === "month") return d.toLocaleDateString([], { month: 'short', year: '2-digit' });
-    return d.toLocaleDateString([], { year: 'numeric' });
+    if (tf.bucket === "hour") {
+      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    }
+    return d.toLocaleDateString([], { month: "short", day: "numeric" });
   };
 
   return {
-    windowStart: start.getTime(),
-    windowEnd: now,
-    bucketUnit,
-    bucketCount,
-    tickLabelFormat,
-    tickLabelFn
+    windowStart: tf.start,
+    windowEnd: tf.end,
+    bucketUnit: tf.bucket,
+    tickLabelFormat: "short",
+    tickLabelFn,
   };
 }
 
-function generateBucketSlots(tf: any): { key: string; ts: number; label: string }[] {
+function generateBucketSlots(tf: Pick<ResolvedTimeframe, "windowStart" | "windowEnd" | "bucketUnit" | "tickLabelFn">): {
+  key: string;
+  ts: number;
+  label: string;
+}[] {
   const { windowStart, windowEnd, bucketUnit, tickLabelFn } = tf;
   const slots: { key: string; ts: number; label: string }[] = [];
   const cursor = new Date(windowStart);
@@ -67,52 +55,44 @@ function generateBucketSlots(tf: any): { key: string; ts: number; label: string 
     cursor.setMinutes(0, 0, 0);
   } else if (bucketUnit === "day") {
     cursor.setHours(0, 0, 0, 0);
-  } else if (bucketUnit === "week") {
+  } else {
     cursor.setHours(0, 0, 0, 0);
     cursor.setDate(cursor.getDate() - ((cursor.getDay() + 6) % 7));
-  } else if (bucketUnit === "month") {
-    cursor.setDate(1); cursor.setHours(0, 0, 0, 0);
-  } else {
-    cursor.setMonth(Math.floor(cursor.getMonth() / 3) * 3, 1); cursor.setHours(0, 0, 0, 0);
   }
 
   let safety = 0;
   while (cursor.getTime() <= windowEnd && safety++ < 500) {
     const ts = cursor.getTime();
     slots.push({ key: `${bucketUnit}-${ts}`, ts, label: tickLabelFn(ts) });
-    if (bucketUnit === "hour")    cursor.setHours(cursor.getHours() + 1);
-    else if (bucketUnit === "day")    cursor.setDate(cursor.getDate() + 1);
-    else if (bucketUnit === "week")   cursor.setDate(cursor.getDate() + 7);
-    else if (bucketUnit === "month")  cursor.setMonth(cursor.getMonth() + 1);
-    else                              cursor.setMonth(cursor.getMonth() + 3);
+    if (bucketUnit === "hour") cursor.setHours(cursor.getHours() + 1);
+    else if (bucketUnit === "day") cursor.setDate(cursor.getDate() + 1);
+    else cursor.setDate(cursor.getDate() + 7);
   }
   return slots;
 }
 
-function entryBucketKey(ts: number, bu: string): string {
+function entryBucketKey(ts: number, bu: "hour" | "day" | "week" | string): string {
   const d = new Date(ts);
   if (bu === "hour") {
-    const s = new Date(d); s.setMinutes(0, 0, 0);
+    const s = new Date(d);
+    s.setMinutes(0, 0, 0);
     return `hour-${s.getTime()}`;
   }
   if (bu === "day") {
-    const s = new Date(d); s.setHours(0, 0, 0, 0);
+    const s = new Date(d);
+    s.setHours(0, 0, 0, 0);
     return `day-${s.getTime()}`;
   }
-  if (bu === "week") {
-    const s = new Date(d); s.setHours(0, 0, 0, 0);
-    s.setDate(s.getDate() - ((s.getDay() + 6) % 7));
-    return `week-${s.getTime()}`;
-  }
-  if (bu === "month")
-    return `month-${new Date(d.getFullYear(), d.getMonth(), 1).getTime()}`;
-  return `quarter-${new Date(d.getFullYear(), Math.floor(d.getMonth() / 3) * 3, 1).getTime()}`;
+  const s = new Date(d);
+  s.setHours(0, 0, 0, 0);
+  s.setDate(s.getDate() - ((s.getDay() + 6) % 7));
+  return `week-${s.getTime()}`;
 }
 
-const GRADE_ORDER: Grade[] = ['A', 'B', 'C', 'D', 'E'];
+const GRADE_ORDER: Grade[] = ["A", "B", "C", "D", "E"];
 
 function computeAverageGrade(counts: Record<string, number>): Grade | null {
-  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const total = GRADE_ORDER.reduce((sum, g) => sum + (counts[g] || 0), 0);
   if (total === 0) return null;
   const gradeValue: Record<string, number> = { A: 1, B: 2, C: 3, D: 4, E: 5 };
   const weighted = GRADE_ORDER.reduce((sum, g) => sum + (gradeValue[g] as number) * (counts[g] || 0), 0);
@@ -120,27 +100,41 @@ function computeAverageGrade(counts: Record<string, number>): Grade | null {
   return GRADE_ORDER[Math.min(Math.max(avgValue, 1), 5) - 1];
 }
 
-/** LOGIC-002: accumulator state shape shared across sub-steps */
-type AccBucket = { sodium: number; nSodium: number; sugar: number; nSugar: number; satFat: number; nSatFat: number; n: number };
-type RiskCounters = { diabetes: number; hypertension: number; kidney: number; obesity: number; cvd: number };
+type AccBucket = {
+  sodium: number;
+  nSodium: number;
+  sugar: number;
+  nSugar: number;
+  satFat: number;
+  nSatFat: number;
+  n: number;
+};
+type RiskCounters = {
+  diabetes: number;
+  hypertension: number;
+  kidney: number;
+  obesity: number;
+  cvd: number;
+  flaggedItems: number;
+};
 type AccMap = Record<string, AccBucket>;
 
-/** Sub-step 1: basket quality grade distribution */
 function recordBasketQuality(
   e: any,
   counts: Record<string, number>,
   gradePts: Record<string, number>,
-  state: { ptsSum: number }
+  state: { ptsSum: number },
 ): void {
   const g = e.gradeSnapshot || e.grade;
-  counts[g] = (counts[g] || 0) + 1;
-  state.ptsSum += gradePts[g] || 0;
+  if (g && g !== "UNKNOWN") {
+    counts[g] = (counts[g] || 0) + 1;
+    state.ptsSum += gradePts[g] || 0;
+  }
 }
 
-/** Sub-step 2: category spend insights */
 function recordCategorySpend(
   e: any,
-  categoryMap: Record<string, { price: number; n: number }>
+  categoryMap: Record<string, { price: number; n: number }>,
 ): void {
   const rowPrice = e.priceSnapshot ?? 0;
   const rowGrade = e.gradeSnapshot || e.grade || "";
@@ -151,44 +145,78 @@ function recordCategorySpend(
   }
 }
 
-/** Sub-step 3: disease risk counters (using premium riskFlags) */
 function tallyDiseaseRiskCounters(
   riskFlags: any,
-  risk: RiskCounters
+  sugar: number | null,
+  sodium: number | null,
+  satFat: number | null,
+  risk: RiskCounters,
 ): void {
-  if (!riskFlags) return;
-  if (riskFlags.diabetes) risk.diabetes++;
-  if (riskFlags.hypertension) risk.hypertension++;
-  if (riskFlags.renal) risk.kidney++;
-  if (riskFlags.obesity) risk.obesity++;
-  if (riskFlags.cvd) risk.cvd++;
+  let itemFlagged = false;
+  if (riskFlags) {
+    if (riskFlags.diabetes) {
+      risk.diabetes++;
+      itemFlagged = true;
+    }
+    if (riskFlags.hypertension) {
+      risk.hypertension++;
+      itemFlagged = true;
+    }
+    if (riskFlags.renal) {
+      risk.kidney++;
+      itemFlagged = true;
+    }
+    if (riskFlags.obesity) {
+      risk.obesity++;
+      itemFlagged = true;
+    }
+    if (riskFlags.cvd) {
+      risk.cvd++;
+      itemFlagged = true;
+    }
+  }
+  if (!itemFlagged) {
+    if ((sodium !== null && sodium > 600) || (sugar !== null && sugar > 10) || (satFat !== null && satFat > 5)) {
+      itemFlagged = true;
+    }
+  }
+  if (itemFlagged) {
+    risk.flaggedItems++;
+  }
 }
 
-/** Sub-step 4: per-bucket nutrient trend accumulation */
 function recordNutrientTrendBucket(
   e: any,
   sugar: number | null,
   sodium: number | null,
   satFat: number | null,
   acc: AccMap,
-  tf: any,
-  state: { validCount: number; missingCount: number }
+  tf: Pick<ResolvedTimeframe, "bucketUnit">,
+  state: { validCount: number; missingCount: number },
 ): void {
   const hasAny = sugar !== null || sodium !== null || satFat !== null;
-  if (!hasAny) { state.missingCount++; return; }
+  if (!hasAny) {
+    state.missingCount++;
+    return;
+  }
   state.validCount++;
   const key = entryBucketKey(e.addedAt, tf.bucketUnit);
   if (!acc[key]) return;
   acc[key].n += 1;
-  if (sodium !== null) { acc[key].sodium += Number(sodium); acc[key].nSodium += 1; }
-  if (sugar  !== null) { acc[key].sugar  += Number(sugar);  acc[key].nSugar  += 1; }
-  if (satFat !== null) { acc[key].satFat += Number(satFat); acc[key].nSatFat += 1; }
+  if (sodium !== null) {
+    acc[key].sodium += Number(sodium);
+    acc[key].nSodium += 1;
+  }
+  if (sugar !== null) {
+    acc[key].sugar += Number(sugar);
+    acc[key].nSugar += 1;
+  }
+  if (satFat !== null) {
+    acc[key].satFat += Number(satFat);
+    acc[key].nSatFat += 1;
+  }
 }
 
-/**
- * LOGIC-002: Named accumulator — replaces the anonymous forEach arrow.
- * Each sub-step is independently testable and complexity-reportable.
- */
 function accumulateLedgerEntry(
   e: any,
   counts: Record<string, number>,
@@ -197,58 +225,69 @@ function accumulateLedgerEntry(
   categoryMap: Record<string, { price: number; n: number }>,
   risk: RiskCounters,
   acc: AccMap,
-  tf: any,
-  countState: { validCount: number; missingCount: number }
+  tf: Pick<ResolvedTimeframe, "bucketUnit">,
+  countState: { validCount: number; missingCount: number },
 ): void {
   recordBasketQuality(e, counts, gradePts, ptsState);
   recordCategorySpend(e, categoryMap);
-  const sugar    = e.nutritionSnapshot?.sugarsG    ?? e.sugarsG    ?? null;
-  const sodium   = e.nutritionSnapshot?.sodiumMg   ?? e.sodiumMg   ?? null;
-  const satFat   = e.nutritionSnapshot?.satFatG    ?? e.satFatG    ?? null;
-  
-  tallyDiseaseRiskCounters(e.riskFlags, risk);
+  const sugar = e.nutritionSnapshot?.sugarsG ?? e.sugarsG ?? null;
+  const sodium = e.nutritionSnapshot?.sodiumMg ?? e.sodiumMg ?? null;
+  const satFat = e.nutritionSnapshot?.satFatG ?? e.satFatG ?? null;
+
+  tallyDiseaseRiskCounters(e.riskFlags, sugar, sodium, satFat, risk);
   recordNutrientTrendBucket(e, sugar, sodium, satFat, acc, tf, countState);
 }
 
-export function calculateAnalytics(filteredLedger: any[], totalStoredCount: number, tf: any) {
+export function calculateAnalytics(filteredLedger: any[], totalStoredCount: number, tf: ResolvedTimeframe) {
   const counts: Record<string, number> = { A: 0, B: 0, C: 0, D: 0, E: 0 };
   const ptsState = { ptsSum: 0 };
   const gradePts: Record<string, number> = { A: 1, B: 3, C: 7, D: 12, E: 20 };
   const categoryMap: Record<string, { price: number; n: number }> = {};
-  const risk: RiskCounters = { diabetes: 0, hypertension: 0, kidney: 0, obesity: 0, cvd: 0 };
+  const risk: RiskCounters = {
+    diabetes: 0,
+    hypertension: 0,
+    kidney: 0,
+    obesity: 0,
+    cvd: 0,
+    flaggedItems: 0,
+  };
   const slots = generateBucketSlots(tf);
   const acc: AccMap = {};
-  for (const s of slots) acc[s.key] = { sodium: 0, nSodium: 0, sugar: 0, nSugar: 0, satFat: 0, nSatFat: 0, n: 0 };
+  for (const s of slots) {
+    acc[s.key] = { sodium: 0, nSodium: 0, sugar: 0, nSugar: 0, satFat: 0, nSatFat: 0, n: 0 };
+  }
   const countState = { validCount: 0, missingCount: 0 };
 
   for (const e of filteredLedger) {
     accumulateLedgerEntry(e, counts, gradePts, ptsState, categoryMap, risk, acc, tf, countState);
   }
 
-
-
   const categoryInsights = Object.entries(categoryMap)
     .map(([category, m]) => ({
       category,
       avgPrice: Math.round(m.price / m.n),
-      count: m.n
+      count: m.n,
     }))
     .sort((a, b) => b.avgPrice - a.avgPrice)
     .slice(0, 6);
 
+  // Preserve null for missing nutrient measurements rather than coalescing to 0 (D-36)
   const trendData = slots.map((s) => {
     const b = acc[s.key];
+    const sodiumAvg = b.nSodium > 0 ? Math.round(b.sodium / b.nSodium) : null;
+    const sugarAvg = b.nSugar > 0 ? Math.round((b.sugar / b.nSugar) * 10) / 10 : null;
+    const satFatAvg = b.nSatFat > 0 ? Math.round((b.satFat / b.nSatFat) * 10) / 10 : null;
     return {
       ts: s.ts,
       label: s.label,
       id: s.key,
-      sodiumMg: b.nSodium > 0 ? Math.round(b.sodium / b.nSodium) : null,
-      sugarsG:  b.nSugar  > 0 ? Math.round((b.sugar  / b.nSugar)  * 10) / 10 : null,
-      satFatG:  b.nSatFat > 0 ? Math.round((b.satFat / b.nSatFat) * 10) / 10 : null,
+      sodiumMg: sodiumAvg,
+      sugarsG: sugarAvg,
+      satFatG: satFatAvg,
       hasData: b.n > 0,
-      sodium:  b.nSodium > 0 ? Math.round(b.sodium / b.nSodium) : 0,
-      sugar:   b.nSugar  > 0 ? Math.round((b.sugar  / b.nSugar)  * 10) / 10 : 0,
-      satFat:  b.nSatFat > 0 ? Math.round((b.satFat / b.nSatFat) * 10) / 10 : 0
+      sodium: sodiumAvg,
+      sugar: sugarAvg,
+      satFat: satFatAvg,
     };
   });
 
@@ -258,13 +297,13 @@ export function calculateAnalytics(filteredLedger: any[], totalStoredCount: numb
     basketQuality: {
       averageGrade: computeAverageGrade(counts),
       pts: ptsState.ptsSum,
-      distribution: counts as any
+      distribution: counts as any,
     },
     categoryInsights,
     nutrientTrends: {
       windowStart: tf.windowStart,
       windowEnd: tf.windowEnd,
-      ticks: slots.map(s => ({ ts: s.ts, label: s.label })),
+      ticks: slots.map((s) => ({ ts: s.ts, label: s.label })),
       data: trendData as any,
       validCount: countState.validCount,
       missingCount: countState.missingCount,
@@ -275,6 +314,7 @@ export function calculateAnalytics(filteredLedger: any[], totalStoredCount: numb
       kidney: risk.kidney,
       obesity: risk.obesity,
       cvd: risk.cvd,
-    }
+      flaggedItems: risk.flaggedItems,
+    },
   };
 }

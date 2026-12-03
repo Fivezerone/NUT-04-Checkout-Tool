@@ -1,4 +1,4 @@
-name: CI Validation
+name: CI Container & DB Stack Validation
 
 on:
   push:
@@ -6,50 +6,86 @@ on:
   pull_request:
     branches: ['main']
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
 jobs:
-  validate-db-build:
+  validate-db-migrations:
+    name: '🗄️ PostgreSQL & dbmate Migrations'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Start Postgres 16 & verify clean migration up
+        run: |
+          docker network create ci-net || true
+          docker run -d --name ci-postgres --network ci-net \
+            -e POSTGRES_DB=nutriscore \
+            -e POSTGRES_USER=nutriscore_app \
+            -e POSTGRES_PASSWORD=ci_ephemeral_pg_pass \
+            postgres:16-bookworm@sha256:5264710be20f409750ac6dc4e5706dcef929c87e241605463f0f9aefa932a8d9
+
+          for i in $(seq 1 30); do
+            if docker exec ci-postgres pg_isready -U nutriscore_app -d nutriscore; then
+              break
+            fi
+            sleep 1
+          done
+
+          docker run --rm --network ci-net \
+            -v "${GITHUB_WORKSPACE}/db/migrations:/db/migrations:ro" \
+            -e DATABASE_URL="postgres://nutriscore_app:ci_ephemeral_pg_pass@ci-postgres:5432/nutriscore?sslmode=disable" \
+            -e DBMATE_NO_DUMP_SCHEMA=true \
+            ghcr.io/amacneil/dbmate:2.24.0@sha256:829d5f9e6c603406d173449fdb8fad1d291328eccbfc11f69a704820df74ae4e \
+            up
+
+      - name: Cleanup Postgres container
+        if: always()
+        run: |
+          docker rm -f ci-postgres || true
+          docker network rm ci-net || true
+
+  validate-extension-docker:
+    name: '🐳 Extension Artifact Docker Build'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run test suite
-        run: npm test
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Build All
-        run: npm run build
-
-      - name: Assert HTML files exist
+      - name: Build deterministic extension artifact via Dockerfile
         run: |
-          for file in dist/popup.html dist/dashboard.html dist/options.html dist/onboarding.html dist/cad.html; do
-            if [ ! -s "$file" ]; then
-              echo "::error::$file is missing or empty!"
-              exit 1
-            fi
-          done
-          echo "All HTML files built successfully."
-
-      - name: Verify db.js is up to date
-        run: |
-          if [[ -n $(git status --porcelain src/extension/db.js) ]]; then
-            echo "::error::src/extension/db.js is out of date. Please run 'npm run build:db' and commit the changes."
-            git diff src/extension/db.js
-            exit 1
-          else
-            echo "db.js is up to date."
-          fi
+          docker build \
+            --build-arg VITE_API_URL=https://api.nutriscore.co.ke/api \
+            --build-arg VITE_OIDC_ISSUER=https://auth.nutriscore.co.ke/realms/nutriscore \
+            --target builder \
+            -t nut04-extension-builder:ci \
+            .
+          docker run --rm nut04-extension-builder:ci node -e "
+            const fs = require('node:fs');
+            for (const f of ['dist/extension/manifest.json','dist/extension/popup.html','dist/extension/dashboard.html','dist/extension/options.html','dist/extension/sidepanel.html','dist-ui/cad/index.html']) {
+              if (!fs.existsSync(f) || fs.statSync(f).size === 0) throw new Error('Missing or empty: ' + f);
+            }
+            console.log('✓ Containerized extension & CAD build artifacts verified.');
+          "

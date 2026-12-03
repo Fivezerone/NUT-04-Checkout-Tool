@@ -333,6 +333,16 @@ export async function getAllEntries(): Promise<ShoppingLedgerRow[]> {
   return all.map(normalizeLedgerRow).reverse() as any; // newest first
 }
 
+export async function getEntriesInRange(start: number, end: number): Promise<ShoppingLedgerRow[]> {
+  const db = await getDB();
+  const range =
+    typeof IDBKeyRange !== "undefined"
+      ? IDBKeyRange.bound(start, end)
+      : ({ lower: start, upper: end, lowerOpen: false, upperOpen: false } as any);
+  const rows = await db.getAllFromIndex("shopping_ledger", "by-addedAt", range);
+  return rows.map(normalizeLedgerRow).reverse() as any;
+}
+
 export async function getAllLedgerRows(): Promise<LedgerRow[]> {
   const db = await getDB();
   const all = await db.getAllFromIndex("shopping_ledger", "by-addedAt");

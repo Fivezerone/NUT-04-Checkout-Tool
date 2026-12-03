@@ -23,9 +23,9 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict'
 
-  // ADR-8: Salt to sodium conversion constant (mg sodium per gram salt)
-  // EU labelling regulation 1169/2011 defines salt = sodium * 2.5, so sodium (mg) = salt (g) * 400.
-  const SALT_TO_SODIUM_FACTOR_MG_PER_G = 400
+  // Spec §2.5: Stoichiometric NaCl salt to sodium conversion (393.4 mg Na per g NaCl)
+  const SALT_TO_SODIUM_FACTOR_MG_PER_G = 393.4
+  const KJ_TO_KCAL_FACTOR = 0.2390
 
   // Plausibility bounds per 100g / 100ml (Blueprint §2.1 set-point tuning)
   const PLAUSIBILITY_BOUNDS = Object.freeze({
@@ -54,6 +54,12 @@
       if ('ValueG' in val) return parseNumber(val.ValueG)
       if ('ValueKcal' in val) return parseNumber(val.ValueKcal)
       if ('value' in val) return parseNumber(val.value)
+    }
+    if (typeof val === 'string') {
+      const trimmed = val.trim().toLowerCase()
+      if (trimmed === 'trace' || trimmed === 'tr') return 0
+      const ltMatch = trimmed.match(/^<\s*([0-9]+(?:\.[0-9]+)?)\s*(?:g|mg|kj|kcal)?$/)
+      if (ltMatch) return Number(ltMatch[1]) * 0.5
     }
     const n = Number(val)
     if (isNaN(n) || !isFinite(n) || n < 0) return null
@@ -125,9 +131,9 @@
     let energyKj = parseNumber(n.EnergyKJ ?? n.energy_kj ?? n.energyKj)
     let energyKcal = parseNumber(n.EnergyKcal ?? n.energy_kcal ?? n.energyKcal)
     if (energyKj === null && energyKcal !== null) {
-      energyKj = energyKcal * 4.184
+      energyKj = energyKcal / KJ_TO_KCAL_FACTOR
     } else if (energyKcal === null && energyKj !== null) {
-      energyKcal = energyKj / 4.184
+      energyKcal = energyKj * KJ_TO_KCAL_FACTOR
     }
 
     const sugarsG = parseNumber(n.SugarsG ?? n.sugars_g ?? n.sugarsG ?? n.Sugars)
@@ -233,6 +239,18 @@
     checkField('proteinG', vec.proteinG, 'g', PLAUSIBILITY_BOUNDS.proteinG)
     checkField('fibreG', vec.fibreG, 'g', PLAUSIBILITY_BOUNDS.fibreG)
     checkField('fvlPct', vec.fvlPct, '%', PLAUSIBILITY_BOUNDS.fvlPct)
+
+    // Component consistency checks (Spec §2.5)
+    if (vec.sugarsG !== null && vec.carbsG !== null && vec.sugarsG > vec.carbsG + 0.01) {
+      implausibleFields.push({ key: 'sugarsG', value: vec.sugarsG, unit: 'g', reason: 'sugars > carbs' })
+    }
+    if (vec.satFatG !== null && vec.fatG !== null && vec.satFatG > vec.fatG + 0.01) {
+      implausibleFields.push({ key: 'satFatG', value: vec.satFatG, unit: 'g', reason: 'satFat > fat' })
+    }
+    const macroSum = (vec.fatG || 0) + (vec.carbsG || 0) + (vec.proteinG || 0) + (vec.fibreG || 0)
+    if (macroSum > 102) {
+      implausibleFields.push({ key: 'macroSum', value: macroSum, unit: 'g', reason: 'macros > 102g/100g' })
+    }
 
     const g1 = implausibleFields.length === 0
     const g2 = g1 && missing.length === 0

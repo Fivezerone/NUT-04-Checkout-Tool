@@ -52,6 +52,9 @@ services:
       <<: *common-env
       NODE_ENV: test
       CI: 'true'
+      VITE_API_URL: https://api.nutriscore.co.ke/api
+      VITE_OIDC_ISSUER: https://auth.nutriscore.co.ke/realms/nutriscore
+      VITE_CLINICAL_RETENTION_YEARS: '20'
     # Runs `npm run ci` by default; override with extra args
     command: ['npm', 'run', 'ci']
 
@@ -115,6 +118,7 @@ services:
       KC_HOSTNAME_STRICT: 'false'
       KC_HTTP_RELATIVE_PATH: /auth
       KC_HTTP_ENABLED: 'true'
+      KC_PROXY_HEADERS: xforwarded
       KC_HEALTH_ENABLED: 'true'
       KEYCLOAK_ADMIN: admin
       KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-nutriscore_dev_secret_kc_admin_2026}
@@ -169,7 +173,14 @@ services:
     environment:
       <<: *common-env
       NODE_ENV: production
+      ALLOW_STAGE_A_CRYPTO: ${ALLOW_STAGE_A_CRYPTO:-true}
       DATABASE_URL: ${DATABASE_URL:-postgres://nutriscore_app:nutriscore_dev_secret_pg_pass_2026@postgres:5432/nutriscore}
+      KEYCLOAK_INTERNAL_URL: http://keycloak:8080/auth
+      KEYCLOAK_REALM: nutriscore
+      POSTGREST_URL: http://postgrest:3000
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_FROM: ${SMTP_FROM:-noreply@nutriscore.co.ke}
     secrets:
       - pg_password
     expose: ['4000']
@@ -222,6 +233,8 @@ services:
     image: axllent/mailpit:v1.22.3@sha256:f7f7c31de4de59540ad6515a0ca057a77525bca2069b6e747d873ca66c10fe08
     profiles: [dev]
     expose: ['1025', '8025']
+    ports:
+      - '127.0.0.1:8025:8025'
     healthcheck:
       test: ['CMD-SHELL', 'wget -qO- http://localhost:8025/api/v1/info || exit 1']
       interval: 5s

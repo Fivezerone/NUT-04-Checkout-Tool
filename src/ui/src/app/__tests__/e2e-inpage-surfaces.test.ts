@@ -68,9 +68,9 @@ describe('In-Page Surfaces: Automated Quality Gate Suite (EXT-01 – EXT-16)', (
 
   describe('EXT-GATE-3: Popover Lifecycle & Focus Management (EXT-07, EXT-08)', () => {
     it('implements toggle behavior and stores active trigger', () => {
-      expect(sharedUi).toContain('wasOpen');
+      expect(sharedUi).toContain('if (window._nutriscoreActiveFlyout && window._nutriscoreActiveTrigger === trigger)');
       expect(sharedUi).toContain('_nutriscoreActiveTrigger');
-      expect(sharedUi).toContain('if (wasOpen) return;');
+      expect(sharedUi).toContain('NutriSharedUI._closeActiveFlyout({ restoreFocus: true });');
     });
 
     it('restores focus to active trigger on flyout dismissal', () => {
@@ -78,12 +78,12 @@ describe('In-Page Surfaces: Automated Quality Gate Suite (EXT-01 – EXT-16)', (
     });
 
     it('sets aria-expanded to true on open and false on close', () => {
-      expect(sharedUi).toContain("trigger.setAttribute('aria-expanded', 'true')");
-      expect(sharedUi).toContain("window._nutriscoreActiveTrigger.setAttribute('aria-expanded', 'false')");
+      expect(sharedUi).toContain('trigger.setAttribute("aria-expanded", "true")');
+      expect(sharedUi).toContain('window._nutriscoreActiveTrigger.setAttribute("aria-expanded", "false")');
     });
 
     it('wires Escape key listener and unregisters it on close', () => {
-      expect(sharedUi).toContain("e.key === 'Escape'");
+      expect(sharedUi).toContain('ev.key === "Escape"');
       expect(sharedUi).toContain('_nsEscHandler');
       expect(sharedUi).toContain('removeEventListener');
     });
@@ -94,9 +94,10 @@ describe('In-Page Surfaces: Automated Quality Gate Suite (EXT-01 – EXT-16)', (
       expect(sharedUi).toContain('_nutriscoreScrollBound');
     });
 
-    it('traps Tab focus within the flyout dialog', () => {
-      expect(sharedUi).toContain("e.key === 'Tab'");
-      expect(sharedUi).toContain('e.shiftKey');
+    it('traps Tab focus within the flyout dialog using shadow root activeElement', () => {
+      expect(sharedUi).toContain('ev.key === "Tab"');
+      expect(sharedUi).toContain('ev.shiftKey');
+      expect(sharedUi).toContain('flyoutEl.getRootNode().activeElement');
     });
   });
 
@@ -126,9 +127,9 @@ describe('In-Page Surfaces: Automated Quality Gate Suite (EXT-01 – EXT-16)', (
 
     it('swaps CTA connects to background OPEN_SIDE_PANEL_SWAPS handler', () => {
       expect(sharedUi).toContain('data-ns-open-sidepanel');
-      expect(sharedUi).toContain("action: 'OPEN_SIDE_PANEL_SWAPS'");
-      expect(bgJs).toContain("message.action === 'OPEN_SIDE_PANEL_SWAPS'");
-      expect(bgJs).toContain('chrome.sidePanel.open');
+      expect(sharedUi).toContain('action: "OPEN_SIDE_PANEL_SWAPS"');
+      expect(bgJs).toContain('message.action === "OPEN_SIDE_PANEL_SWAPS"');
+      expect(bgJs).toContain('chrome.sidePanel?.open');
     });
 
     it('content.js supports store-paused pill indicator and one-click resume', () => {

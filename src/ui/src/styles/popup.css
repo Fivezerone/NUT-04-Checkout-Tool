@@ -1,0 +1,8 @@
+@import 'tailwindcss' source(none);
+@source '../popup.tsx';
+@source '../app/components/Popup.tsx';
+@source '../app/components/ui/GradeBadge.tsx';
+@source '../app/components/ui/ConditionChip.tsx';
+@source '../app/components/ui/Banner.tsx';
+@source '../../popup.html';
+@import './base.css';

@@ -15,8 +15,6 @@
 -- Run via: dbmate up
 -- Rollback: dbmate down (see 0001_baseline.rollback.sql)
 
-BEGIN;
-
 -- ---------------------------------------------------------------------------
 -- PostgREST roles (must exist before granting)
 -- ---------------------------------------------------------------------------
@@ -369,6 +367,8 @@ CREATE TABLE IF NOT EXISTS public.catalog_releases (
 -- Format constraints (F-13: migration 002 drops the hard-coded CHECK constraint)
 alter table public.catalog_products drop constraint if exists catalog_products_retailer_check;
 alter table public.catalog_premium  drop constraint if exists catalog_premium_retailer_check;
+alter table public.catalog_products drop constraint if exists catalog_products_retailer_fmt;
+alter table public.catalog_premium  drop constraint if exists catalog_premium_retailer_fmt;
 alter table public.catalog_products add constraint catalog_products_retailer_fmt check (retailer ~ '^[A-Z0-9_]{2,32}$');
 alter table public.catalog_premium  add constraint catalog_premium_retailer_fmt  check (retailer ~ '^[A-Z0-9_]{2,32}$');
 

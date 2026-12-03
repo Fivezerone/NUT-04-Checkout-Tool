@@ -5,19 +5,28 @@
  */
 
 :root {
-  /* Spacing Scale */
+  color-scheme: light;
+
+  /* Spacing Scale (from primitive.tokens.json) */
   --space-0: 0px;
-  --space-0-5: 0.25rem;
   --space-1: 0.5rem;
-  --space-1-5: 0.75rem;
   --space-2: 1rem;
   --space-3: 1.5rem;
   --space-4: 2rem;
   --space-5: 2.5rem;
   --space-6: 3rem;
   --space-8: 4rem;
+  --space-0-5: 0.25rem;
+  --space-1-5: 0.75rem;
 
-  /* Typography Floor & Scale (Inter Variable) */
+  /* Radius Scale (from primitive.tokens.json) */
+  --ui-radius-sm: 4px;
+  --ui-radius-md: 8px;
+  --ui-radius-lg: 12px;
+  --ui-radius-xl: 16px;
+  --ui-radius-2xl: 20px;
+
+  /* Typography Floor & Scale (Inter Variable only — §5.7 Decision 5) */
   --font-sans: "Inter Variable", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --text-caption: 0.75rem; /* Strict 12px floor */
@@ -26,7 +35,8 @@
   --text-body-lg: 1rem;
   --text-title: 1.25rem;
   --text-page: 1.5rem;
-  --text-display: 2rem;
+  --text-kpi: 2rem;
+  --text-kpi-clinical: 1.75rem;
   --text-hero: 3rem;
   --leading-caption: 1rem;
   --leading-body: 1.25rem;
@@ -43,9 +53,9 @@
   --sem-on-grade-b: #14320a; /* 6.14:1 on B */
   --sem-on-grade-c: #3a2e00; /* 8.76:1 on C */
   --sem-on-grade-d: #331c00; /* 5.95:1 on D */
-  --sem-on-grade-e: #ffffff; /* Large text standard */
+  --sem-on-grade-e: #ffffff;
 
-  /* Backward-compatible aliases for grade variables */
+  /* Grade variable aliases */
   --ns-grade-a: var(--sem-grade-a);
   --ns-grade-b: var(--sem-grade-b);
   --ns-grade-c: var(--sem-grade-c);
@@ -84,7 +94,7 @@
   --sem-surface-raised: #FFFFFF;
   --sem-surface-muted: #EAF1F4;
   --sem-border-subtle: #D6E3E8;
-  --sem-border-control: #6B8794; /* 3.81:1 on white (WCAG AA non-text) */
+  --sem-border-control: #6B8794; /* 3.81:1 on white */
   --sem-border: #D6E3E8;
   --sem-strong: #073A4B; /* 12.24:1 on white */
   --sem-text: #234B5A; /* 8.90:1 on canvas */
@@ -95,25 +105,47 @@
   --sem-brand-subtle: #E6FBF4;
   --sem-on-brand: #FFFFFF;
 
-  /* Status Semantic Tints */
+  /* Neutral Condition Chip Tokens (D-03) */
+  --sem-condition-bg: var(--sem-surface-raised);
+  --sem-condition-fg: var(--sem-strong);
+  --sem-condition-border: var(--sem-border-control);
+
+  /* Status Semantic Tints & Contrast-Safe Pairs */
   --sem-success: #04785A;
   --sem-success-subtle: #E6FBF4;
+  --sem-success-border: #04785A;
   --sem-info: #0A5A77;
   --sem-info-subtle: #E5F4F9;
+  --sem-info-border: #0B6E91;
   --sem-pending: #7A5400;
   --sem-pending-subtle: #FFF6DC;
+  --sem-pending-border: #7A5400;
   --sem-warning: #9A3412;
   --sem-warning-subtle: #FFF0EA;
+  --sem-warning-border: #9A3412;
   --sem-critical: #9F1239;
+  --sem-critical-hover: #7F0E2E;
   --sem-critical-subtle: #FFF1F4;
+  --sem-critical-border: #9F1239;
+  --sem-on-critical: #FFFFFF;
+
+  /* Chart Series (WCAG AA >= 4.5:1 against surface) */
+  --sem-chart-1: #0B6E91;
+  --sem-chart-2: #9A3412;
+  --sem-chart-3: #04785A;
+  --chart-1: var(--sem-chart-1);
+  --chart-2: var(--sem-chart-2);
+  --chart-3: var(--sem-chart-3);
 
   /* Focus Ring */
   --sem-focus: #0B6E91; /* 5.75:1 on white */
   --focus-ring: var(--sem-focus);
   --focus-ring-offset: 2px;
+  --sem-overlay: rgb(4 34 45 / 0.56);
 
-  /* Backward-compatible aliases for runtime CSS */
+  /* Runtime CSS Aliases */
   --color-canvas: var(--sem-canvas);
+  --color-canvas-subtle: var(--sem-surface-muted);
   --color-surface: var(--sem-surface);
   --color-surface-raised: var(--sem-surface-raised);
   --color-surface-muted: var(--sem-surface-muted);
@@ -123,6 +155,7 @@
   --color-text-strong: var(--sem-strong);
   --color-text: var(--sem-text);
   --color-text-muted: var(--sem-muted-foreground);
+  --color-text-disabled: var(--sem-placeholder);
   --color-placeholder: var(--sem-placeholder);
   --color-brand: var(--sem-brand);
   --color-brand-hover: var(--sem-brand-hover);
@@ -130,25 +163,40 @@
   --color-on-brand: var(--sem-on-brand);
   --color-success: var(--sem-success);
   --color-success-subtle: var(--sem-success-subtle);
+  --color-success-border: var(--sem-success-border);
+  --color-success-text: var(--sem-success);
   --color-info: var(--sem-info);
   --color-info-subtle: var(--sem-info-subtle);
+  --color-info-border: var(--sem-info-border);
+  --color-info-text: var(--sem-info);
   --color-pending: var(--sem-pending);
   --color-pending-subtle: var(--sem-pending-subtle);
   --color-warning: var(--sem-warning);
   --color-warning-subtle: var(--sem-warning-subtle);
+  --color-warning-border: var(--sem-warning-border);
+  --color-warning-text: var(--sem-warning);
   --color-critical: var(--sem-critical);
+  --color-critical-hover: var(--sem-critical-hover);
   --color-critical-subtle: var(--sem-critical-subtle);
+  --color-critical-border: var(--sem-critical-border);
+  --color-critical-text: var(--sem-critical);
+  --color-on-critical: var(--sem-on-critical);
+  --color-overlay: var(--sem-overlay);
+  --color-chart-1: var(--sem-chart-1);
+  --color-chart-2: var(--sem-chart-2);
+  --color-chart-3: var(--sem-chart-3);
 
   /* Elevation Shadows */
   --shadow-card: 0 1px 2px rgb(7 58 75 / 0.04), 0 1px 3px rgb(7 58 75 / 0.06);
   --shadow-raised: 0 12px 28px rgb(7 58 75 / 0.12);
   --shadow-modal: 0 16px 48px rgb(7 58 75 / 0.20);
 
-  /* Surface action defaults */
+  /* Component & Surface Geometry Defaults */
   --t-color-action-primary: var(--sem-brand);
-  --t-radius-card: 16px;
-  --t-radius-control: 8px;
-  --t-row-height: 44px;
+  --t-radius-card: 20px;
+  --t-radius-control: 12px;
+  --t-row-height: 40px;
+  --t-button-height: 44px;
   --t-color-surface: var(--sem-surface);
   --t-color-surface-subtle: var(--sem-surface-muted);
   --t-color-border-subtle: var(--sem-border-subtle);
@@ -157,14 +205,14 @@
   --t-color-text: var(--sem-text);
   --t-color-text-muted: var(--sem-muted-foreground);
 
-  /* Transition speeds */
+  /* Layout & Transitions */
   --transition-fast: 120ms cubic-bezier(0.2, 0, 0, 1);
   --transition-normal: 200ms cubic-bezier(0.2, 0, 0, 1);
   --header-height: 4rem;
   --rail-width: 16rem;
   --content-max: 80rem;
 
-  /* Correctly mapped shadcn bridge */
+  /* Single-Writer Radix/Base Variables */
   --background: var(--sem-canvas);
   --foreground: var(--sem-strong);
   --card: var(--sem-surface);
@@ -175,12 +223,13 @@
   --primary-foreground: var(--sem-on-brand);
   --secondary: var(--sem-surface-muted);
   --secondary-foreground: var(--sem-text);
-  --muted: var(--sem-surface-muted);
+  --muted-surface: var(--sem-surface-muted);
   --muted-foreground: var(--sem-muted-foreground);
+  --switch-background: var(--sem-border-control);
   --accent: var(--sem-brand-subtle);
   --accent-foreground: var(--sem-brand);
   --destructive: var(--sem-critical);
-  --destructive-foreground: #FFFFFF;
+  --destructive-foreground: var(--sem-on-critical);
   --border: var(--sem-border-subtle);
   --input: var(--sem-border-control);
   --ring: var(--sem-focus);
@@ -189,6 +238,10 @@
 
 /* Surface: Shopper */
 :root[data-surface="shopper"] {
+  --sem-brand: #04785A;
+  --sem-brand-hover: #03644A;
+  --sem-brand-subtle: #E6FBF4;
+  --sem-on-brand: #FFFFFF;
   --t-color-action-primary: #04785A;
   --t-radius-card: 20px;
   --t-radius-control: 12px;
@@ -198,6 +251,10 @@
 
 /* Surface: Clinical (CAD) */
 :root[data-surface="clinical"] {
+  --sem-brand: #0B6E91;
+  --sem-brand-hover: #0a5a77;
+  --sem-brand-subtle: #e5f4f9;
+  --sem-on-brand: #FFFFFF;
   --t-color-action-primary: #0B6E91;
   --t-radius-card: 12px;
   --t-radius-control: 8px;
@@ -208,9 +265,10 @@
 /* Density: Compact */
 :root[data-density="compact"], [data-density="compact"] {
   --t-row-height: 36px;
+  --t-button-height: 36px;
 }
 
-/* Dark Mode: Navy-based definition (D-02, F-06) */
+/* Dark Mode: Single authoritative Navy-based definition (D-02, F-06) */
 :root[data-mode="dark"], .dark {
   color-scheme: dark;
   --sem-canvas: #04222D;
@@ -231,13 +289,35 @@
 
   --sem-success: #06D7A0;
   --sem-success-subtle: #07353A;
+  --sem-success-border: #06D7A0;
   --sem-info: #6CC6E3;
   --sem-info-subtle: #08374D;
+  --sem-info-border: #6CC6E3;
   --sem-pending: #FFD167;
   --sem-pending-subtle: #3D3110;
+  --sem-pending-border: #FFD167;
   --sem-warning: #F78C6A;
   --sem-warning-subtle: #3D1F16;
+  --sem-warning-border: #F78C6A;
   --sem-critical: #FF7A9B;
+  --sem-critical-hover: #FF9DB4;
   --sem-critical-subtle: #3D1220;
+  --sem-critical-border: #FF7A9B;
+  --sem-on-critical: #04222D;
+  --sem-chart-1: #6CC6E3;
+  --sem-chart-2: #F78C6A;
+  --sem-chart-3: #06D7A0;
   --sem-focus: #6CC6E3; /* 4.79:1 on dark surface */
+  --sem-overlay: rgb(0 0 0 / 0.68);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3);
+  --shadow-raised: 0 12px 28px rgb(0 0 0 / 0.45);
+}
+
+/* Dark Mode + Clinical Surface action override */
+:root[data-surface="clinical"][data-mode="dark"], :root[data-surface="clinical"].dark {
+  --sem-brand: #6cc6e3;
+  --sem-brand-hover: #8ED4EB;
+  --sem-brand-subtle: #08374D;
+  --sem-on-brand: #04222D;
+  --t-color-action-primary: #6cc6e3;
 }

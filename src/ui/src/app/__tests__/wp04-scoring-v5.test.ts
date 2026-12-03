@@ -302,7 +302,7 @@ describe('WP-04: Scoring & Policy v5 Engine', () => {
     it('computes sodium from salt when SodiumMG is absent (ADR-8: salt * 400)', () => {
       const copy = JSON.parse(JSON.stringify(completeItem))
       copy.Nutrition.SodiumMG = null
-      copy.Nutrition.SaltG = 0.5 // 0.5g salt = 200mg sodium
+      copy.Nutrition.SaltG = 0.5 // 0.5g salt * 393.4 = 196.7mg sodium
 
       const res = evaluateItem(copy, null, { bypassCache: true })
       expect(res.status).toBe('COMPUTED_CONFIRMED')
@@ -311,7 +311,7 @@ describe('WP-04: Scoring & Policy v5 Engine', () => {
 
       const sodiumFact = res.facts.find(f => f.key === 'sodiumMg')
       expect(sodiumFact).toBeDefined()
-      expect(sodiumFact!.value).toBe(200)
+      expect(sodiumFact!.value).toBeCloseTo(196.7, 2)
     })
 
     it('nulling positive components (fibre, protein) still computes grade with recorded assumptions', () => {
@@ -330,15 +330,15 @@ describe('WP-04: Scoring & Policy v5 Engine', () => {
   // ---------------------------------------------------------------------------
   // 3. ADR-8: Salt to Sodium Constant Verification
   // ---------------------------------------------------------------------------
-  describe('3. ADR-8: Salt to Sodium Constant Verification', () => {
-    it('uses exact factor 400 mg sodium per g salt across all modules', () => {
-      expect(SALT_TO_SODIUM_FACTOR_MG_PER_G).toBe(400)
-      expect(Kernel.SALT_TO_SODIUM_FACTOR_MG_PER_G).toBe(400)
+  describe('3. Spec §2.5: Salt to Sodium Constant Verification', () => {
+    it('uses exact factor 393.4 mg sodium per g salt across all modules', () => {
+      expect(SALT_TO_SODIUM_FACTOR_MG_PER_G).toBe(393.4)
+      expect(Kernel.SALT_TO_SODIUM_FACTOR_MG_PER_G).toBe(393.4)
 
       const canonical = canonicalise({
         Nutrition: { SaltG: 1.5 },
       })
-      expect(canonical.sodiumMg).toBe(600) // 1.5 * 400
+      expect(canonical.sodiumMg).toBeCloseTo(590.1, 2) // 1.5 * 393.4
       expect(canonical.saltG).toBe(1.5)
       expect(canonical.sodiumDerivedFromSalt).toBe(true)
     })

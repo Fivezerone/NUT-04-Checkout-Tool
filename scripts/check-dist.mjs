@@ -20,10 +20,12 @@ import { fileURLToPath } from 'node:url'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '..')
-const distRoot = join(repoRoot, 'dist')
+const SCAN_DIRS = [join(repoRoot, 'dist'), join(repoRoot, 'dist-ui')].filter((d) => existsSync(d))
 
-if (!existsSync(distRoot)) {
-  console.warn('[WARN] dist/ directory not found — skipping check-dist check (run build first).')
+if (SCAN_DIRS.length === 0) {
+  console.warn(
+    '[WARN] dist/ and dist-ui/ directories not found — skipping check-dist check (run build first).',
+  )
   process.exit(0)
 }
 
@@ -62,7 +64,7 @@ function walkDir(dir, out = []) {
   return out
 }
 
-const files = walkDir(distRoot)
+const files = SCAN_DIRS.flatMap((dir) => walkDir(dir))
 let totalViolations = 0
 
 for (const file of files) {

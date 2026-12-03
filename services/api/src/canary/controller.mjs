@@ -26,7 +26,7 @@
  */
 
 import { generateKeyPairSync } from 'node:crypto'
-import { mintFlagManifest } from '../../../../scripts/publish-flags.mjs'
+import { mintFlagManifest } from './flag-signer.mjs'
 
 export const ALLOWED_FLAGS = Object.freeze([
   'ns.scanner.v2',

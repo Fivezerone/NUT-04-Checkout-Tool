@@ -324,8 +324,8 @@ export {
 } from './nutrient-completeness'
 
 /**
- * Invariant T21: Resolve Sodium from Salt
- * If sodium is missing but salt is present, derive at 400 mg sodium per 1 g salt.
+ * Invariant T21 / Spec §2.5: Resolve Sodium from Salt
+ * If sodium is missing but salt is present, derive at 393.4 mg sodium per 1 g NaCl.
  */
 export function resolveSodium(
   sodiumMg: number | null | undefined,
@@ -335,35 +335,38 @@ export function resolveSodium(
     return { valueMg: Number(sodiumMg), provenance: 'label_direct' }
   }
   if (saltG !== null && saltG !== undefined && !isNaN(saltG) && saltG >= 0) {
-    return { valueMg: Number(saltG) * 400, provenance: 'derived' }
+    return { valueMg: Number((Number(saltG) * 393.4).toFixed(2)), provenance: 'derived' }
   }
   return { valueMg: null, provenance: 'missing' }
 }
 
 /**
- * Invariant T22: Per-serving label and liquid conversion
+ * Invariant T22 / Spec §2.5: Per-serving label and liquid conversion
  * Converts per-serving labels to per-100g (or per-100ml) using serving size and optional density.
- * Flags provenance as 'estimated'.
+ * Sets density_assumed when liquid conversion defaults to 1.00 g/ml.
  */
 export function convertServingTo100g(
   nutrientServingValue: number,
   servingSizeG: number,
-  densityGperMl: number = 1.0,
-): { valuePer100g: number; provenance: 'estimated' } {
+  densityGperMl?: number,
+): { valuePer100g: number; provenance: 'estimated'; density_assumed: boolean } {
   if (servingSizeG <= 0) {
     throw new Error('Serving size must be greater than zero')
   }
-  const effectiveG = servingSizeG * densityGperMl
+  const densityAssumed = densityGperMl === undefined
+  const effectiveDensity = densityGperMl ?? 1.0
+  const effectiveG = servingSizeG * effectiveDensity
   const valuePer100g = (nutrientServingValue / effectiveG) * 100
   return {
     valuePer100g: Number(valuePer100g.toFixed(2)),
     provenance: 'estimated',
+    density_assumed: densityAssumed,
   }
 }
 
 /**
  * Invariant T23: Atwater Energy Consistency Check
- * Energy (kJ or kcal) must agree with macros within 8% tolerance.
+ * Energy (kJ or kcal) must agree with macros within 15% when > 20 kcal.
  */
 export function verifyAtwaterEnergy(
   declaredKj: number,
@@ -374,7 +377,7 @@ export function verifyAtwaterEnergy(
   const fibre = macros.fibreG || 0
   const expectedKj = macros.fatG * 37 + macros.proteinG * 17 + macros.carbsG * 17 + fibre * 8
   const deltaPct = Math.abs(declaredKj - expectedKj) / (expectedKj || 1)
-  const expectedKcal = expectedKj / 4.184
+  const expectedKcal = expectedKj * 0.239
 
   // Blueprint §2.5 & X-12: 15% tolerance window when calculated energy exceeds 20 kcal.
   // The stricter 8% window remains configurable for data curation linting.

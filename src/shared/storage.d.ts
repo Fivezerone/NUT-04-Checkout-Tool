@@ -8,7 +8,6 @@ export interface LiveSettings {
   user_account?: { fullName: string; email: string }
   user_preferences?: {
     healthMode?: boolean
-    notificationFrequency?: string
     selectedTags?: string[]
     termsAccepted?: boolean
     privacyAccepted?: boolean

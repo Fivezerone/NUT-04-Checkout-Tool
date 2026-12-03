@@ -41,7 +41,16 @@ export class SessionManager {
     return `${COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`
   }
 
-  async createSession({ userId, tenantId, appRole, acr = 1, amr = [], encryptedTokens = {} }) {
+  async createSession({
+    userId,
+    email = '',
+    tenantId,
+    appRole,
+    licOk = false,
+    acr = 1,
+    amr = [],
+    encryptedTokens = {},
+  }) {
     const sid = `ns_sid_${randomBytes(24).toString('hex')}`
     const now = Date.now()
     const csrfSecret = this.generateCsrfSecret()
@@ -49,8 +58,10 @@ export class SessionManager {
     const session = {
       sid,
       user_id: String(userId),
+      email: String(email || ''),
       tenant_id: String(tenantId),
       app_role: String(appRole),
+      lic_ok: Boolean(licOk),
       acr: Number(acr),
       amr: Array.isArray(amr) ? amr : [],
       encrypted_tokens: encryptedTokens,
@@ -61,7 +72,26 @@ export class SessionManager {
     }
 
     this.sessions.set(sid, session)
+    if (typeof this.store?.saveSession === 'function') {
+      await this.store.saveSession(session)
+    }
     return session
+  }
+
+  async updateSession(sid, patch = {}) {
+    const existing =
+      this.sessions.get(sid) ||
+      (typeof this.store?.loadSession === 'function' ? await this.store.loadSession(sid) : null)
+    if (!existing) return null
+    const updated = {
+      ...existing,
+      ...patch,
+    }
+    this.sessions.set(sid, updated)
+    if (typeof this.store?.saveSession === 'function') {
+      await this.store.saveSession(updated)
+    }
+    return { ...updated }
   }
 
   async getSession(sid, now = Date.now()) {
@@ -72,7 +102,11 @@ export class SessionManager {
       return null
     }
 
-    const session = this.sessions.get(sid)
+    let session = this.sessions.get(sid)
+    if (!session && typeof this.store?.loadSession === 'function') {
+      session = await this.store.loadSession(sid)
+      if (session) this.sessions.set(sid, session)
+    }
     if (!session) return null
 
     // Check absolute expiration
@@ -90,14 +124,24 @@ export class SessionManager {
     // Refresh idle expiration
     session.idle_expires_at = new Date(now + IDLE_TIMEOUT_MS).toISOString()
     this.sessions.set(sid, session)
+    if (typeof this.store?.saveSession === 'function') {
+      await this.store.saveSession(session)
+    }
 
     return { ...session }
   }
 
   async revokeSession(sid) {
     if (!sid) return false
+    const existing = this.sessions.get(sid)
+    const expMs = existing?.absolute_expires_at
+      ? new Date(existing.absolute_expires_at).getTime()
+      : Date.now() + ABSOLUTE_TIMEOUT_MS
     this.sessions.delete(sid)
     this.denylist.add(sid)
+    if (typeof this.store?.revokeSessionInDb === 'function') {
+      await this.store.revokeSessionInDb(sid, expMs)
+    }
     return true
   }
 

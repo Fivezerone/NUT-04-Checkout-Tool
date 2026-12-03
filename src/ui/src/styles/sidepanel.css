@@ -1,0 +1,5 @@
+@import 'tailwindcss' source(none);
+@source '../sidepanel.tsx';
+@source '../app/components/ui/';
+@source '../../sidepanel.html';
+@import './base.css';

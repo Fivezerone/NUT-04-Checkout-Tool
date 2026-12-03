@@ -19,13 +19,17 @@ NUT-04 | Science-Grounded & Evidence-Linked Edition | June 2026
 | Cohort / programme | JHUB Africa AfyaVentures 2026 |
 | Repository | github.com/Fivezerone/NUTRISCORE |
 | Student lead | Kibet -- B.Sc. Electronic & Computer Engineering, JKUAT, Year 3 |
-| Document version | v2.2 -- Data Governance Update, July 2026 |
-| Document status | Draft -- pending Gate 0 client approval (v2.2 adds Section 10.5 Data Governance) |
+| Document version | v2.3 -- Production Baseline Reconciliation, November 2026 |
+| Document status | Approved -- Production Specification (Superseded by 01_PRD_NUT-04.md v2.0 for living delivery status) |
 | Algorithm baseline | FSA-NPS 2023 revision (Santé publique France, 4 April 2024 workbook) |
 | Scientific evidence base | IARC Evidence Summary Brief No.2; EPIC cohort (471,495 adults, 15.3yr median follow-up); Kalpakoglou et al. 2025 (Frontiers in Nutrition); Global Nutrition Report NACS 2021; Eurofins/SPF Nutri-Score 2023 Facts; Kenya Nutrient Profile Model (KNPM) 1st Ed. 2025 (MoH); ATNi/TGI Kenya Market Assessment 2025; Kenya STEPS Survey 2015; National Guidelines for Healthy Diets and Physical Activity 2017; Nyeri Diabetes MVC Study 2024 |
 | Standards compliance | ISO/IEC/IEEE 29148:2018; WCAG 2.2 Level AA; Kenya Data Protection Act 2019; Chrome Manifest V3; OWASP ASVS |
-| Change log | v2.1 (July 2026): added Section 1.6 Kenya National Regulatory Grounding (EV-KE-001-010); added DATA-005/DATA-006; extended Appendix B evidence index. Companion reports: NUT-04 Database Audit and Compliance Report; ATNi/EAMA Kenya Market Assessment Product Benchmark Report; Nyeri County Diabetes Evidence Brief. |
-| Change log (v2.2) | v2.2 (July 2026): implemented the Database Modification Recommendation -- added Section 10.5 (NUT-04 Data Governance and Database Lifecycle: layered architecture, official confidence hierarchy, mandatory provenance fields, completeness thresholds, plausibility validation rules, record lifecycle, quality gates); added EV-KE-011. Companion artefact: implement\_db\_modification\_recommendation.py, applied to the KFCT2018/Naivas/Carrefour datasets. |
+| Change log | v2.1 (July 2026): added Section 1.6 Kenya National Regulatory Grounding (EV-KE-001-010); added DATA-005/DATA-006; extended Appendix B evidence index. |
+| Change log (v2.2) | v2.2 (July 2026): implemented the Database Modification Recommendation -- added Section 10.5 (NUT-04 Data Governance and Database Lifecycle: layered architecture, official confidence hierarchy, mandatory provenance fields, completeness thresholds, plausibility validation rules, record lifecycle, quality gates); added EV-KE-011. |
+| Change log (v2.3) | v2.3 (November 2026): Production status reconciliation. Confirmed 100% test pass rate (1,223 tests) for core FSA-NPS 2023 algorithms; incorporated Clinic Admin Dashboard (CAD) multi-tenant specifications (ADR-008); confirmed complete decommissioning of Supabase in favor of Postgres 16 / Keycloak 26 / PostgREST 12 / Caddy 2 (ADR-001); integrated Standalone Native Android Companion specifications (ADR-014); cross-referenced living PRD at `01_PRD_NUT-04.md` (v2.0). |
+
+# **Current Production Status Notice (November 2026)**
+> **Notice to Implementers:** This document defines the foundational, evidence-linked requirements. For the current, live operational requirements and verified implementation statuses across the Chrome Extension, CAD Dashboard, and Android Mobile Companion, refer to the authoritative **[PRD v2.0](./01_PRD_NUT-04.md)** and **[System Architecture v2.0](./02_System_Architecture_NUT-04.md)**. All 1,223 Vitest regression tests and 15 CI quality gates are verified against these standards.
 
 # **PART I -- Scientific and Epidemiological Foundation**
 

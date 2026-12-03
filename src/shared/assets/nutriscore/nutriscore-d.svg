@@ -1,0 +1,14 @@
+<!-- Placeholder SVG pending Santé publique France official pack registration (§5.7 #3) -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 54" role="img" aria-label="Nutri-Score Grade D">
+  <rect x="2" y="8" width="176" height="38" rx="10" fill="var(--sem-surface, #FFFFFF)" stroke="var(--sem-border-subtle, #D6E3E8)" stroke-width="1"/>
+  <rect x="10" y="13" width="28" height="28" rx="4" fill="var(--sem-grade-a, #038141)" opacity="0.45"/>
+  <text x="24" y="32" text-anchor="middle" font-family="Inter Variable, Inter, sans-serif" font-size="14" font-weight="700" fill="var(--sem-on-grade-a, #FFFFFF)">A</text>
+  <rect x="41" y="13" width="28" height="28" rx="4" fill="var(--sem-grade-b, #85bb2f)" opacity="0.45"/>
+  <text x="55" y="32" text-anchor="middle" font-family="Inter Variable, Inter, sans-serif" font-size="14" font-weight="700" fill="var(--sem-on-grade-b, #14320a)">B</text>
+  <rect x="72" y="13" width="28" height="28" rx="4" fill="var(--sem-grade-c, #fecb02)" opacity="0.45"/>
+  <text x="86" y="32" text-anchor="middle" font-family="Inter Variable, Inter, sans-serif" font-size="14" font-weight="700" fill="var(--sem-on-grade-c, #3a2e00)">C</text>
+  <rect x="102" y="3" width="38" height="48" rx="10" fill="var(--sem-grade-d, #ee8100)" stroke="var(--sem-surface, #FFFFFF)" stroke-width="2"/>
+  <text x="121" y="34" text-anchor="middle" font-family="Inter Variable, Inter, sans-serif" font-size="22" font-weight="800" fill="var(--sem-on-grade-d, #331c00)">D</text>
+  <rect x="143" y="13" width="28" height="28" rx="4" fill="var(--sem-grade-e, #e63e11)" opacity="0.45"/>
+  <text x="157" y="32" text-anchor="middle" font-family="Inter Variable, Inter, sans-serif" font-size="14" font-weight="700" fill="var(--sem-on-grade-e, #FFFFFF)">E</text>
+</svg>

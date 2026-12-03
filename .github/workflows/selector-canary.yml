@@ -1,0 +1,32 @@
+name: Nightly Live Selector Canary (T-04 / Spec 1.3)
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  selector-canary:
+    name: Retailer DOM Selector Canary (<= 2% Failure Gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run Retailer Selector Canary Check
+        run: node scripts/verify-selector-canary.mjs
+      - name: Run 20-Product & Top-500 Reference Regression
+        run: node scripts/verify-validation-suite.mjs

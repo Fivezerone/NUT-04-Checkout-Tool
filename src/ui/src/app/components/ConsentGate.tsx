@@ -5,10 +5,9 @@
 // OIDC auth provider is in place; for now the gate calls onAccept()
 // which callers must handle (store acceptance via the new API).
 //
-// R7: consent logic semantics preserved — both docs must be accepted
-// and notification frequency chosen before proceeding.
+// R7: consent logic semantics preserved — both docs must be accepted before proceeding.
 
-import React, { useState } from 'react'
+import { useState } from 'preact/hooks';
 import { ShieldCheck, ArrowRight } from 'lucide-react'
 import { ConsentDocModal } from './ConsentDocModal'
 import { DECOY_TERMS_OF_SERVICE, DECOY_PRIVACY_POLICY, type LegalDoc } from '../legal/decoyLegalDocs'
@@ -16,7 +15,6 @@ import { DECOY_TERMS_OF_SERVICE, DECOY_PRIVACY_POLICY, type LegalDoc } from '../
 export interface ConsentAcceptance {
   termsAccepted: boolean
   privacyAccepted: boolean
-  notificationFrequency: 'realtime' | 'daily' | 'weekly' | 'off'
   acceptedAt: string
 }
 
@@ -28,9 +26,6 @@ interface ConsentGateProps {
 export function ConsentGate({ onAccept }: Readonly<ConsentGateProps>) {
   const [termsAccepted, setTermsAccepted] = useState(false)
   const [privacyAccepted, setPrivacyAccepted] = useState(false)
-  const [notificationFrequency, setNotificationFrequency] = useState<
-    'realtime' | 'daily' | 'weekly' | 'off'
-  >('realtime')
   const [activeDoc, setActiveDoc] = useState<LegalDoc | null>(null)
   const [isDocModalOpen, setIsDocModalOpen] = useState(false)
 
@@ -46,17 +41,16 @@ export function ConsentGate({ onAccept }: Readonly<ConsentGateProps>) {
     onAccept({
       termsAccepted,
       privacyAccepted,
-      notificationFrequency,
       acceptedAt: new Date().toISOString(),
     })
   }
 
   return (
-    <div className="mx-auto max-w-md space-y-6 p-6">
+    <main className="mx-auto max-w-md space-y-6 p-6">
       <div className="flex items-center gap-3">
-        <ShieldCheck className="size-6 shrink-0 text-[color:var(--color-brand)]" />
+        <ShieldCheck className="size-6 shrink-0 text-[color:var(--color-brand)]" aria-hidden="true" />
         <div>
-          <h2 className="font-bold text-[color:var(--color-text-strong)]">Consent required</h2>
+          <h1 className="text-lg font-bold text-[color:var(--color-text-strong)]">Consent required</h1>
           <p className="text-sm text-[color:var(--color-text-muted)]">
             Please read and accept the following documents to continue.
           </p>
@@ -69,7 +63,7 @@ export function ConsentGate({ onAccept }: Readonly<ConsentGateProps>) {
             type="checkbox"
             className="mt-1"
             checked={termsAccepted}
-            onChange={e => setTermsAccepted(e.target.checked)}
+            onChange={e => setTermsAccepted(e.currentTarget.checked)}
           />
           <span className="text-sm">
             I have read and accept the{' '}
@@ -88,7 +82,7 @@ export function ConsentGate({ onAccept }: Readonly<ConsentGateProps>) {
             type="checkbox"
             className="mt-1"
             checked={privacyAccepted}
-            onChange={e => setPrivacyAccepted(e.target.checked)}
+            onChange={e => setPrivacyAccepted(e.currentTarget.checked)}
           />
           <span className="text-sm">
             I have read and accept the{' '}
@@ -101,26 +95,6 @@ export function ConsentGate({ onAccept }: Readonly<ConsentGateProps>) {
             </button>
           </span>
         </label>
-      </div>
-
-      <div>
-        <label className="block text-sm font-medium text-[color:var(--color-text-strong)]">
-          Notification frequency
-        </label>
-        <select
-          className="mt-1 w-full rounded border px-3 py-2 text-sm"
-          value={notificationFrequency}
-          onChange={e =>
-            setNotificationFrequency(
-              e.target.value as 'realtime' | 'daily' | 'weekly' | 'off',
-            )
-          }
-        >
-          <option value="realtime">Real-time</option>
-          <option value="daily">Daily digest</option>
-          <option value="weekly">Weekly digest</option>
-          <option value="off">Off</option>
-        </select>
       </div>
 
       <button
@@ -139,7 +113,7 @@ export function ConsentGate({ onAccept }: Readonly<ConsentGateProps>) {
           onClose={() => setIsDocModalOpen(false)}
         />
       )}
-    </div>
+    </main>
   )
 }
 

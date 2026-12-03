@@ -14,17 +14,13 @@
  * Replaces the static bundled JSON ingestion (db/settings.ts importDatasets).
  */
 
-/* global NUTRI_CONFIG, NutriScoreDB, NutriSupabase, NutriEntitlement */
+/* global NUTRI_CONFIG, NutriScoreDB */
 
 self.NutriCatalogSync = (() => {
   const BATCH_SIZE  = 500;   // pullUpdates page size (network rows per request)
   const CHUNK_SIZE  = 200;   // F-10: applyStaging cursor chunk size (caps peak heap)
   const PULL_DEADLINE_MS = 30_000; // F-16: per-page catalog fetch deadline (30 s)
 
-  // F-13: data-driven retailer registry — adding a new retailer requires only
-  // a one-line entry here; applyStaging and cache invalidation iterate the map.
-  // Key: uppercase retailer code as stored in catalog_products.retailer
-  // Value: { store — IDB objectStore name; cacheKey — memCache / index key }
   const RETAILER_REGISTRY = new Map([
     ["NAIVAS",    { store: "naivasProducts",    cacheKey: "naivas"    }],
     ["CARREFOUR", { store: "carrefourProducts", cacheKey: "carrefour" }],
@@ -44,11 +40,70 @@ self.NutriCatalogSync = (() => {
   const codeUnitCompare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const legacyCompare = (a, b) => a.localeCompare(b, "en", { sensitivity: "variant" });
 
-  // F-11: injected Supabase client accessor — set once at boot via init().
-  let _getSupabase = null;
-  function getSupabase() {
-    if (_getSupabase) return _getSupabase();
-    return NutriSupabase.create(NUTRI_CONFIG.API_URL, NUTRI_CONFIG.OIDC_ISSUER);
+  let _getClient = null;
+  function createDefaultApiClient() {
+    const apiRoot = (NUTRI_CONFIG?.API_URL || "").replace(/\/+$/, "").replace(/\/rest\/v1$/i, "");
+    async function readBearer() {
+      if (typeof chrome === "undefined" || !chrome.storage?.local) return null;
+      const res = await chrome.storage.local.get("nutri_oidc_session");
+      const raw = res?.nutri_oidc_session;
+      if (!raw) return null;
+      const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+      return parsed?.access_token || null;
+    }
+    return {
+      auth: {
+        getSession: async () => {
+          const token = await readBearer();
+          return { data: { session: token ? { access_token: token } : null } };
+        },
+        setSession: async () => ({ error: null }),
+      },
+      from: (table) => {
+        const params = new URLSearchParams();
+        let wantSingle = false;
+        let signalRef = null;
+        const builder = {
+          select: (cols = "*") => { params.set("select", cols); return builder; },
+          eq: (col, val) => { params.set(col, `eq.${val}`); return builder; },
+          gt: (col, val) => { params.set(col, `gt.${val}`); return builder; },
+          lte: (col, val) => { params.set(col, `lte.${val}`); return builder; },
+          order: (col, opts) => { params.set("order", `${col}.${opts?.ascending === false ? "desc" : "asc"}`); return builder; },
+          range: (fromIdx, toIdx) => { params.set("offset", String(fromIdx)); params.set("limit", String(toIdx - fromIdx + 1)); return builder; },
+          abortSignal: (sig) => { signalRef = sig; return builder; },
+          single: () => { wantSingle = true; return exec(); },
+          then: (resolve, reject) => exec().then(resolve, reject),
+        };
+        async function exec() {
+          try {
+            if (!apiRoot) return { data: wantSingle ? null : [], error: { message: "API_URL unconfigured" } };
+            const token = await readBearer();
+            const headers = { Accept: wantSingle ? "application/vnd.pgrst.object+json" : "application/json" };
+            if (token) headers.Authorization = `Bearer ${token}`;
+            const url = `${apiRoot}/${table}?${params.toString()}`;
+            const resp = await fetch(url, { headers, signal: signalRef || undefined });
+            if (resp.status === 404 || resp.status === 406) {
+              return { data: wantSingle ? null : [], error: wantSingle ? { code: "PGRST116", message: "Not found" } : null };
+            }
+            if (resp.status === 401 || resp.status === 403) {
+              return { data: wantSingle ? null : [], error: { code: "42501", message: "Permission denied" } };
+            }
+            if (!resp.ok) {
+              return { data: wantSingle ? null : [], error: { message: `HTTP ${resp.status}` } };
+            }
+            const data = await resp.json();
+            return { data, error: null };
+          } catch (err) {
+            return { data: wantSingle ? null : [], error: err };
+          }
+        }
+        return builder;
+      },
+    };
+  }
+  function getApiClient() {
+    if (_getClient) return _getClient();
+    return createDefaultApiClient();
   }
 
   async function base64urlDecode(str) {
@@ -444,35 +499,18 @@ self.NutriCatalogSync = (() => {
   async function sync() {
     console.log("[NutriCatalogSync] Starting sync...");
     const db = await NutriScoreDB.getDB();
-    // F-11: use the injected singleton client, not a freshly created one.
-    const supabase = getSupabase();
+    const api = getApiClient();
 
-    // Bypass stale memory cache in the background script to ensure requests are authenticated
-    const local = await chrome.storage.local.get("nutri_oidc_session");
-    if (local.nutri_oidc_session) {
-      try {
-        const parsed = JSON.parse(local.nutri_oidc_session);
-        if (parsed?.access_token && parsed?.refresh_token) {
-          await supabase.auth.setSession({
-            access_token: parsed.access_token,
-            refresh_token: parsed.refresh_token,
-          });
-        }
-      } catch (e) {
-        console.warn("[NutriCatalogSync] Failed to parse local session", e);
-      }
-    }
-
-    const { data: { session } } = await supabase.auth.getSession();
+    const { data: { session } } = await api.auth.getSession();
     const isAuth = !!session;
 
     if (!isAuth) {
-      console.warn("[NutriCatalogSync] User is unauthenticated. Skipping remote Supabase catalog sync; using local catalog.");
+      console.warn("[NutriCatalogSync] User is unauthenticated. Skipping remote catalog sync; using local catalog.");
       return;
     }
 
     // 1. Fetch current release
-    const { data: releaseData, error: releaseErr } = await supabase
+    const { data: releaseData, error: releaseErr } = await api
       .from("catalog_releases")
       .select("manifest, signature, key_id")
       .eq("is_current", true)
@@ -480,11 +518,11 @@ self.NutriCatalogSync = (() => {
 
     if (releaseErr) {
       if (releaseErr.code === 'PGRST116') {
-        console.warn("[NutriCatalogSync] No active catalog release found in Supabase. Skipping sync.");
+        console.warn("[NutriCatalogSync] No active catalog release found. Skipping sync.");
         return;
       }
       if (releaseErr.code === '42501') {
-        console.warn("[NutriCatalogSync] Permission denied for catalog_releases in Supabase. User lacks CAD or verified entitlement. Skipping remote sync.");
+        console.warn("[NutriCatalogSync] Permission denied for catalog_releases. Skipping remote sync.");
         return;
       }
       console.warn("[NutriCatalogSync] Failed to fetch catalog release:", releaseErr?.message || releaseErr);
@@ -509,7 +547,6 @@ self.NutriCatalogSync = (() => {
       integrity_failure_count: 0,
     };
 
-    // A-04 / Blueprint §2.6: Cadence check — skip if checked within last 6 hours unless forced or updateRequired
     const options = arguments[0] || {};
     const force = options.force === true;
     if (!force && meta.lastSyncAt && !meta.updateRequired) {
@@ -520,7 +557,6 @@ self.NutriCatalogSync = (() => {
       }
     }
 
-    // Verify manifest signature, issued_at, and anti-rollback release_seq (A-03, §2.6 #3)
     const manifest = await verifyManifest(releaseData, meta);
 
     const isNewVersion = meta.version !== manifest.version;
@@ -533,68 +569,15 @@ self.NutriCatalogSync = (() => {
       await NutriScoreDB.putCatalogMeta(meta);
     }
 
-    const { tier } = await NutriEntitlement.resolveTier(session?.user?.id);
-    const needsPremiumSync = tier === "premium" && meta.premiumVersion !== manifest.version;
-
-    if (!meta.updateRequired && !needsPremiumSync) {
+    if (!meta.updateRequired) {
       console.log("[NutriCatalogSync] Up to date.");
       meta.lastSyncAt = new Date().toISOString();
       await NutriScoreDB.putCatalogMeta(meta);
       return;
     }
 
-    // 2. Stream products into staging & verify BEFORE commit (A-01, A-02, Blueprint §2.6)
-    if (meta.updateRequired) {
-      await syncProducts(manifest, meta, db, supabase);
-    }
-
-    // 3. Stream premium into staging & verify before atomic swap (Blueprint §2.6)
-    if (needsPremiumSync) {
-      console.log(`[NutriCatalogSync] Pulling premium into staging (seq 0→${manifest.max_seq})...`);
-      await db.clear("premium_staging");
-      await pullUpdates(supabase, "catalog_premium", 0, manifest.max_seq, "premium_staging", db);
-
-      try {
-        await verifyPremiumStaging(manifest, db);
-      } catch (err) {
-        await db.clear("premium_staging");
-        console.error("[NutriCatalogSync] Premium integrity verification failed:", err.message);
-        meta.integrity_failure_count = (meta.integrity_failure_count || 0) + 1;
-        await NutriScoreDB.putCatalogMeta(meta);
-        throw err;
-      }
-
-      const localPremHash = await computeLocalHash(db, "premium_staging");
-      if (localPremHash !== manifest.premium_hash && localPremHash !== manifest.premium_hash_v2) {
-        // Hash mismatch — discard staging, leave premium_assessments untouched
-        await db.clear("premium_staging");
-        throw new Error(`Premium hash mismatch. Expected ${manifest.premium_hash}, got ${localPremHash}`);
-      }
-
-      // Atomic swap
-      const stagingRows = await db.getAll("premium_staging");
-      const swapTx = db.transaction(["premium_assessments", "premium_staging"], "readwrite");
-      const assessStore = swapTx.objectStore("premium_assessments");
-      const stagingStore = swapTx.objectStore("premium_staging");
-      await assessStore.clear();
-      for (const row of stagingRows) {
-        if (!row.deleted) {
-          assessStore.put({
-            key: row.key,
-            retailer: row.retailer,
-            product_id: row.product_id,
-            assessments: row.assessments,
-          });
-        }
-      }
-      await stagingStore.clear();
-      await swapTx.done;
-
-      meta.premiumVersion = manifest.version;
-      meta.lastSyncAt = new Date().toISOString();
-      await NutriScoreDB.putCatalogMeta(meta);
-      console.log("[NutriCatalogSync] Premium sync verified and committed (atomic swap).");
-    }
+    // 2. Stream products into staging & verify BEFORE commit
+    await syncProducts(manifest, meta, db, api);
   }
 
   async function seedFallbackIfEmpty(db) {
@@ -719,8 +702,8 @@ self.NutriCatalogSync = (() => {
    * Wire the SW's Supabase singleton into this module.
    * @param {() => object} sbAccessor
    */
-  function init(sbAccessor) {
-    _getSupabase = sbAccessor;
+  function init(apiAccessor) {
+    _getClient = apiAccessor;
   }
 
   return {

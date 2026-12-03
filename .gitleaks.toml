@@ -5,16 +5,23 @@ title = "NUT-04 Gitleaks Config"
 useDefault = true
 
 [allowlist]
+description = "Generated artifacts, lockfiles, and non-secret schema/storage identifiers"
 paths = [
     '''\.env\.example$''',
+    '''\.secrets/README\.md$''',
     '''package-lock\.json$''',
-    '''pnpm-lock\.yaml$''',
+    '''services/api/package-lock\.json$''',
     '''eslint-report\.(json|txt)$''',
     '''publish-report\.json$''',
     '''dist/''',
+    '''dist-ui/''',
     '''node_modules/''',
 ]
-# The Supabase anon key is intentionally public (safe for client-side)
 regexes = [
-    '''VITE_SUPABASE_ANON_KEY''',
+    '''^this\.rfc3161Url$''',
+    '''^nutri_encrypted_dpt_v1$''',
+    '''^(?:carbs|sugars|satfat)_g_(?:per_)?100g_(?:min|max)$''',
+    '''^(?:sodium|potassium|phosphorus)_mg_(?:per_)?100g_max$''',
+    '''^energy_kcal_(?:per_)?100g_max$''',
+    '''^fibre_g_(?:per_)?100g_min$''',
 ]

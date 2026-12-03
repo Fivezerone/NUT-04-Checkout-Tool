@@ -28,21 +28,22 @@ describe('D-26 — misleading health encoding', () => {
     // Grade colours must not be assigned to risk nutrients
     expect(charts).not.toContain('var(--ns-grade-a)');
     expect(charts).not.toContain('var(--ns-grade-e)');
-    expect(charts).toContain('var(--chart-1');
-    expect(charts).toContain('var(--chart-2');
+    expect(charts).toContain('var(--color-chart-1)');
+    expect(charts).toContain('var(--color-chart-2)');
+    expect(charts).toContain('var(--color-chart-3)');
   });
 
   test('each series has a distinct dash pattern for colour-blind users', () => {
     expect(charts).toContain('dash:');
     // All three distinct patterns must exist
-    expect(charts).toContain('"0"');
-    expect(charts).toContain('"6 4"');
-    expect(charts).toContain('"2 3"');
+    expect(charts).toContain("'0'");
+    expect(charts).toContain("'6 4'");
+    expect(charts).toContain("'2 3'");
   });
 
   test('tooltip shows unclamped DV percentage with overshoot indicator', () => {
-    expect(charts).toContain('rawPctUnclamped');
-    expect(charts).toContain('% DV ⚠');
+    expect(charts).toContain('pctVal > 100');
+    expect(charts).toContain("(${pctVal}%${pctVal > 100 ? ' high' : ''})");
   });
 
   test('hasData===false bucket shows No purchases, not 0% DV', () => {
@@ -58,22 +59,23 @@ describe('D-27 — interactive SVG and badge accessibility', () => {
   const globals  = read('src/ui/src/styles/globals.css');
 
   test('badge trigger has role=button, tabindex and aria-label', () => {
-    expect(sharedUi).toContain("setAttribute('role', 'button')");
-    expect(sharedUi).toContain("setAttribute('tabindex', '0')");
-    expect(sharedUi).toContain("setAttribute('aria-label'");
+    expect(sharedUi).toContain('setAttribute("role", "button")');
+    expect(sharedUi).toContain('setAttribute("tabindex", "0")');
+    expect(sharedUi).toContain('setAttribute("aria-label"');
   });
 
   test('badge trigger has keydown handler (Enter/Space)', () => {
-    expect(sharedUi).toContain("e.key === 'Enter' || e.key === ' '");
+    expect(sharedUi).toContain('e.key === "Enter" || e.key === " "');
   });
 
-  test('flyout has role=dialog and aria-modal', () => {
-    expect(sharedUi).toContain("setAttribute('role', 'dialog')");
-    expect(sharedUi).toContain("setAttribute('aria-modal', 'true')");
+  test('non-modal flyout has role=dialog and aria-label without aria-modal=true', () => {
+    expect(sharedUi).toContain('setAttribute("role", "dialog")');
+    expect(sharedUi).toContain('setAttribute("aria-label"');
+    expect(sharedUi).not.toContain('setAttribute("aria-modal", "true")');
   });
 
   test('flyout has Escape key handler', () => {
-    expect(sharedUi).toContain("e.key === 'Escape'");
+    expect(sharedUi).toContain('ev.key === "Escape"');
     expect(sharedUi).toContain('_nsEscHandler');
   });
 

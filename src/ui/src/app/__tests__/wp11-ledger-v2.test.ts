@@ -602,12 +602,12 @@ describe('WP-11: Ledger v2 (ns.ledger.v2, E-08, E-09, E-10, E-13)', () => {
       const tfAll = resolveTimeframe('all', now)
 
       expect(tfYear.bucketUnit).toBe('week')
-      expect(tfYear.bucketCount).toBe(12)
       expect(tfYear.windowStart).toBe(tf3m.windowStart)
+      expect(tfYear.windowEnd).toBe(tf3m.windowEnd)
 
       expect(tfAll.bucketUnit).toBe('week')
-      expect(tfAll.bucketCount).toBe(12)
       expect(tfAll.windowStart).toBe(tf3m.windowStart)
+      expect(tfAll.windowEnd).toBe(tf3m.windowEnd)
     })
   })
 

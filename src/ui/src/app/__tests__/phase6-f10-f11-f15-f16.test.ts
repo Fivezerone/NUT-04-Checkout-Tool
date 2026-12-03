@@ -24,7 +24,6 @@ import { join } from "path";
 
 const ROOT = process.cwd().replace(/[/\\]src[/\\]ui$/, "");
 const bgSrc  = readFileSync(join(ROOT, "src/extension/background.js"),   "utf8");
-const entSrc = readFileSync(join(ROOT, "src/extension/entitlement.js"),  "utf8");
 const csSrc  = readFileSync(join(ROOT, "src/extension/catalog-sync.js"), "utf8");
 const cartSrc = readFileSync(join(ROOT, "src/ui/src/app/lib/db/cart.ts"), "utf8");
 const dbJsSrc = readFileSync(join(ROOT, "src/extension/db.js"),          "utf8");
@@ -78,46 +77,26 @@ describe("F-10: applyStaging uses chunked cursor instead of getAll()", () => {
 });
 
 // ---------------------------------------------------------------------------
-// F-11: Supabase singleton
+// F-11: Shared SW REST client singleton (zero Supabase)
 // ---------------------------------------------------------------------------
-describe("F-11: Single Supabase client shared across all SW modules", () => {
-  it("background.js initialises NutriEntitlement and NutriCatalogSync via init(sb)", () => {
-    expect(bgSrc).toContain("NutriEntitlement.init");
-    expect(bgSrc).toContain("NutriCatalogSync.init");
+describe("F-11: Single REST client shared across all SW modules", () => {
+  it("background.js initialises NutriCatalogSync via init(getSwApiClient)", () => {
+    expect(bgSrc).toContain("function getSwApiClient()");
+    expect(bgSrc).toContain("NutriCatalogSync.init(getSwApiClient)");
+    expect(bgSrc).not.toContain("NutriSupabase.create");
   });
 
-  it("background.js passes the sb accessor not a new client to init()", () => {
-    // The init call must pass `sb` (the module-level lazy accessor), not NutriSupabase.create
-    const entInitIdx = bgSrc.indexOf("NutriEntitlement.init");
-    const initCall   = bgSrc.slice(entInitIdx, entInitIdx + 50);
-    expect(initCall).toContain("sb");
-    expect(initCall).not.toContain("NutriSupabase.create");
+  it("catalog-sync.js exposes init(apiAccessor) and uses _getClient", () => {
+    expect(csSrc).toContain("function init(apiAccessor)");
+    expect(csSrc).toContain("_getClient = apiAccessor");
+    expect(csSrc).not.toContain("NutriSupabase.create");
   });
 
-  it("entitlement.js exposes init(sbAccessor) to receive the shared client", () => {
-    expect(entSrc).toContain("NutriEntitlement.init");
-    // There should be a _getSupabase pattern
-    expect(entSrc).toContain("_getSupabase");
-  });
-
-  it("catalog-sync.js exposes init(sbAccessor) and uses _getSupabase", () => {
-    expect(csSrc).toContain("_getSupabase");
-    expect(csSrc).toContain("init(sbAccessor)");
-  });
-
-  it("entitlement.js hot paths do not create a new NutriSupabase client inline", () => {
-    // The only NutriSupabase.create call in entitlement.js should be the fallback
-    // inside getSupabase() — not in refresh() or any exported function.
-    const refreshIdx = entSrc.indexOf("async function refresh");
-    expect(refreshIdx).toBeGreaterThan(-1);
-    const refreshBody = entSrc.slice(refreshIdx, refreshIdx + 800);
-    expect(refreshBody).not.toContain("NutriSupabase.create");
-  });
-
-  it("catalog-sync.js hot paths do not create a new NutriSupabase client inline", () => {
+  it("catalog-sync.js hot paths do not create inline Supabase clients", () => {
     const syncIdx = csSrc.indexOf("async function sync()");
     expect(syncIdx).toBeGreaterThan(-1);
     const syncBody = csSrc.slice(syncIdx, syncIdx + 1500);
+    expect(syncBody).toContain("getApiClient()");
     expect(syncBody).not.toContain("NutriSupabase.create");
   });
 });

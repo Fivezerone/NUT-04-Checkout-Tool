@@ -218,26 +218,27 @@ describe('CAD Blueprint Phase 7: DPoP', () => {
 // ---------------------------------------------------------------------------
 describe('CAD Blueprint Phase 7: Scrub, Band & Cohort Gate', () => {
   describe('bandValue', () => {
-    it('rounds sugar up to the next standard tier', () => {
+    it('never rounds sugar max upward (conservative banding per AGENTS.md Rule 4)', () => {
       // Tiers: [5, 10, 15, 22.5, 30]
-      expect(bandValue('sugars_g_100g_max', 4)).toBe(5)
+      expect(bandValue('sugars_g_100g_max', 4)).toBe(4)
       expect(bandValue('sugars_g_100g_max', 5)).toBe(5)
-      expect(bandValue('sugars_g_100g_max', 6)).toBe(10)
-      expect(bandValue('sugars_g_100g_max', 11)).toBe(15)
-      expect(bandValue('sugars_g_100g_max', 31)).toBe(30) // capped at max tier
+      expect(bandValue('sugars_g_100g_max', 6)).toBe(5)
+      expect(bandValue('sugars_g_100g_max', 11)).toBe(10)
+      expect(bandValue('sugars_g_100g_max', 31)).toBe(30)
     })
 
-    it('rounds sodium up to the next tier', () => {
+    it('never rounds sodium max upward (e.g. 500mg never becomes 600mg)', () => {
       // Tiers: [120, 300, 600, 900, 1500]
-      expect(bandValue('sodium_mg_100g_max', 100)).toBe(120)
-      expect(bandValue('sodium_mg_100g_max', 301)).toBe(600)
+      expect(bandValue('sodium_mg_100g_max', 100)).toBe(100)
+      expect(bandValue('sodium_mg_100g_max', 500)).toBe(300)
+      expect(bandValue('sodium_mg_100g_max', 600)).toBe(600)
     })
 
-    it('rounds fibre (min) DOWN to the nearest tier', () => {
+    it('never rounds fibre (min) below clinical minimum', () => {
       // Tiers: [3, 6, 10]
-      expect(bandValue('fibre_g_100g_min', 9)).toBe(6)
+      expect(bandValue('fibre_g_100g_min', 9)).toBe(10)
       expect(bandValue('fibre_g_100g_min', 3)).toBe(3)
-      expect(bandValue('fibre_g_100g_min', 1)).toBe(3) // below all tiers → lowest tier
+      expect(bandValue('fibre_g_100g_min', 1)).toBe(3)
     })
 
     it('returns the value as-is for an unknown key', () => {
@@ -246,7 +247,7 @@ describe('CAD Blueprint Phase 7: Scrub, Band & Cohort Gate', () => {
   })
 
   describe('scrubAndBandConstraints', () => {
-    it('bands all allowlisted keys and returns correct output', () => {
+    it('bands all allowlisted keys conservatively and returns correct output', () => {
       const raw = {
         sugars_g_100g_max: 7,
         carbs_g_100g_max: 25,
@@ -257,12 +258,12 @@ describe('CAD Blueprint Phase 7: Scrub, Band & Cohort Gate', () => {
       }
       const { banded, droppedDeviceOnly } = scrubAndBandConstraints(raw)
       expect(droppedDeviceOnly).toHaveLength(0)
-      expect(banded.sugars_g_100g_max).toBe(10) // 7 → 10
-      expect(banded.carbs_g_100g_max).toBe(30)  // 25 → 30
-      expect(banded.sodium_mg_100g_max).toBe(300) // 200 → 300
-      expect(banded.satfat_g_100g_max).toBe(5)   // 3 → 5
-      expect(banded.energy_kcal_100g_max).toBe(200) // 180 → 200
-      expect(banded.fibre_g_100g_min).toBe(3)    // 5 → rounds down to 3
+      expect(banded.sugars_g_100g_max).toBe(5)
+      expect(banded.carbs_g_100g_max).toBe(20)
+      expect(banded.sodium_mg_100g_max).toBe(120)
+      expect(banded.satfat_g_100g_max).toBe(1.5)
+      expect(banded.energy_kcal_100g_max).toBe(100)
+      expect(banded.fibre_g_100g_min).toBe(6)
     })
 
     it('silently drops device-only dimensions (protein, potassium, phosphorus)', () => {

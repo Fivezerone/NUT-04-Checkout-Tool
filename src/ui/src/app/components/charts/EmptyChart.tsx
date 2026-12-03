@@ -14,19 +14,14 @@ export function EmptyChart({
   msg: string;
 }) {
   return (
-    <svg
-      width={w}
-      height={h}
-      role="img"
-      aria-label={msg}
-    >
+    <svg width={w} height={h} role="img" aria-label={msg}>
       <text
         x={w / 2}
         y={h / 2}
         textAnchor="middle"
         dominantBaseline="middle"
         fontSize={12}
-        fill="var(--muted-foreground, #94a3b8)"
+        fill="var(--sem-muted-foreground)"
       >
         {msg}
       </text>
@@ -36,4 +31,4 @@ export function EmptyChart({
 
 /** Type-safe finite number guard (rejects NaN and Infinity) */
 export const isFiniteNum = (n: unknown): n is number =>
-  typeof n === "number" && Number.isFinite(n);
+  typeof n === 'number' && Number.isFinite(n);

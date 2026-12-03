@@ -86,8 +86,9 @@ export interface ItemEvaluation {
 
 // ── Constants & Helpers ──────────────────────────────────────────────────────
 
-// ADR-8: Salt to sodium conversion factor (mg sodium per g salt)
-export const SALT_TO_SODIUM_FACTOR_MG_PER_G = 400;
+// Spec §2.5: Stoichiometric NaCl salt to sodium factor (mg sodium per g salt)
+export const SALT_TO_SODIUM_FACTOR_MG_PER_G = 393.4;
+export const KJ_TO_KCAL_FACTOR = 0.2390;
 
 export const PLAUSIBILITY_BOUNDS = Object.freeze({
   energyKj:   { min: 0, max: 4000 },
@@ -248,6 +249,12 @@ function parseNumber(val: any): number | null {
     if ("ValueKcal" in val) return parseNumber(val.ValueKcal);
     if ("value" in val) return parseNumber(val.value);
   }
+  if (typeof val === "string") {
+    const trimmed = val.trim().toLowerCase();
+    if (trimmed === "trace" || trimmed === "tr") return 0;
+    const ltMatch = trimmed.match(/^<\s*([0-9]+(?:\.[0-9]+)?)\s*(?:g|mg|kj|kcal)?$/);
+    if (ltMatch) return Number(ltMatch[1]) * 0.5;
+  }
   const n = Number(val);
   if (isNaN(n) || !isFinite(n) || n < 0) return null;
   return n;
@@ -272,9 +279,9 @@ export function canonicalise(record: any): NutrientVector {
   let energyKj = parseNumber(n.EnergyKJ ?? n.energy_kj ?? n.energyKj);
   let energyKcal = parseNumber(n.EnergyKcal ?? n.energy_kcal ?? n.energyKcal);
   if (energyKj === null && energyKcal !== null) {
-    energyKj = energyKcal * 4.184;
+    energyKj = energyKcal / KJ_TO_KCAL_FACTOR;
   } else if (energyKcal === null && energyKj !== null) {
-    energyKcal = energyKj / 4.184;
+    energyKcal = energyKj * KJ_TO_KCAL_FACTOR;
   }
 
   const sugarsG = parseNumber(n.SugarsG ?? n.sugars_g ?? n.sugarsG ?? n.Sugars);
@@ -375,7 +382,12 @@ export function gateNutrients(record: any, vec: NutrientVector): {
   checkField("proteinG", vec.proteinG, "g", PLAUSIBILITY_BOUNDS.proteinG);
   checkField("fibreG", vec.fibreG, "g", PLAUSIBILITY_BOUNDS.fibreG);
 
-  const g1 = plausibleFields.length > 0;
+  const componentInvalid =
+    (vec.sugarsG !== null && vec.carbsG !== null && vec.sugarsG > vec.carbsG + 0.01) ||
+    (vec.satFatG !== null && vec.fatG !== null && vec.satFatG > vec.fatG + 0.01) ||
+    ((vec.fatG || 0) + (vec.carbsG || 0) + (vec.proteinG || 0) + (vec.fibreG || 0) > 102);
+
+  const g1 = plausibleFields.length > 0 && !componentInvalid;
   const g2 = missing.length === 0;
 
   return { g1, g2, missing, plausibleFields };

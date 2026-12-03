@@ -4,16 +4,54 @@
 // References: Golden Path 1; Blueprint §3.3 (N3), §3.5 (N5), §3.7 (N7), §3.9 (N9).
 
 import { createServer } from 'node:http'
+import { createHash, randomBytes, randomInt } from 'node:crypto'
 import { defaultStore, TelemetryStore } from './store.mjs'
+import { PostgresTelemetryStore } from './pg-store.mjs'
 import { ConsentRegisterService } from './consent-register.mjs'
 import { TelemetryGatewayService } from './telemetry-gateway.mjs'
 import { SessionManager } from './bff/session.mjs'
+import { PolicyDecisionPoint } from './bff/pdp.mjs'
 import { computeCapabilitiesForSubject } from './bff/capabilities.mjs'
 import { maskObject } from './bff/masks.mjs'
-import { verifyAuditLedger, computeRowHash } from './audit/verifier.mjs'
+import {
+  exchangeAuthorizationCode,
+  normalizeVerifiedClaims,
+  verifyKeycloakJwt,
+  verifyTotpDigest,
+} from './bff/oidc.mjs'
+import { verifyAuditLedger, verifyCadAuditLedger } from './audit/verifier.mjs'
+import { AuditMerkleAnchorer } from './audit/merkle-anchorer.mjs'
+import { HsmSigner } from './crypto/hsm-signer.mjs'
 import { sendProblem } from './bff/errors.mjs'
 import { RealtimeHub } from './sse/hub.mjs'
 import { CanaryController } from './canary/controller.mjs'
+import { handleCadRoutes } from './routes/cad-routes.mjs'
+import { handleBffRoutes } from './bff/router.mjs'
+import { sendSmtpMail } from './bff/smtp-mailer.mjs'
+
+function encodeBase32(bytes) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+  let bits = 0
+  let value = 0
+  let out = ''
+  for (const b of bytes) {
+    value = (value << 8) | b
+    bits += 8
+    while (bits >= 5) {
+      out += alphabet[(value >>> (bits - 5)) & 31]
+      bits -= 5
+    }
+  }
+  if (bits > 0) out += alphabet[(value << (5 - bits)) & 31]
+  return out
+}
+
+function maskEmail(email) {
+  const [local = '', domain = ''] = String(email || '').split('@')
+  if (!domain) return '***'
+  const head = local.slice(0, Math.min(2, local.length))
+  return `${head}***@${domain}`
+}
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -37,14 +75,22 @@ function readJsonBody(req) {
 }
 
 export function createApiApp(options = {}) {
-  const store = options.store || defaultStore || new TelemetryStore()
+  const usePostgres =
+    !options.store && Boolean(process.env.DATABASE_URL) && process.env.NODE_ENV !== 'test'
+  const store =
+    options.store ||
+    (usePostgres ? new PostgresTelemetryStore() : defaultStore || new TelemetryStore())
   const consentService = options.consentService || new ConsentRegisterService(store)
   const gatewayService =
     options.gatewayService || new TelemetryGatewayService(store, consentService)
   const sessionManager = options.sessionManager || new SessionManager(store)
+  const pdp = options.pdp || new PolicyDecisionPoint({ consentService, sessionManager })
+  const signer = options.signer || new HsmSigner()
+  const merkleAnchorer = options.merkleAnchorer || new AuditMerkleAnchorer({ store, signer })
   const realtimeHub = options.realtimeHub || new RealtimeHub()
   const canaryController =
     options.canaryController || new CanaryController(options.canaryOptions || {})
+  const strictAuth = Boolean(options.strictAuth || process.env.NODE_ENV === 'production')
 
   // In-memory audit entries for testing and verification
   const auditEntries = options.auditEntries || []
@@ -70,14 +116,43 @@ export function createApiApp(options = {}) {
       return
     }
 
+    if (pathname === '/v1/config/public' || pathname === '/api/v1/config/public') {
+      const xfProto = String(req.headers['x-forwarded-proto'] || '')
+        .split(',')[0]
+        .trim()
+      const proto = xfProto || (req.socket?.encrypted ? 'https' : 'http')
+      const xfHost = String(req.headers['x-forwarded-host'] || '')
+        .split(',')[0]
+        .trim()
+      const host = xfHost || req.headers.host || 'localhost:8080'
+      const gatewayOrigin = `${proto}://${host}`
+      const realm = (process.env.KEYCLOAK_REALM || 'nutriscore').trim()
+
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+      })
+      res.end(
+        JSON.stringify({
+          oidc_issuer:
+            (process.env.PUBLIC_OIDC_ISSUER || '').trim() ||
+            `${gatewayOrigin}/auth/realms/${encodeURIComponent(realm)}`,
+          oidc_client_id: (process.env.OIDC_CLIENT_ID || '').trim() || 'cad-web-ui',
+          api_url: (process.env.PUBLIC_API_URL || '').trim() || `${gatewayOrigin}/api`,
+          realm,
+        }),
+      )
+      return
+    }
+
     // RED Metrics
     if (pathname === '/v1/metrics' || pathname === '/api/v1/metrics') {
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
         JSON.stringify({
           metrics: gatewayService.metrics,
-          bronze_count: store.getBronzeCount ? store.getBronzeCount() : 0,
-          shadow_count: store.getShadowCount ? store.getShadowCount() : 0,
+          bronze_count: store.getBronzeCount ? await store.getBronzeCount() : 0,
+          shadow_count: store.getShadowCount ? await store.getShadowCount() : 0,
           timestamp: new Date().toISOString(),
         }),
       )
@@ -210,9 +285,128 @@ export function createApiApp(options = {}) {
     // BFF Authentication & Session Routes (ADR-004, F-01, F-02)
     // -------------------------------------------------------------------------
     if (
+      (pathname === '/v1/auth/pkce-callback' || pathname === '/api/v1/auth/pkce-callback') &&
+      req.method === 'POST'
+    ) {
+      try {
+        const body = await readJsonBody(req)
+        if (!body.code || !body.code_verifier || !body.redirect_uri) {
+          sendProblem(res, {
+            status: 400,
+            code: 'INVALID_PKCE_REQUEST',
+            detail: 'code, code_verifier, and redirect_uri are required',
+          })
+          return
+        }
+
+        const tokenRes =
+          typeof options.codeExchanger === 'function'
+            ? await options.codeExchanger({
+                code: body.code,
+                codeVerifier: body.code_verifier,
+                redirectUri: body.redirect_uri,
+              })
+            : await exchangeAuthorizationCode({
+                code: body.code,
+                codeVerifier: body.code_verifier,
+                redirectUri: body.redirect_uri,
+              })
+
+        const accessToken = tokenRes.access_token || tokenRes.id_token
+        if (!accessToken) {
+          sendProblem(res, {
+            status: 401,
+            code: 'MISSING_OIDC_TOKEN',
+            detail: 'Identity provider returned no verified token',
+          })
+          return
+        }
+
+        const verifiedPayload = await verifyKeycloakJwt(accessToken, options.jwtVerifier)
+        const verifiedClaims = normalizeVerifiedClaims(verifiedPayload)
+        if (!verifiedClaims.userId) {
+          sendProblem(res, {
+            status: 401,
+            code: 'INVALID_OIDC_SUBJECT',
+            detail: 'Verified OIDC token is missing subject claim',
+          })
+          return
+        }
+
+        const session = await sessionManager.createSession({
+          userId: verifiedClaims.userId,
+          email: verifiedClaims.email,
+          tenantId: verifiedClaims.tenantId,
+          appRole: verifiedClaims.appRole,
+          licOk: verifiedClaims.licOk,
+          acr: verifiedClaims.acr,
+          amr: verifiedClaims.amr,
+          encryptedTokens: {
+            access_token: tokenRes.access_token,
+            refresh_token: tokenRes.refresh_token,
+          },
+        })
+
+        const tenant = await store.ensureTenantRecord(verifiedClaims.tenantId)
+        await store.appendCadAudit(verifiedClaims.tenantId, {
+          actor_id: verifiedClaims.userId,
+          actor_role: verifiedClaims.appRole,
+          session_id: session.sid,
+          action: 'AUTH_PKCE_SIGNIN',
+          mutation_type: 'create',
+          resource_type: 'auth_session',
+          resource_id: session.sid,
+          reason: `OIDC PKCE login (acr=${verifiedClaims.acr})`,
+        })
+
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Set-Cookie': sessionManager.createSetCookieHeader(session.sid),
+        })
+        res.end(
+          JSON.stringify({
+            ok: true,
+            csrf_token: session.csrf_secret,
+            user: {
+              id: verifiedClaims.userId,
+              email: verifiedClaims.email,
+            },
+            claims: {
+              userId: verifiedClaims.userId,
+              email: verifiedClaims.email,
+              tenantId: verifiedClaims.tenantId,
+              role: verifiedClaims.appRole,
+              licenceVerified: verifiedClaims.licOk,
+              acr: String(verifiedClaims.acr),
+              amr: verifiedClaims.amr,
+            },
+            tenant,
+          }),
+        )
+      } catch (err) {
+        sendProblem(res, {
+          status: 401,
+          code: 'PKCE_EXCHANGE_FAILED',
+          detail: err.message,
+        })
+      }
+      return
+    }
+
+    if (
       (pathname === '/v1/auth/session' || pathname === '/api/v1/auth/session') &&
       req.method === 'POST'
     ) {
+      if (strictAuth) {
+        sendProblem(res, {
+          status: 403,
+          code: 'DEV_SESSION_DISABLED',
+          title: 'Forbidden',
+          detail:
+            'Unauthenticated session minting is disabled in production; use OIDC PKCE callback',
+        })
+        return
+      }
       return new Promise((resolve) => {
         let rawBody = ''
         req.on('data', (chunk) => {
@@ -223,8 +417,10 @@ export function createApiApp(options = {}) {
             const body = JSON.parse(rawBody)
             const session = await sessionManager.createSession({
               userId: body.userId || body.user_id,
+              email: body.email || '',
               tenantId: body.tenantId || body.tenant_id,
               appRole: body.appRole || body.app_role,
+              licOk: Boolean(body.licOk ?? body.lic_ok ?? false),
               acr: body.acr ?? 1,
               amr: body.amr ?? [],
               encryptedTokens: body.encryptedTokens ?? {},
@@ -278,6 +474,60 @@ export function createApiApp(options = {}) {
     const sid = sessionManager.parseSessionCookie(req.headers.cookie)
     const currentSession = sid ? await sessionManager.getSession(sid) : null
 
+    const resolveActorSession = async (request = req, response = res) => {
+      if (currentSession) {
+        const csrfCheck = sessionManager.validateCsrf(request, currentSession)
+        if (!csrfCheck.valid) {
+          sendProblem(response, {
+            status: 403,
+            code: 'CSRF_INVALID',
+            title: 'Forbidden',
+            detail: csrfCheck.reason,
+          })
+          return null
+        }
+        return currentSession
+      }
+
+      const authHeader = request.headers.authorization || request.headers.Authorization || ''
+      if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+        const bearerToken = authHeader.slice(7).trim()
+        try {
+          const payload = await verifyKeycloakJwt(bearerToken, options.jwtVerifier)
+          const claims = normalizeVerifiedClaims(payload)
+          if (!claims.userId) {
+            throw new Error('Missing subject in bearer token')
+          }
+          return {
+            sid: payload.sid || 'bearer',
+            user_id: claims.userId,
+            email: claims.email,
+            tenant_id: claims.tenantId,
+            app_role: claims.appRole,
+            lic_ok: claims.licOk,
+            acr: claims.acr,
+            amr: claims.amr,
+          }
+        } catch (err) {
+          sendProblem(response, {
+            status: 401,
+            code: 'INVALID_BEARER_TOKEN',
+            title: 'Unauthorized',
+            detail: err.message,
+          })
+          return null
+        }
+      }
+
+      sendProblem(response, {
+        status: 401,
+        code: 'UNAUTHORIZED',
+        title: 'Unauthorized',
+        detail: 'Valid __Host-ns_sid session cookie or verified OIDC bearer token required',
+      })
+      return null
+    }
+
     // Helper: Require authenticated BFF session
     const requireBffSession = () => {
       if (!currentSession) {
@@ -303,6 +553,277 @@ export function createApiApp(options = {}) {
       return currentSession
     }
 
+    if (
+      (pathname === '/v1/auth/mfa/send-email' || pathname === '/api/v1/auth/mfa/send-email') &&
+      req.method === 'POST'
+    ) {
+      const actor = await resolveActorSession(req, res)
+      if (!actor) return
+      const email = String(actor.email || '').trim()
+      if (!email || !email.includes('@')) {
+        sendProblem(res, {
+          status: 400,
+          code: 'NO_REGISTERED_EMAIL',
+          title: 'Missing Email Address',
+          detail: 'Authenticated account has no registered email address for OTP delivery.',
+        })
+        return
+      }
+
+      try {
+        const waitS =
+          typeof store.getEmailOtpCooldownSeconds === 'function'
+            ? await store.getEmailOtpCooldownSeconds(actor.sid, actor.user_id, 30)
+            : 0
+        if (waitS > 0) {
+          sendProblem(res, {
+            status: 429,
+            code: 'OTP_COOLDOWN_ACTIVE',
+            title: 'Please Wait',
+            detail: `Wait ${waitS}s before requesting another verification email.`,
+            retry_after_s: waitS,
+          })
+          return
+        }
+
+        const otpCode = String(randomInt(0, 1_000_000)).padStart(6, '0')
+        const salt = randomBytes(16).toString('hex')
+        const codeHash = createHash('sha256').update(`${salt}:${otpCode}`).digest('hex')
+
+        if (typeof store.createEmailOtpChallenge === 'function') {
+          await store.createEmailOtpChallenge({
+            sid: actor.sid,
+            userId: actor.user_id,
+            email,
+            salt,
+            codeHash,
+            ttlSeconds: 300,
+          })
+        }
+
+        const mailer =
+          typeof options.emailSender === 'function' ? options.emailSender : sendSmtpMail
+        await mailer({
+          to: email,
+          subject: 'NutriScore CAD Security Verification Code',
+          text: [
+            'NutriScore Clinic Admin Dashboard — One-Time Verification Code',
+            '',
+            `Your 6-digit security code is: ${otpCode}`,
+            '',
+            'This code expires in 5 minutes and can only be used once.',
+            'If you did not initiate this login, close your session and contact your clinical administrator.',
+          ].join('\n'),
+        })
+
+        await store.appendCadAudit(actor.tenant_id, {
+          actor_id: actor.user_id,
+          actor_role: actor.app_role,
+          session_id: actor.sid,
+          action: 'MFA_EMAIL_OTP_SENT',
+          mutation_type: 'create',
+          resource_type: 'auth_session',
+          reason: `Dispatched single-use 6-digit OTP to ${maskEmail(email)}`,
+        })
+
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            sent: true,
+            masked_email: maskEmail(email),
+            expires_in_s: 300,
+          }),
+        )
+      } catch (err) {
+        sendProblem(res, {
+          status: 502,
+          code: 'EMAIL_DISPATCH_FAILED',
+          title: 'Email Delivery Failed',
+          detail: err.message,
+        })
+      }
+      return
+    }
+
+    if (
+      (pathname === '/v1/auth/mfa/totp/enroll' || pathname === '/api/v1/auth/mfa/totp/enroll') &&
+      req.method === 'POST'
+    ) {
+      const actor = await resolveActorSession(req, res)
+      if (!actor) return
+      try {
+        const secretBase32 = encodeBase32(randomBytes(20))
+        if (typeof store.saveUserMfaSecret === 'function') {
+          await store.saveUserMfaSecret(actor.user_id, secretBase32, false)
+        } else {
+          store.userMfaSecrets?.set(actor.user_id, secretBase32)
+        }
+        const label = encodeURIComponent(actor.email || actor.user_id)
+        const otpauthUri = `otpauth://totp/NutriScore:${label}?secret=${secretBase32}&issuer=NutriScore&algorithm=SHA1&digits=6&period=30`
+
+        await store.appendCadAudit(actor.tenant_id, {
+          actor_id: actor.user_id,
+          actor_role: actor.app_role,
+          session_id: actor.sid,
+          action: 'MFA_TOTP_ENROLLED',
+          mutation_type: 'update',
+          resource_type: 'auth_session',
+          reason: 'Generated new TOTP authenticator enrollment key',
+        })
+
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ secret: secretBase32, otpauth_uri: otpauthUri }))
+      } catch (err) {
+        sendProblem(res, {
+          status: 500,
+          code: 'TOTP_ENROLL_FAILED',
+          detail: err.message,
+        })
+      }
+      return
+    }
+
+    if (
+      (pathname === '/v1/auth/mfa/verify' || pathname === '/api/v1/auth/mfa/verify') &&
+      req.method === 'POST'
+    ) {
+      const actor = await resolveActorSession(req, res)
+      if (!actor) return
+      try {
+        const body = await readJsonBody(req)
+        const code = String(body.code || '').trim()
+        let verified = false
+        let methodUsed = 'totp'
+        if (typeof options.mfaVerifier === 'function') {
+          verified = await options.mfaVerifier(actor, code)
+        } else {
+          const enrolledSecret =
+            typeof store.getUserMfaSecret === 'function'
+              ? await store.getUserMfaSecret(actor.user_id)
+              : store.userMfaSecrets?.get(actor.user_id)
+          if (enrolledSecret && verifyTotpDigest(enrolledSecret, code)) {
+            verified = true
+            await store.markUserMfaSecretVerified?.(actor.user_id)
+          } else if (
+            typeof store.verifyAndConsumeEmailOtp === 'function' &&
+            (await store.verifyAndConsumeEmailOtp({ sid: actor.sid, userId: actor.user_id, code }))
+          ) {
+            verified = true
+            methodUsed = 'email_otp'
+          }
+        }
+
+        if (!verified) {
+          await store.appendCadAudit(actor.tenant_id, {
+            actor_id: actor.user_id,
+            actor_role: actor.app_role,
+            session_id: actor.sid,
+            action: 'MFA_STEP_UP_DENIED',
+            mutation_type: 'read',
+            resource_type: 'auth_session',
+            reason: 'Invalid or unenrolled TOTP / Email OTP verification code',
+          })
+          sendProblem(res, {
+            status: 401,
+            code: 'INVALID_MFA_CODE',
+            title: 'MFA Verification Failed',
+            detail: 'Invalid verification code.',
+          })
+          return
+        }
+
+        const updated =
+          currentSession && actor.sid === currentSession.sid
+            ? await sessionManager.updateSession(currentSession.sid, {
+                acr: 2,
+                amr: ['pwd', 'otp'],
+              })
+            : { ...actor, acr: 2, amr: ['pwd', 'otp'] }
+
+        await store.appendCadAudit(actor.tenant_id, {
+          actor_id: actor.user_id,
+          actor_role: actor.app_role,
+          session_id: actor.sid,
+          action: 'MFA_STEP_UP_VERIFIED',
+          mutation_type: 'update',
+          resource_type: 'auth_session',
+          reason: `Server-verified ${methodUsed} elevated session to acr=2`,
+        })
+
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            ok: true,
+            acr: '2',
+            amr: updated?.amr || ['pwd', 'otp'],
+            mfaVerified: true,
+          }),
+        )
+      } catch (err) {
+        sendProblem(res, { status: 400, code: 'MFA_ERROR', detail: err.message })
+      }
+      return
+    }
+
+    if (
+      (pathname === '/v1/auth/switch-tenant' || pathname === '/api/v1/auth/switch-tenant') &&
+      req.method === 'POST'
+    ) {
+      const actor = await resolveActorSession(req, res)
+      if (!actor) return
+      if (actor.app_role !== 'super_admin') {
+        sendProblem(res, {
+          status: 403,
+          code: 'FORBIDDEN_TENANT_SWITCH',
+          detail: 'Only super_admin can switch active tenant context',
+        })
+        return
+      }
+      const mfaCheck = sessionManager.validateMfaAssurance(actor)
+      if (!mfaCheck.valid) {
+        sendProblem(res, { status: 403, code: 'STEP_UP_REQUIRED', detail: mfaCheck.reason })
+        return
+      }
+
+      try {
+        const body = await readJsonBody(req)
+        const targetTenantId = String(body.tenantId || '').trim()
+        const existingTenant =
+          targetTenantId === '00000000-0000-0000-0000-000000000000'
+            ? await store.ensureTenantRecord(targetTenantId)
+            : await store.getTenant(targetTenantId)
+        if (!existingTenant) {
+          sendProblem(res, {
+            status: 404,
+            code: 'TENANT_NOT_FOUND',
+            detail: 'Target tenant not found',
+          })
+          return
+        }
+
+        if (currentSession) {
+          await sessionManager.updateSession(currentSession.sid, { tenant_id: targetTenantId })
+        }
+
+        await store.appendCadAudit(targetTenantId, {
+          actor_id: actor.user_id,
+          actor_role: actor.app_role,
+          session_id: actor.sid,
+          action: 'SWITCH_TENANT',
+          mutation_type: 'update',
+          resource_type: 'auth_session',
+          resource_id: targetTenantId,
+          reason: `Platform administrator switched active tenant context`,
+        })
+
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, tenant: existingTenant, tenantId: targetTenantId }))
+      } catch (err) {
+        sendProblem(res, { status: 400, code: 'TENANT_SWITCH_ERROR', detail: err.message })
+      }
+      return
+    }
+
     // -------------------------------------------------------------------------
     // Capabilities Endpoint: GET /v1/capabilities (Blueprint §3.5, §4.1)
     // -------------------------------------------------------------------------
@@ -313,14 +834,29 @@ export function createApiApp(options = {}) {
       const session = requireBffSession()
       if (!session) return
 
+      const tenant = await store.ensureTenantRecord(session.tenant_id)
       const capsResponse = computeCapabilitiesForSubject({
         role: session.app_role,
         acr: session.acr,
         tenantId: session.tenant_id,
+        tenantLabel: tenant.name,
       })
 
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify(capsResponse))
+      res.end(
+        JSON.stringify({
+          ...capsResponse,
+          user: {
+            id: session.user_id,
+            email: session.email || '',
+            licence_verified: Boolean(session.lic_ok),
+            role: session.app_role,
+            acr: String(session.acr),
+            amr: session.amr,
+          },
+          tenant_record: tenant,
+        }),
+      )
       return
     }
 
@@ -331,49 +867,72 @@ export function createApiApp(options = {}) {
       (pathname === '/v1/audit/verify' || pathname === '/api/v1/audit/verify') &&
       req.method === 'GET'
     ) {
-      const session = requireBffSession()
-      if (!session) return
+      const actor = await resolveActorSession(req, res)
+      if (!actor) return
 
-      const verification = verifyAuditLedger(auditEntries, auditRoots)
+      const cadEntries = await store.listCadAudit(actor.tenant_id, 1000)
+      const verification =
+        auditEntries.length > 0
+          ? verifyAuditLedger(auditEntries, auditRoots)
+          : verifyCadAuditLedger(cadEntries)
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(verification))
       return
     }
 
     // -------------------------------------------------------------------------
-    // Protected Mock Resource: Patient Directory (with Field Masking)
+    // Protected Resource: Patient Directory (with Field Masking)
     // -------------------------------------------------------------------------
     if ((pathname === '/v1/patients' || pathname === '/api/v1/patients') && req.method === 'GET') {
-      const session = requireBffSession()
-      if (!session) return
+      const actor = await resolveActorSession(req, res)
+      if (!actor) return
 
       // Delta D-4: super_admin has zero clinical visibility
-      if (session.app_role === 'super_admin') {
+      if (actor.app_role === 'super_admin' || actor.app_role === 'commercial_stakeholder') {
         sendProblem(res, {
           status: 403,
           code: 'ACCESS_DENIED',
-          detail: 'super_admin is prohibited from clinical patient directory access',
+          detail: `${actor.app_role} is prohibited from clinical patient directory access`,
         })
         return
       }
 
-      const samplePatients = [
-        {
-          id: 'p-001',
-          patient_ref: 'pat-ref-001',
-          display_name: 'Patient Alpha',
-          care_team: ['dr-smith'],
-          consent_status: 'active',
-          active_targets: { sodium_max: 2000 },
-          internal_diagnosis: 'REDACTED_CONDITION', // Must NEVER leak!
-          created_at: '2026-01-01T00:00:00Z',
-          updated_at: '2026-01-02T00:00:00Z',
-        },
-      ]
-
-      const masked = maskObject('patient_directory', session.app_role, samplePatients)
+      const patients = await store.getPatientDirectory(actor.tenant_id)
+      const masked = maskObject('patient_directory', actor.app_role, patients) || []
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ data: masked }))
+      return
+    }
+
+    if (
+      await handleBffRoutes({
+        req,
+        res,
+        url,
+        store,
+        pdp,
+        signer,
+        consentService,
+        gatewayService,
+        resolveActorSession,
+        readJsonBody,
+      })
+    ) {
+      return
+    }
+
+    if (
+      await handleCadRoutes({
+        req,
+        res,
+        url,
+        store,
+        sessionManager,
+        consentService,
+        resolveActorSession,
+        readJsonBody,
+      })
+    ) {
       return
     }
 
@@ -429,6 +988,15 @@ export function createApiApp(options = {}) {
       (pathname === '/v1/canary/evaluate' || pathname === '/api/v1/canary/evaluate') &&
       req.method === 'POST'
     ) {
+      if (strictAuth) {
+        const actor = await resolveActorSession(req, res)
+        if (!actor) return
+        const decision = await pdp.evaluate({ actor, resource: 'canary', action: 'write' })
+        if (!decision.allow) {
+          sendProblem(res, { status: 403, code: 'PDP_DENY', detail: decision.reason })
+          return
+        }
+      }
       try {
         const body = await readJsonBody(req)
         const result = canaryController.evaluateMetrics(body)
@@ -449,6 +1017,15 @@ export function createApiApp(options = {}) {
       (pathname === '/v1/canary/rollback' || pathname === '/api/v1/canary/rollback') &&
       req.method === 'POST'
     ) {
+      if (strictAuth) {
+        const actor = await resolveActorSession(req, res)
+        if (!actor) return
+        const decision = await pdp.evaluate({ actor, resource: 'canary', action: 'write' })
+        if (!decision.allow) {
+          sendProblem(res, { status: 403, code: 'PDP_DENY', detail: decision.reason })
+          return
+        }
+      }
       try {
         const body = await readJsonBody(req)
         if (!body.flag) {
@@ -482,6 +1059,15 @@ export function createApiApp(options = {}) {
       (pathname === '/v1/canary/cohort' || pathname === '/api/v1/canary/cohort') &&
       req.method === 'POST'
     ) {
+      if (strictAuth) {
+        const actor = await resolveActorSession(req, res)
+        if (!actor) return
+        const decision = await pdp.evaluate({ actor, resource: 'canary', action: 'write' })
+        if (!decision.allow) {
+          sendProblem(res, { status: 403, code: 'PDP_DENY', detail: decision.reason })
+          return
+        }
+      }
       try {
         const body = await readJsonBody(req)
         if (!body.flag || typeof body.stageIndex !== 'number') {
@@ -528,6 +1114,9 @@ export function createApiApp(options = {}) {
     consentService,
     gatewayService,
     sessionManager,
+    pdp,
+    signer,
+    merkleAnchorer,
     realtimeHub,
     canaryController,
     auditEntries,
@@ -540,7 +1129,8 @@ export function createApiApp(options = {}) {
 const isMain = process.argv[1] && process.argv[1].endsWith('server.mjs')
 if (isMain) {
   const PORT = Number(process.env.PORT || 4000)
-  const { server } = createApiApp()
+  const { server, merkleAnchorer } = createApiApp()
+  merkleAnchorer.startScheduler(60_000)
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`[API] NutriScore API service listening on port ${PORT}`)

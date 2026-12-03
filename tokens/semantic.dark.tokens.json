@@ -14,17 +14,32 @@
     "brand": { "$value": "#06D7A0", "$type": "color" },
     "brand_hover": { "$value": "#34EAB6", "$type": "color" },
     "brand_subtle": { "$value": "#07353A", "$type": "color" },
+    "on_brand": { "$value": "#04222D", "$type": "color" },
+    "focus": { "$value": "#6CC6E3", "$type": "color" },
+    "overlay": { "$value": "rgb(0 0 0 / 0.68)", "$type": "color" },
+    "chart": {
+      "1": { "$value": "#6CC6E3", "$type": "color" },
+      "2": { "$value": "#F78C6A", "$type": "color" },
+      "3": { "$value": "#06D7A0", "$type": "color" }
+    },
     "status": {
       "success": { "$value": "#06D7A0", "$type": "color" },
       "success_subtle": { "$value": "#07353A", "$type": "color" },
+      "success_border": { "$value": "#06D7A0", "$type": "color" },
       "info": { "$value": "#6CC6E3", "$type": "color" },
       "info_subtle": { "$value": "#08374D", "$type": "color" },
+      "info_border": { "$value": "#6CC6E3", "$type": "color" },
       "pending": { "$value": "#FFD167", "$type": "color" },
       "pending_subtle": { "$value": "#3D3110", "$type": "color" },
+      "pending_border": { "$value": "#FFD167", "$type": "color" },
       "warning": { "$value": "#F78C6A", "$type": "color" },
       "warning_subtle": { "$value": "#3D1F16", "$type": "color" },
+      "warning_border": { "$value": "#F78C6A", "$type": "color" },
       "critical": { "$value": "#FF7A9B", "$type": "color" },
-      "critical_subtle": { "$value": "#3D1220", "$type": "color" }
+      "critical_hover": { "$value": "#FF9DB4", "$type": "color" },
+      "critical_subtle": { "$value": "#3D1220", "$type": "color" },
+      "critical_border": { "$value": "#FF7A9B", "$type": "color" },
+      "on_critical": { "$value": "#04222D", "$type": "color" }
     }
   }
 }

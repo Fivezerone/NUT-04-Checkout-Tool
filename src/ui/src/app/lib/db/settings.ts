@@ -120,10 +120,10 @@ export async function updateSettings(updater: (current: Settings) => Settings): 
   ]);
   const current: Settings = {
     ...DEFAULT_SETTINGS,
-    diabetes:      diabetes      ?? true,
-    hypertension:  hypertension  ?? true,
-    kidney:        kidney        ?? true,
-    obesity:       obesity       ?? true,
+    diabetes:      diabetes      ?? false,
+    hypertension:  hypertension  ?? false,
+    kidney:        kidney        ?? false,
+    obesity:       obesity       ?? false,
     profileName:   profileName   || "",
     primaryMetric: primaryMetric || "Sugar",
     condition:     condition     || "healthy",
@@ -210,13 +210,20 @@ export async function evictStaleCacheEntries(): Promise<void> {
   }
 }
 
-// Purge every store. Resolves fast (well under 1s) for the erasure flow.
+// Purge every shopping store. Resolves fast (well under 1s) for the erasure flow.
 export async function purgeAll(): Promise<void> {
   const db = await getDB();
-  await Promise.all([
-    db.clear("shopping_ledger"),
-    db.clear("product_cache")
-  ]);
+  const stores: Array<"shopping_ledger" | "product_cache" | "pending_cart_syncs" | "price_cache"> = [
+    "shopping_ledger",
+    "product_cache",
+    "pending_cart_syncs",
+    "price_cache",
+  ];
+  await Promise.all(
+    stores
+      .filter((name) => db.objectStoreNames.contains(name))
+      .map((name) => db.clear(name)),
+  );
 }
 
 // Implement NutriScoreDB methods for background.js

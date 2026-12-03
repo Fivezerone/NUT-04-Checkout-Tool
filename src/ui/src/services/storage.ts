@@ -1,6 +1,5 @@
 // src/ui/src/services/storage.ts
 // OIDC Session Adapter & PostgREST REST Client for NutriScore Extension & CAD
-// Reference: Stage C Implementation Plan (Phase C5: REST/OIDC Data Wiring)
 
 import { SESSION_STORAGE_KEY } from '../../../shared/session-key.mjs'
 import { env } from '../env'
@@ -9,11 +8,18 @@ export { SESSION_STORAGE_KEY }
 
 export interface ChromeExtensionStorage {
   onboarding_completed?: boolean
-  nutriscore_is_premium?: boolean
-  user_preferences?: Record<string, any>
+  patient_consent_accepted?: boolean
+  preferred_language?: 'en' | 'sw'
+  user_preferences?: Record<string, unknown>
   tenant_id?: string
   tenant_name?: string
-  [key: string]: any
+  user_account?: {
+    fullName?: string
+    email?: string
+    condition?: string
+    metric?: string
+  }
+  [key: string]: unknown
 }
 
 export interface OidcTokens {
@@ -30,22 +36,50 @@ export interface OidcTokens {
   }
 }
 
-/** REST / PostgREST Client Adapter */
+async function resolveBearerToken(): Promise<string | null> {
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      const res = await chrome.storage.local.get(SESSION_STORAGE_KEY)
+      const raw = res?.[SESSION_STORAGE_KEY]
+      if (raw) {
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
+        if (parsed?.access_token) return String(parsed.access_token)
+      }
+    }
+    if (typeof sessionStorage !== 'undefined') {
+      const cadToken = sessionStorage.getItem('cad_access_token')
+      if (cadToken) return cadToken
+    }
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(SESSION_STORAGE_KEY) || localStorage.getItem('nutriscore_token')
+      if (raw) {
+        if (raw.startsWith('{')) {
+          const parsed = JSON.parse(raw)
+          if (parsed?.access_token) return String(parsed.access_token)
+        } else {
+          return raw
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[Storage] Failed to resolve bearer token:', err)
+  }
+  return null
+}
+
+/** PostgREST REST Client targeting Gateway `/api/*` directly (no `/rest/v1` prefix). */
 class PostgrestQueryBuilder {
-  private table: string
   private endpoint: string
   private queryParams: Record<string, string> = {}
   private headers: Record<string, string> = {
-    'Accept': 'application/json',
+    Accept: 'application/json',
     'Content-Type': 'application/json',
   }
 
   constructor(table: string, baseUrl?: string) {
-    this.table = table
-    const root =
-      baseUrl ||
-      (env.apiUrl ? `${env.apiUrl.replace(/\/+$/, '')}/rest/v1` : 'https://api.nutriscore.co.ke/api/rest/v1')
-    this.endpoint = `${root}/${table}`
+    const rawRoot = (baseUrl || env.apiUrl || '').replace(/\/+$/, '')
+    const normalizedRoot = rawRoot.replace(/\/rest\/v1$/i, '')
+    this.endpoint = normalizedRoot ? `${normalizedRoot}/${table}` : ''
   }
 
   select(columns = '*'): this {
@@ -54,12 +88,12 @@ class PostgrestQueryBuilder {
   }
 
   eq(column: string, value: unknown): this {
-    this.queryParams[column] = `eq.${value}`
+    this.queryParams[column] = `eq.${String(value)}`
     return this
   }
 
   neq(column: string, value: unknown): this {
-    this.queryParams[column] = `neq.${value}`
+    this.queryParams[column] = `neq.${String(value)}`
     return this
   }
 
@@ -74,70 +108,70 @@ class PostgrestQueryBuilder {
   }
 
   private buildUrl(): string {
+    if (!this.endpoint) {
+      throw new Error('API endpoint not configured (VITE_API_URL missing)')
+    }
     const params = new URLSearchParams(this.queryParams).toString()
     return params ? `${this.endpoint}?${params}` : this.endpoint
   }
 
-  // F-03: Attach Authorization header and support credentials
-  private getHeaders(): Record<string, string> {
+  private async getHeaders(): Promise<Record<string, string>> {
     const headers: Record<string, string> = { ...this.headers }
-    if (typeof sessionStorage !== 'undefined') {
-      const token = sessionStorage.getItem('cad_access_token')
-      if (token && !headers['Authorization']) {
-        headers['Authorization'] = `Bearer ${token}`
-      }
-    } else if (typeof localStorage !== 'undefined') {
-      const token = localStorage.getItem('nutriscore_token')
-      if (token && !headers['Authorization']) {
-        headers['Authorization'] = `Bearer ${token}`
-      }
+    const token = await resolveBearerToken()
+    if (token && !headers['Authorization']) {
+      headers['Authorization'] = `Bearer ${token}`
     }
     return headers
   }
 
-  async single(): Promise<{ data: any; error: any }> {
+  async single(): Promise<{ data: any; error: any; notFound?: boolean }> {
     try {
       this.headers['Accept'] = 'application/vnd.pgrst.object+json'
-      if (typeof fetch === 'function') {
-        const res = await fetch(this.buildUrl(), { headers: this.getHeaders(), credentials: 'same-origin' })
-        if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`)
-        const data = await res.json()
-        return { data, error: null }
+      const res = await fetch(this.buildUrl(), {
+        headers: await this.getHeaders(),
+        credentials: 'same-origin',
+      })
+      if (res.status === 404 || res.status === 406) {
+        return { data: null, error: null, notFound: true }
       }
-      return { data: null, error: null }
-    } catch (err: any) {
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`)
+      const data = await res.json()
+      return { data, error: null }
+    } catch (err) {
       return { data: null, error: err }
     }
   }
 
-  async maybeSingle(): Promise<{ data: any; error: any }> {
+  async maybeSingle(): Promise<{ data: any; error: any; notFound?: boolean }> {
     try {
       this.limit(1)
-      if (typeof fetch === 'function') {
-        const res = await fetch(this.buildUrl(), { headers: this.getHeaders(), credentials: 'same-origin' })
-        if (res.status === 406 || res.status === 404) return { data: null, error: null }
-        if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`)
-        const data = await res.json()
-        const item = Array.isArray(data) ? data[0] ?? null : data
-        return { data: item, error: null }
+      const res = await fetch(this.buildUrl(), {
+        headers: await this.getHeaders(),
+        credentials: 'same-origin',
+      })
+      if (res.status === 404 || res.status === 406) {
+        return { data: null, error: null, notFound: true }
       }
-      return { data: null, error: null }
-    } catch (err: any) {
-      // F-03: Preserve error so failures are never rendered as empty data
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`)
+      const data = await res.json()
+      const item = Array.isArray(data) ? data[0] ?? null : data
+      return { data: item, error: null }
+    } catch (err) {
       return { data: null, error: err }
     }
   }
 
-  then(resolve: any, reject?: any): Promise<any> {
+  then(resolve: (val: { data: any[]; error: any }) => any, reject?: (err: any) => any): Promise<any> {
     return (async () => {
       try {
-        if (typeof fetch === 'function') {
-          const res = await fetch(this.buildUrl(), { headers: this.getHeaders(), credentials: 'same-origin' })
-          if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`)
-          const data = await res.json()
-          return { data: Array.isArray(data) ? data : [data], error: null }
-        }
-        return { data: [], error: null }
+        const res = await fetch(this.buildUrl(), {
+          headers: await this.getHeaders(),
+          credentials: 'same-origin',
+        })
+        if (res.status === 404) return { data: [], error: null }
+        if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`)
+        const data = await res.json()
+        return { data: Array.isArray(data) ? data : [data], error: null }
       } catch (err) {
         return { data: [], error: err }
       }
@@ -145,17 +179,14 @@ class PostgrestQueryBuilder {
   }
 }
 
-/**
- * Modern REST / OIDC client layer providing backwards-compatible shape for
- * legacy call sites during the UI Overhaul.
- */
-export const supabase = {
+export const apiClient = {
   auth: {
     getSession: async (): Promise<{ data: { session: any }; error: any }> => {
       try {
         if (typeof chrome !== 'undefined' && chrome.storage?.local) {
           const res = await chrome.storage.local.get(SESSION_STORAGE_KEY)
-          const session = res[SESSION_STORAGE_KEY] || null
+          const raw = res[SESSION_STORAGE_KEY] || null
+          const session = typeof raw === 'string' ? JSON.parse(raw) : raw
           return { data: { session }, error: null }
         }
         if (typeof localStorage !== 'undefined') {
@@ -177,13 +208,16 @@ export const supabase = {
     },
   },
   from: (table: string) => new PostgrestQueryBuilder(table),
-  rpc: async (_fn: string, _args?: unknown): Promise<{ data: any; error: any }> => ({ data: null as any, error: null }),
+  rpc: async (_fn: string, _args?: unknown): Promise<{ data: any; error: any }> => ({
+    data: null,
+    error: new Error('RPC calls must use dedicated REST endpoints'),
+  }),
 }
 
 export const USER_STORAGE_KEYS = [
   SESSION_STORAGE_KEY,
-  'nutri_entitlement',
   'onboarding_completed',
+  'patient_consent_accepted',
   'partial_onboarding',
   'user_health_profile',
 ]
@@ -193,14 +227,6 @@ export const setPartialOnboardingData = async (data: Record<string, any>): Promi
   const { mpesaPhone: _m, dob: _d, gender: _g, ...safeData } = data
   if (typeof chrome !== 'undefined' && chrome.storage?.local) {
     await chrome.storage.local.set({ partial_onboarding: safeData })
-  }
-}
-
-/** Save entitlement status */
-export const savePremiumStatus = async (entitlement: Record<string, any>): Promise<void> => {
-  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-    await chrome.storage.local.set({ nutri_entitlement: entitlement })
-    chrome.runtime?.sendMessage?.({ action: 'REFRESH_ENTITLEMENT' })
   }
 }
 
@@ -216,8 +242,7 @@ export const signOutUser = async (): Promise<void> => {
   } catch (err) {
     console.warn('[Storage] Failed to clear user storage keys:', err)
   }
-};
-
+}
 
 /** Mark onboarding / care enrollment completed */
 export async function setOnboardingCompleted(_userId?: string, completed = true): Promise<void> {
@@ -226,7 +251,6 @@ export async function setOnboardingCompleted(_userId?: string, completed = true)
   }
 }
 
-/** Minimal chrome.storage-backed extension storage */
 export const ChromeExtensionStorage = {
   get: async <T>(key: string): Promise<T | null> => {
     if (typeof chrome === 'undefined' || !chrome.storage?.local) return null
@@ -239,7 +263,6 @@ export const ChromeExtensionStorage = {
   },
 }
 
-/** Extension storage helper for preferences and onboarding data */
 export const ExtensionStorage = {
   getOnboardingData: async (_userId?: string): Promise<Record<string, any> | null> => {
     if (typeof chrome === 'undefined' || !chrome.storage?.local) return null

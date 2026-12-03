@@ -1,8 +1,10 @@
 // services/api/src/store.mjs
-// Authoritative data storage layer for Telemetry Gateway & Consent Register.
-// Supports hermetic in-memory store for unit tests and local runs,
-// and PostgreSQL/PostgREST when connected in container cluster.
-// Invariant Rule 5 & ADR-012: Append-only WORM ledger on telemetry_bronze.
+// Authoritative data storage layer for Telemetry Gateway, Consent Register & CAD.
+// Supports hermetic in-memory store for unit tests and PostgREST persistence in cluster.
+// Invariant Rule 5 & ADR-012: Append-only WORM ledger on telemetry_bronze and audit logs.
+
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { computeCadAuditRowHash, INITIAL_PREV_HASH } from './audit/verifier.mjs'
 
 export class TelemetryStore {
   constructor() {
@@ -20,6 +22,25 @@ export class TelemetryStore {
     this.batchIdempotency = new Map()
     // Consent register: consent_ref -> ConsentRegisterEntry
     this.consentRegister = new Map()
+    // Multi-tenant CAD domain collections (zero hardcoded PII defaults)
+    this.tenants = new Map()
+    this.members = new Map()
+    this.targets = new Map()
+    this.healthModes = new Map()
+    this.patientLinks = new Map()
+    this.consents = new Map()
+    this.subscriptions = new Map()
+    this.invoices = new Map()
+    this.cadAuditLogs = new Map()
+    this.auditCheckpoints = []
+    this.tokenRevocations = new Map()
+    this.userMfaSecrets = new Map()
+    this.emailOtpChallenges = new Map() // sid:userId -> challenge
+    this.sessions = new Map()
+    this.sessionDenylist = new Set()
+    this.clinicalProfiles = new Map()
+    this.outcomeRecords = new Map()
+    this.dsrRequests = new Map()
     // Simulates database connection health (true = healthy, false = down)
     this.healthy = true
     // Simulated current queue depth for backpressure testing
@@ -36,6 +57,460 @@ export class TelemetryStore {
 
   getQueueDepth() {
     return this.queueDepth
+  }
+
+  ensureTenantRecord(tenantId, fallbackName = 'Clinical Organization') {
+    if (!tenantId || tenantId === '00000000-0000-0000-0000-000000000000') {
+      return {
+        id: '00000000-0000-0000-0000-000000000000',
+        name: 'Platform Workspace',
+        slug: 'platform-workspace',
+        status: 'active',
+        config: { small_cell_k: 5, language: 'en', is_platform_default: true },
+        config_version: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }
+    }
+    let existing = this.tenants.get(tenantId)
+    if (!existing) {
+      const slug =
+        String(fallbackName)
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 48) || `tenant-${String(tenantId).slice(0, 8)}`
+      existing = {
+        id: String(tenantId),
+        name: fallbackName,
+        slug,
+        status: 'active',
+        config: {
+          rule_pack: 'cardio_metabolic',
+          language: 'en',
+          small_cell_k: 5,
+        },
+        config_version: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }
+      this.tenants.set(existing.id, existing)
+    }
+    return { ...existing }
+  }
+
+  listTenants() {
+    return Array.from(this.tenants.values()).map((t) => ({ ...t }))
+  }
+
+  getTenant(tenantId) {
+    const t = this.tenants.get(tenantId)
+    return t ? { ...t } : null
+  }
+
+  updateTenantSettings(tenantId, patch) {
+    const current = this.ensureTenantRecord(tenantId)
+    const nextConfig = {
+      ...current.config,
+      ...(patch.config || {}),
+    }
+    if (nextConfig.small_cell_k !== undefined) {
+      nextConfig.small_cell_k = Math.min(20, Math.max(3, Number(nextConfig.small_cell_k) || 5))
+    }
+    const updated = {
+      ...current,
+      name: patch.name ? String(patch.name).trim() : current.name,
+      config: nextConfig,
+      config_version: (current.config_version || 1) + 1,
+      updated_at: new Date().toISOString(),
+    }
+    this.tenants.set(tenantId, updated)
+    return { ...updated }
+  }
+
+  // --- Staff & Members ---
+
+  listMembers(tenantId) {
+    const bucket = this.members.get(tenantId)
+    return bucket ? Array.from(bucket.values()).map((m) => ({ ...m })) : []
+  }
+
+  inviteMember(tenantId, { email, role, licenceNumber }) {
+    this.ensureTenantRecord(tenantId)
+    let bucket = this.members.get(tenantId)
+    if (!bucket) {
+      bucket = new Map()
+      this.members.set(tenantId, bucket)
+    }
+    const inviteId = `inv-${randomUUID()}`
+    const member = {
+      tenant_id: tenantId,
+      user_id: inviteId,
+      email: String(email).trim(),
+      role,
+      licence_number: licenceNumber ? String(licenceNumber).trim() : undefined,
+      licence_verified: false,
+      status: 'invited',
+      created_at: new Date().toISOString(),
+    }
+    bucket.set(inviteId, member)
+    return { ...member }
+  }
+
+  updateMember(tenantId, userId, patch) {
+    const bucket = this.members.get(tenantId)
+    if (!bucket || !bucket.has(userId)) return null
+    const current = bucket.get(userId)
+    const updated = {
+      ...current,
+      ...(patch.status ? { status: patch.status } : {}),
+      ...(typeof patch.licence_verified === 'boolean'
+        ? { licence_verified: patch.licence_verified }
+        : {}),
+    }
+    bucket.set(userId, updated)
+    return { ...updated }
+  }
+
+  // --- Clinical Targets ---
+
+  listTargets(tenantId) {
+    return [...(this.targets.get(tenantId) || [])]
+  }
+
+  createTarget(tenantId, payload, actorId) {
+    this.ensureTenantRecord(tenantId)
+    const requiresCosign =
+      payload.nutrient_code === 'PotassiumMG' || payload.nutrient_code === 'PhosphorusMG'
+    const record = {
+      target_id: randomUUID(),
+      tenant_id: tenantId,
+      version: 1,
+      scope: payload.scope || 'patient',
+      subject_ref: payload.subject_ref,
+      nutrient_code: payload.nutrient_code,
+      unit: payload.unit,
+      basis: payload.basis || 'per_day',
+      comparator: payload.comparator,
+      value: Number(payload.value),
+      severity: payload.severity || 'critical',
+      valid_from: new Date().toISOString().slice(0, 10),
+      status: requiresCosign ? 'pending_cosign' : 'active',
+      set_by: actorId,
+      reason: String(payload.reason).trim(),
+      created_at: new Date().toISOString(),
+    }
+    const current = this.targets.get(tenantId) || []
+    this.targets.set(tenantId, [record, ...current])
+    return { ...record }
+  }
+
+  cosignTarget(tenantId, targetId, cosignerId) {
+    const current = this.targets.get(tenantId) || []
+    const idx = current.findIndex((t) => t.target_id === targetId)
+    if (idx < 0) return { error: 'NOT_FOUND' }
+    if (current[idx].set_by === cosignerId) {
+      return { error: 'SELF_COSIGN_PROHIBITED' }
+    }
+    const updated = {
+      ...current[idx],
+      status: 'active',
+      cosigned_by: cosignerId,
+    }
+    current[idx] = updated
+    return { target: { ...updated } }
+  }
+
+  // --- Health Modes ---
+
+  listHealthModes(tenantId) {
+    return [...(this.healthModes.get(tenantId) || [])]
+  }
+
+  upsertHealthMode(tenantId, mode) {
+    this.ensureTenantRecord(tenantId)
+    const list = this.healthModes.get(tenantId) || []
+    const id = mode.id || `hm-${randomUUID().slice(0, 8)}`
+    const next = {
+      id,
+      tenantId,
+      code: String(mode.code || 'custom')
+        .toLowerCase()
+        .replace(/\s+/g, '_'),
+      name: String(mode.name || 'Clinical Mode').trim(),
+      version: Number(mode.version || 1),
+      status: mode.status || 'active',
+      description: String(mode.description || '').trim(),
+      rules: Array.isArray(mode.rules) ? mode.rules : [],
+      updatedAt: new Date().toISOString(),
+    }
+    const idx = list.findIndex((m) => m.id === id)
+    if (idx >= 0) {
+      list[idx] = next
+    } else {
+      list.unshift(next)
+    }
+    this.healthModes.set(tenantId, list)
+    return { ...next }
+  }
+
+  // --- Patient Linking & Consents ---
+
+  listPatientLinks(tenantId) {
+    return [...(this.patientLinks.get(tenantId) || [])]
+  }
+
+  createPatientLink(tenantId, { patientRef, clinicianName }) {
+    this.ensureTenantRecord(tenantId)
+    const code = `NS-${randomBytes(2).toString('hex').toUpperCase()}-${randomBytes(2).toString('hex').toUpperCase()}`
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+    const item = {
+      code,
+      patientRef: patientRef ? String(patientRef).trim() : 'Pending Confirmation',
+      clinicianName: clinicianName || 'Prescribing Clinician',
+      status: 'pending',
+      expiresAt,
+    }
+    const existing = this.patientLinks.get(tenantId) || []
+    this.patientLinks.set(tenantId, [item, ...existing])
+    return { ...item }
+  }
+
+  listTenantConsents(tenantId) {
+    return [...(this.consents.get(tenantId) || [])]
+  }
+
+  revokeTenantConsent(tenantId, consentIdOrPatientRef, purpose) {
+    const list = this.consents.get(tenantId) || []
+    const nowIso = new Date().toISOString()
+    let updatedItem = null
+    const nextList = list.map((c) => {
+      const matches =
+        c.id === consentIdOrPatientRef ||
+        (c.patientRef === consentIdOrPatientRef && (!purpose || c.purpose === purpose))
+      if (matches && c.status !== 'revoked') {
+        updatedItem = { ...c, status: 'revoked', revokedAt: nowIso }
+        return updatedItem
+      }
+      return c
+    })
+    this.consents.set(tenantId, nextList)
+    return updatedItem
+  }
+
+  cryptoShredPatient(tenantId, patientRef) {
+    const salt = randomBytes(16).toString('hex')
+    const digest = createHash('sha256').update(`${salt}|${tenantId}|${patientRef}`).digest('hex')
+    const shredToken = `SHREDDED-${digest.slice(0, 8).toUpperCase()}`
+    const nowIso = new Date().toISOString()
+
+    const consents = this.consents.get(tenantId) || []
+    this.consents.set(
+      tenantId,
+      consents.map((c) =>
+        c.patientRef === patientRef
+          ? { ...c, patientRef: shredToken, status: 'revoked', revokedAt: nowIso }
+          : c,
+      ),
+    )
+
+    const links = this.patientLinks.get(tenantId) || []
+    this.patientLinks.set(
+      tenantId,
+      links.map((l) =>
+        l.patientRef === patientRef ? { ...l, patientRef: shredToken, status: 'revoked' } : l,
+      ),
+    )
+
+    const targets = this.targets.get(tenantId) || []
+    this.targets.set(
+      tenantId,
+      targets.map((t) =>
+        t.subject_ref === patientRef ? { ...t, subject_ref: shredToken, status: 'revoked' } : t,
+      ),
+    )
+
+    return { shredToken }
+  }
+
+  // --- Billing & Subscriptions ---
+
+  getBillingSummary(tenantId) {
+    const sub = this.subscriptions.get(tenantId) || {
+      tenant_id: tenantId,
+      plan: 'clinic_monthly',
+      status: 'active',
+      grace_days_left: 0,
+      current_period: 'Current Billing Period',
+    }
+    const invoices = [...(this.invoices.get(tenantId) || [])]
+    return { subscription: sub, invoices }
+  }
+
+  initiateBillingStk(tenantId, { plan, phone }) {
+    const amounts = {
+      clinic_monthly: 5000,
+      clinic_quarterly: 13500,
+      clinic_annual: 48000,
+    }
+    const amountKes = amounts[plan] || 5000
+    const phoneHash = createHash('sha256').update(String(phone)).digest('hex').slice(0, 8)
+    const receipt = `STK-${randomBytes(4).toString('hex').toUpperCase()}`
+    const invoice = {
+      id: `INV-${randomBytes(3).toString('hex').toUpperCase()}`,
+      period: new Date().toISOString().slice(0, 7),
+      amount_kes: amountKes,
+      status: 'pending',
+      receipt: `${receipt}-${phoneHash.slice(0, 4).toUpperCase()}`,
+      method: 'mpesa_stk',
+    }
+    const list = this.invoices.get(tenantId) || []
+    this.invoices.set(tenantId, [invoice, ...list])
+    this.subscriptions.set(tenantId, {
+      tenant_id: tenantId,
+      plan,
+      status: 'active',
+      grace_days_left: 0,
+      current_period: invoice.period,
+    })
+    return { invoice, subscription: this.subscriptions.get(tenantId) }
+  }
+
+  // --- Immutable SHA-256 WORM CAD Audit Log ---
+
+  appendCadAudit(tenantId, fields) {
+    const list = this.cadAuditLogs.get(tenantId) || []
+    const last = list.length > 0 ? list[list.length - 1] : null
+    const prevHash = last ? last.row_hash : INITIAL_PREV_HASH
+    const entry = {
+      event_id: randomUUID(),
+      tenant_id: tenantId,
+      seq: (last?.seq || 0) + 1,
+      occurred_at: new Date().toISOString(),
+      actor_id: fields.actor_id,
+      actor_role: fields.actor_role,
+      session_id: fields.session_id,
+      action: fields.action,
+      mutation_type: fields.mutation_type,
+      resource_type: fields.resource_type,
+      resource_id: fields.resource_id,
+      subject_ref: fields.subject_ref,
+      reason: fields.reason,
+      prev_hash: prevHash,
+      row_hash: '',
+    }
+    entry.row_hash = computeCadAuditRowHash(entry, prevHash)
+    list.push(entry)
+    this.cadAuditLogs.set(tenantId, list)
+    return { ...entry }
+  }
+
+  listCadAudit(tenantId, limit = 100) {
+    if (!tenantId || tenantId === 'all') {
+      const all = Array.from(this.cadAuditLogs.values()).flat()
+      return all.sort((a, b) => b.occurred_at.localeCompare(a.occurred_at)).slice(0, limit)
+    }
+    const list = this.cadAuditLogs.get(tenantId) || []
+    return [...list].sort((a, b) => b.seq - a.seq).slice(0, limit)
+  }
+
+  getPatientDirectory(tenantId) {
+    const links = this.listPatientLinks(tenantId).filter((l) => l.status === 'confirmed')
+    const consents = this.listTenantConsents(tenantId)
+    const targets = this.listTargets(tenantId)
+    return links.map((link) => ({
+      id: link.code,
+      patient_ref: link.patientRef,
+      display_name: link.patientRef,
+      care_team: [link.clinicianName],
+      consent_status: consents.some(
+        (c) => c.patientRef === link.patientRef && c.status === 'active',
+      )
+        ? 'active'
+        : 'revoked',
+      active_targets: targets.filter(
+        (t) => t.subject_ref === link.patientRef && t.status === 'active',
+      ),
+    }))
+  }
+
+  getOverviewMetrics(tenantId) {
+    const members = this.listMembers(tenantId)
+    const links = this.listPatientLinks(tenantId)
+    const targets = this.listTargets(tenantId)
+    return {
+      active_staff: members.filter((m) => m.status === 'active').length,
+      pending_invites: members.filter((m) => m.status === 'invited').length,
+      licences_due: members.filter((m) => !m.licence_verified || m.status === 'invited').length,
+      active_links: links.filter((l) => l.status === 'confirmed').length,
+      pending_cosign: targets.filter((t) => t.status === 'pending_cosign').length,
+      total_targets: targets.length,
+    }
+  }
+
+  getCommercialAggregates(tenantId) {
+    const tenant = this.ensureTenantRecord(tenantId)
+    const kMin = Math.max(20, Number(tenant.config?.small_cell_k || 20))
+    const byRetailer = new Map()
+    for (const ev of this.bronze) {
+      const consent = this.consentRegister.get(ev.consent_ref)
+      if (!consent || consent.revoked_at) continue
+      if (consent.purpose !== 'C4') continue
+      if (consent.tenant_id && consent.tenant_id !== tenantId) continue
+      const key = ev.retailer || 'UNKNOWN'
+      const entry = byRetailer.get(key) || { total: 0, good: 0, shoppers: new Set() }
+      entry.total += 1
+      if (ev.shopper_ref) entry.shoppers.add(ev.shopper_ref)
+      if (ev.payload?.grade === 'A' || ev.payload?.grade === 'B') entry.good += 1
+      byRetailer.set(key, entry)
+    }
+
+    const programmes = []
+    let cellsSuppressed = 0
+    for (const [retailer, counts] of byRetailer.entries()) {
+      const distinctShoppers = counts.shoppers.size || counts.total
+      if (distinctShoppers >= kMin && counts.total >= 10) {
+        programmes.push({
+          label: `${retailer} Consented Cohort (n=${distinctShoppers})`,
+          adherencePct: Math.round((counts.good / counts.total) * 100),
+          cohortCount: distinctShoppers,
+        })
+      } else {
+        cellsSuppressed += 1
+      }
+    }
+    return { programmes, small_cell_k: kMin, orders_min: 10, cells_suppressed: cellsSuppressed }
+  }
+
+  getDieticianInsights(tenantId) {
+    const byDay = new Map()
+    for (const ev of this.bronze) {
+      const consent = this.consentRegister.get(ev.consent_ref)
+      if (!consent || consent.revoked_at) continue
+      if (consent.purpose !== 'C2' && consent.purpose !== 'C3') continue
+      if (consent.tenant_id && consent.tenant_id !== tenantId) continue
+      const ts = (ev.occurred_at || ev.received_at || '').slice(0, 10)
+      if (!ts) continue
+      const acc = byDay.get(ts) || { sodSum: 0, sodN: 0, sugSum: 0, sugN: 0 }
+      if (typeof ev.payload?.sodiumMg === 'number') {
+        acc.sodSum += ev.payload.sodiumMg
+        acc.sodN += 1
+      }
+      if (typeof ev.payload?.sugarsG === 'number') {
+        acc.sugSum += ev.payload.sugarsG
+        acc.sugN += 1
+      }
+      byDay.set(ts, acc)
+    }
+    return Array.from(byDay.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([ts, acc]) => ({
+        ts,
+        label: ts,
+        sodium: acc.sodN > 0 ? Math.round(acc.sodSum / acc.sodN) : null,
+        sugar: acc.sugN > 0 ? Number((acc.sugSum / acc.sugN).toFixed(1)) : null,
+        hasData: acc.sodN > 0 || acc.sugN > 0,
+      }))
   }
 
   // --- Consent Register Methods ---
@@ -91,13 +566,11 @@ export class TelemetryStore {
     const cached = this.batchIdempotency.get(idempotencyKey)
     if (!cached) return null
 
-    // 24-hour TTL
     const ageMs = Date.now() - new Date(cached.created_at).getTime()
     if (ageMs > 24 * 60 * 60 * 1000) {
       this.batchIdempotency.delete(idempotencyKey)
       return null
     }
-
     return { ...cached }
   }
 
@@ -131,7 +604,6 @@ export class TelemetryStore {
           status: 'duplicate',
         })
       } else {
-        // Record in dedupe gate
         this.eventIndex.set(eventId, receivedAt)
 
         const storedEvent = {
@@ -181,6 +653,116 @@ export class TelemetryStore {
 
   getShadowCount() {
     return this.shadow.length
+  }
+
+  // --- Audit Checkpoints, Revocations & Sessions (PostgresTelemetryStore Parity) ---
+
+  listAuditEntriesAfterSeq(afterSeq = 0, limit = 5000) {
+    const all = Array.from(this.cadAuditLogs.values()).flat()
+    return all
+      .filter((e) => Number(e.seq) > Number(afterSeq))
+      .sort((a, b) => Number(a.seq) - Number(b.seq))
+      .slice(0, limit)
+  }
+
+  saveAuditCheckpoint(cp) {
+    this.auditCheckpoints.push({ ...cp })
+    return { ...cp }
+  }
+
+  listAuditCheckpoints(chainId = 'platform', limit = 1000) {
+    return this.auditCheckpoints
+      .filter((c) => !c.chain_id || c.chain_id === chainId)
+      .slice(0, limit)
+  }
+
+  listRevocationsSince(sinceIso = null) {
+    const all = Array.from(this.tokenRevocations.values())
+    if (!sinceIso) return all
+    const sinceMs = new Date(sinceIso).getTime()
+    return all.filter((r) => new Date(r.revoked_at).getTime() > sinceMs)
+  }
+
+  addRevokedJti(jti, { subjectRef = null, consentRef = null, reason = 'manual_revoke' } = {}) {
+    const rec = {
+      jti,
+      subject_ref: subjectRef,
+      consent_ref: consentRef,
+      reason,
+      revoked_at: new Date().toISOString(),
+    }
+    this.tokenRevocations.set(jti, rec)
+    return rec
+  }
+
+  saveSession(session) {
+    this.sessions.set(session.sid, { ...session })
+  }
+
+  loadSession(sid) {
+    if (this.sessionDenylist.has(sid)) return null
+    const s = this.sessions.get(sid)
+    return s ? { ...s } : null
+  }
+
+  revokeSessionInDb(sid) {
+    this.sessions.delete(sid)
+    this.sessionDenylist.add(sid)
+  }
+
+  getUserMfaSecret(userId) {
+    return this.userMfaSecrets.get(userId) || null
+  }
+
+  saveUserMfaSecret(userId, secretBase32, verified = false) {
+    this.userMfaSecrets.set(userId, secretBase32)
+    return { user_id: userId, totp_secret: secretBase32, verified: Boolean(verified) }
+  }
+
+  markUserMfaSecretVerified(userId) {
+    return Boolean(this.userMfaSecrets.has(userId))
+  }
+
+  getEmailOtpCooldownSeconds(sid, userId, cooldownSeconds = 30) {
+    const key = `${sid}:${userId}`
+    const ch = this.emailOtpChallenges.get(key)
+    if (!ch || ch.consumed_at) return 0
+    const elapsedS = (Date.now() - new Date(ch.created_at).getTime()) / 1000
+    return elapsedS < cooldownSeconds ? Math.ceil(cooldownSeconds - elapsedS) : 0
+  }
+
+  createEmailOtpChallenge({ sid, userId, email, salt, codeHash, ttlSeconds = 300 }) {
+    const rec = {
+      challenge_id: randomUUID(),
+      sid,
+      user_id: userId,
+      email,
+      salt,
+      code_hash: codeHash,
+      attempts: 0,
+      max_attempts: 5,
+      expires_at: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
+      consumed_at: null,
+      created_at: new Date().toISOString(),
+    }
+    this.emailOtpChallenges.set(`${sid}:${userId}`, rec)
+    return rec
+  }
+
+  verifyAndConsumeEmailOtp({ sid, userId, code }) {
+    const key = `${sid}:${userId}`
+    const ch = this.emailOtpChallenges.get(key)
+    if (!ch || ch.consumed_at) return false
+    if (Date.now() > new Date(ch.expires_at).getTime()) return false
+    if (ch.attempts >= ch.max_attempts) return false
+    const candHash = createHash('sha256').update(`${ch.salt}:${code}`).digest('hex')
+    const ok = timingSafeEqual(Buffer.from(candHash, 'hex'), Buffer.from(ch.code_hash, 'hex'))
+    if (!ok) {
+      ch.attempts += 1
+      return false
+    }
+    ch.consumed_at = new Date().toISOString()
+    return true
   }
 }
 

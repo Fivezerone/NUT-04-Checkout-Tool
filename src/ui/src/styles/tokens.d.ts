@@ -21,6 +21,10 @@ export type ColorToken =
   | 'pending'
   | 'warning'
   | 'critical'
+  | 'on-critical'
+  | 'chart-1'
+  | 'chart-2'
+  | 'chart-3'
   | 'grade-a'
   | 'grade-b'
   | 'grade-c'
@@ -35,3 +39,4 @@ export type ColorToken =
 export type SurfaceMode = 'shopper' | 'clinical';
 export type DensityMode = 'comfortable' | 'compact';
 export type ThemeMode = 'light' | 'dark';
+export type ThemePreference = 'light' | 'dark' | 'system';

@@ -3,8 +3,6 @@
 -- NUT-04 Checkout Tool — BFF Session Store, Denylist, Audit Ledger & Merkle Roots
 -- References: Blueprint §3.5 (N5), §3.7 (N7), §4.2; ADR-004, ADR-008, ADR-012
 
-BEGIN;
-
 -- ---------------------------------------------------------------------------
 -- 1. Server-Side BFF Session Store (ADR-004, Blueprint §3.5)
 -- Cookie __Host-ns_sid binds to this store; tokens never reach browser JS
@@ -115,14 +113,10 @@ GRANT SELECT ON public.audit_roots TO authenticated;
 REVOKE UPDATE, DELETE ON public.audit_entry FROM authenticated, service_role, public;
 REVOKE UPDATE, DELETE ON public.audit_roots FROM authenticated, service_role, public;
 
-COMMIT;
-
 -- migrate:down
-BEGIN;
 DROP TRIGGER IF EXISTS trg_prevent_audit_entry_modification ON public.audit_entry;
 DROP FUNCTION IF EXISTS public.prevent_audit_entry_modification();
 DROP TABLE IF EXISTS public.audit_roots CASCADE;
 DROP TABLE IF EXISTS public.audit_entry CASCADE;
 DROP TABLE IF EXISTS public.session_denylist CASCADE;
 DROP TABLE IF EXISTS public.session_store CASCADE;
-COMMIT;

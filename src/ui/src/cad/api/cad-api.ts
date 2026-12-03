@@ -1,19 +1,23 @@
 /**
  * src/ui/src/cad/api/cad-api.ts
  *
- * Typed REST API client for CAD backend resources (Blueprint §3.5, §4.2, ADR-001, ADR-008)
- * Connects directly to PostgREST and Keycloak BFF endpoints using absolute URLs from env.apiUrl.
- *
- * Invariants:
- * - Fail closed on network/server errors (no simulated success, F-05).
- * - Zero patient PII or synthetic tokens generated in browser (F-05).
- * - Full error propagation (F-13).
+ * Typed REST API client for CAD backend resources (ADR-001, ADR-008, F-03, F-05).
+ * Connects strictly through configured env.apiUrl using BFF session cookies + CSRF
+ * or verified OIDC bearer tokens. Never falls back to synthetic local data or hardcoded URLs.
  */
 
-import { env } from '../../env'
-import type { AuditLogEntry, CadRole, Tenant, TenantMember } from '../types'
+import { resolveCadRuntimeApiUrl } from '../../env'
+import { defaultBffClient } from './bff-client'
+import type {
+  AuditLogEntry,
+  CadRole,
+  NutrientTarget,
+  Tenant,
+  TenantMember,
+} from '../types'
+import type { TrendPoint } from '../../app/components/charts/Charts'
 
-export type { AuditLogEntry, CadRole, Tenant, TenantMember }
+export type { AuditLogEntry, CadRole, NutrientTarget, Tenant, TenantMember }
 
 export interface LinkCodeResponse {
   success: boolean
@@ -31,19 +35,67 @@ export interface ShredResponse {
 export interface StaffInviteResponse {
   success: boolean
   inviteId?: string
+  member?: TenantMember
   error?: string
+}
+
+export interface PatientLinkRecord {
+  code: string
+  patientRef: string
+  clinicianName: string
+  status: 'pending' | 'confirmed' | 'expired' | 'revoked'
+  expiresAt: string
+  confirmedAt?: string
+}
+
+export interface ConsentRecord {
+  id: string
+  patientRef: string
+  purpose: 'clinician_link' | 'purchase_timeline' | 'diary' | 'de_identified_aggregates'
+  status: 'active' | 'revoked' | 'pending'
+  grantedAt?: string
+  revokedAt?: string
+}
+
+export interface BillingInvoice {
+  id: string
+  period: string
+  amount_kes: number
+  status: string
+  receipt: string
+  method: string
+}
+
+export interface BillingSummary {
+  subscription: {
+    tenant_id: string
+    plan: 'clinic_monthly' | 'clinic_quarterly' | 'clinic_annual'
+    status: 'active' | 'past_due' | 'suspended'
+    grace_days_left: number
+    current_period: string
+  }
+  invoices: BillingInvoice[]
+}
+
+export interface OverviewMetrics {
+  active_staff: number
+  pending_invites: number
+  licences_due: number
+  active_links: number
+  pending_cosign: number
+  total_targets: number
 }
 
 export class CadApiClient {
   private baseUrl: string
 
   constructor(baseUrl?: string) {
-    this.baseUrl = (baseUrl || env.apiUrl || 'http://localhost:8080/api').replace(/\/+$/, '')
+    this.baseUrl = (baseUrl ?? resolveCadRuntimeApiUrl()).replace(/\/+$/, '')
   }
 
-  private getAuthHeaders(): Record<string, string> {
+  private getHeaders(method: string): Record<string, string> {
     const headers: Record<string, string> = {
-      Accept: 'application/json',
+      Accept: 'application/json, application/problem+json',
       'Content-Type': 'application/json',
     }
     if (typeof sessionStorage !== 'undefined') {
@@ -52,180 +104,265 @@ export class CadApiClient {
         headers['Authorization'] = `Bearer ${token}`
       }
     }
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method.toUpperCase())) {
+      const csrf = defaultBffClient.getCsrfToken()
+      if (csrf) {
+        headers['X-NS-CSRF'] = csrf
+      }
+    }
     return headers
   }
 
-  /**
-   * Fetch audit ledger rows for a tenant.
-   */
+  private async requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+    if (!this.baseUrl) {
+      throw new Error('API endpoint is not configured (VITE_API_URL missing).')
+    }
+    const method = (init.method || 'GET').toUpperCase()
+    const url = `${this.baseUrl}${path.startsWith('/') ? path : `/${path}`}`
+    const res = await fetch(url, {
+      ...init,
+      method,
+      headers: {
+        ...this.getHeaders(method),
+        ...((init.headers as Record<string, string>) || {}),
+      },
+      credentials: 'same-origin',
+    })
+
+    if (!res.ok) {
+      const problem = await res.json().catch(() => null)
+      const detail = problem?.detail || problem?.error || problem?.title || res.statusText
+      throw new Error(`HTTP ${res.status}: ${detail}`)
+    }
+    return (await res.json()) as T
+  }
+
   async getAuditLogs(tenantId: string, limit = 100): Promise<AuditLogEntry[]> {
-    if (!tenantId || tenantId === '00000000-0000-0000-0000-000000000000') {
-      return []
-    }
-    const url = `${this.baseUrl}/rest/v1/audit_log?tenant_id=eq.${encodeURIComponent(
-      tenantId,
-    )}&order=seq.desc&limit=${limit}`
-
-    try {
-      const res = await fetch(url, {
-        headers: this.getAuthHeaders(),
-        credentials: 'same-origin',
-      })
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}: ${res.statusText}`)
-      }
-      return (await res.json()) as AuditLogEntry[]
-    } catch (err: any) {
-      console.warn('[CadApi] getAuditLogs error:', err.message)
-      throw err
-    }
+    const query =
+      tenantId && tenantId !== '00000000-0000-0000-0000-000000000000'
+        ? `?tenantId=${encodeURIComponent(tenantId)}&limit=${limit}`
+        : `?limit=${limit}`
+    return this.requestJson<AuditLogEntry[]>(`/v1/audit${query}`)
   }
 
-  /**
-   * Fetch tenant list.
-   */
+  async verifyAuditLedger(): Promise<{
+    status: 'verified' | 'failed' | 'unavailable'
+    checked: number
+    roots_verified: number
+    reason?: string
+  }> {
+    return this.requestJson(`/v1/audit/verify`)
+  }
+
   async getTenants(): Promise<Tenant[]> {
-    const url = `${this.baseUrl}/rest/v1/tenants?order=name.asc`
-    try {
-      const res = await fetch(url, {
-        headers: this.getAuthHeaders(),
-        credentials: 'same-origin',
-      })
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}: ${res.statusText}`)
-      }
-      return (await res.json()) as Tenant[]
-    } catch (err: any) {
-      console.warn('[CadApi] getTenants error:', err.message)
-      return []
-    }
+    return this.requestJson<Tenant[]>(`/v1/tenants`)
   }
 
-  /**
-   * Fetch staff members for tenant.
-   */
-  async getMembers(tenantId: string): Promise<TenantMember[]> {
-    if (!tenantId || tenantId === '00000000-0000-0000-0000-000000000000') {
-      return []
-    }
-    const url = `${this.baseUrl}/rest/v1/tenant_members?tenant_id=eq.${encodeURIComponent(
-      tenantId,
-    )}&order=created_at.desc`
-    try {
-      const res = await fetch(url, {
-        headers: this.getAuthHeaders(),
-        credentials: 'same-origin',
-      })
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}: ${res.statusText}`)
-      }
-      return (await res.json()) as TenantMember[]
-    } catch (err: any) {
-      console.warn('[CadApi] getMembers error:', err.message)
-      return []
-    }
+  async updateTenantSettings(patch: {
+    name?: string
+    config?: Record<string, unknown>
+    reason?: string
+  }): Promise<{ ok: boolean; tenant: Tenant }> {
+    return this.requestJson(`/v1/tenant/settings`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
   }
 
-  /**
-   * Request server-side generation of patient linking code (F-05).
-   * Never generates random codes client-side.
-   */
-  async generateLinkCode(patientRef?: string): Promise<LinkCodeResponse> {
-    const url = `${this.baseUrl}/v1/patient-links/generate`
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: this.getAuthHeaders(),
-        credentials: 'same-origin',
-        body: JSON.stringify({ patientRef }),
-      })
-      if (!res.ok) {
-        return {
-          success: false,
-          error: `API error (${res.status}): Server patient linking endpoint unavailable.`,
-        }
-      }
-      const data = await res.json()
-      return {
-        success: true,
-        code: data.code,
-        expiresAt: data.expires_at || data.expiresAt,
-      }
-    } catch (err: any) {
-      return {
-        success: false,
-        error: `Not connected: Patient linking service required (${err.message}). Recorded in Docs/Reports/api-requirements.md`,
-      }
-    }
+  async getMembers(tenantId?: string): Promise<TenantMember[]> {
+    const query =
+      tenantId && tenantId !== '00000000-0000-0000-0000-000000000000'
+        ? `?tenantId=${encodeURIComponent(tenantId)}`
+        : ''
+    return this.requestJson<TenantMember[]>(`/v1/staff${query}`)
   }
 
-  /**
-   * Request server-side cryptographic shredding (F-05, ADR-012).
-   * Destroys record keys server-side; never simulates shredding in browser.
-   */
-  async cryptoShredPatient(patientRef: string, reason: string): Promise<ShredResponse> {
-    const url = `${this.baseUrl}/v1/patients/crypto-shred`
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: this.getAuthHeaders(),
-        credentials: 'same-origin',
-        body: JSON.stringify({ patientRef, reason }),
-      })
-      if (!res.ok) {
-        return {
-          success: false,
-          error: `API error (${res.status}): Server cryptographic shredding endpoint unavailable.`,
-        }
-      }
-      const data = await res.json()
-      return {
-        success: true,
-        shredToken: data.shred_token || data.shredToken,
-      }
-    } catch (err: any) {
-      return {
-        success: false,
-        error: `Not connected: Cryptographic shredding service required (${err.message}). Recorded in Docs/Reports/api-requirements.md`,
-      }
-    }
-  }
-
-  /**
-   * Request server-side staff provisioning via Keycloak / BFF (F-05).
-   * Never generates passwords in the browser.
-   */
   async inviteStaff(member: {
     email: string
     role: CadRole
     tenantId: string
     licenceNumber?: string
   }): Promise<StaffInviteResponse> {
-    const url = `${this.baseUrl}/v1/staff/invite`
     try {
-      const res = await fetch(url, {
+      const data = await this.requestJson<{
+        success: boolean
+        invite_id?: string
+        member?: TenantMember
+      }>(`/v1/staff/invite`, {
         method: 'POST',
-        headers: this.getAuthHeaders(),
-        credentials: 'same-origin',
         body: JSON.stringify(member),
       })
-      if (!res.ok) {
-        return {
-          success: false,
-          error: `API error (${res.status}): Keycloak staff provisioning endpoint unavailable.`,
-        }
-      }
-      const data = await res.json()
       return {
         success: true,
-        inviteId: data.invite_id || data.id,
+        inviteId: data.invite_id || data.member?.user_id,
+        member: data.member,
       }
     } catch (err: any) {
       return {
         success: false,
-        error: `Not connected: Keycloak staff provisioning service required (${err.message}). Recorded in Docs/Reports/api-requirements.md`,
+        error: err?.message || 'Staff provisioning request failed.',
       }
     }
+  }
+
+  async updateStaffMember(
+    userId: string,
+    patch: { status?: TenantMember['status']; licence_verified?: boolean; tenantId?: string },
+  ): Promise<{ success: boolean; member: TenantMember }> {
+    return this.requestJson(`/v1/staff/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
+  }
+
+  async getTargets(): Promise<NutrientTarget[]> {
+    return this.requestJson<NutrientTarget[]>(`/v1/targets`)
+  }
+
+  async createTarget(payload: {
+    scope: NutrientTarget['scope']
+    subject_ref: string
+    nutrient_code: string
+    unit: NutrientTarget['unit']
+    basis: NutrientTarget['basis']
+    comparator: NutrientTarget['comparator']
+    value: number
+    severity: NutrientTarget['severity']
+    reason: string
+  }): Promise<NutrientTarget> {
+    return this.requestJson<NutrientTarget>(`/v1/targets`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async cosignTarget(targetId: string): Promise<NutrientTarget> {
+    return this.requestJson<NutrientTarget>(
+      `/v1/targets/${encodeURIComponent(targetId)}/cosign`,
+      { method: 'POST', body: JSON.stringify({}) },
+    )
+  }
+
+  async getHealthModes<T = unknown>(): Promise<T[]> {
+    return this.requestJson<T[]>(`/v1/health-modes`)
+  }
+
+  async createHealthMode<T = unknown>(mode: Record<string, unknown>): Promise<T> {
+    return this.requestJson<T>(`/v1/health-modes`, {
+      method: 'POST',
+      body: JSON.stringify(mode),
+    })
+  }
+
+  async updateHealthMode<T = unknown>(id: string, mode: Record<string, unknown>): Promise<T> {
+    return this.requestJson<T>(`/v1/health-modes/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(mode),
+    })
+  }
+
+  async getPatientLinksAndConsents(): Promise<{
+    links: PatientLinkRecord[]
+    consents: ConsentRecord[]
+  }> {
+    return this.requestJson(`/v1/patient-links`)
+  }
+
+  async generateLinkCode(patientRef?: string): Promise<LinkCodeResponse> {
+    try {
+      const data = await this.requestJson<{ code: string; expires_at: string }>(
+        `/v1/patient-links/generate`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ patientRef }),
+        },
+      )
+      return {
+        success: true,
+        code: data.code,
+        expiresAt: data.expires_at,
+      }
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Patient linking endpoint error.',
+      }
+    }
+  }
+
+  async revokeConsent(payload: {
+    patientRef: string
+    purpose: string
+    reason?: string
+  }): Promise<{ success: boolean; consent: ConsentRecord | null }> {
+    return this.requestJson(`/v1/consents/revoke`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async cryptoShredPatient(patientRef: string, reason: string): Promise<ShredResponse> {
+    try {
+      const data = await this.requestJson<{ shred_token: string }>(
+        `/v1/patients/crypto-shred`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ patientRef, reason }),
+        },
+      )
+      return {
+        success: true,
+        shredToken: data.shred_token,
+      }
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Server cryptographic shredding endpoint error.',
+      }
+    }
+  }
+
+  async getPatientDirectory(): Promise<
+    Array<{
+      id: string
+      patient_ref: string
+      display_name?: string
+      consent_status?: string
+      active_targets?: NutrientTarget[]
+    }>
+  > {
+    const res = await this.requestJson<{ data: any[] }>(`/v1/patients`)
+    return res.data || []
+  }
+
+  async getBillingSummary(): Promise<BillingSummary> {
+    return this.requestJson<BillingSummary>(`/v1/billing/subscription`)
+  }
+
+  async initiateBillingStk(plan: string, phone: string): Promise<{
+    ok: boolean
+    invoice: BillingInvoice
+    subscription: BillingSummary['subscription']
+  }> {
+    return this.requestJson(`/v1/billing/stk-push`, {
+      method: 'POST',
+      body: JSON.stringify({ plan, phone }),
+    })
+  }
+
+  async getOverviewMetrics(): Promise<OverviewMetrics> {
+    return this.requestJson<OverviewMetrics>(`/v1/overview`)
+  }
+
+  async getCommercialInsights(): Promise<{
+    programmes: Array<{ label: string; adherencePct: number; cohortCount: number }>
+    small_cell_k: number
+  }> {
+    return this.requestJson(`/v1/insights/commercial`)
+  }
+
+  async getDieticianInsights(): Promise<{ cohortTrend: TrendPoint[] }> {
+    return this.requestJson(`/v1/insights/dietician`)
   }
 }
 

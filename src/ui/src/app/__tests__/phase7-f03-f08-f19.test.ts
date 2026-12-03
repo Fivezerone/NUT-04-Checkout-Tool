@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Phase 7 regression tests — F-03, F-08, F-19
  *
  * F-03: Per-card fan-out — each card inside CHECK_PRODUCT_SCORES_BATCH was
@@ -39,30 +39,28 @@ describe("F-03: batch context hoisted; sequential loop replaces Promise.all", ()
     expect(bgSrc).toContain("async function getBatchContext()");
   });
 
-  it("getBatchContext calls getSettings exactly once (not per-card)", () => {
+  it("getBatchContext calls getSettings exactly once (not per-card) without consumer tier lookup", () => {
     const fnStart = bgSrc.indexOf("async function getBatchContext()");
     const fnBody  = bgSrc.slice(fnStart, fnStart + 400);
     expect(fnBody).toContain("getSettings");
-    // currentTier also called once in getBatchContext
-    expect(fnBody).toContain("currentTier()");
+    expect(fnBody).toContain("ensureCatalogReady");
+    expect(fnBody).not.toContain("currentTier");
   });
 
   it("getProductInfo accepts optional ctx parameter", () => {
     expect(bgSrc).toContain("getProductInfo(payload, retailerCode, ctx = null)");
   });
 
-  it("getProductInfo skips getSettings when ctx is provided", () => {
+  it("getProductInfo skips getBatchContext when ctx is provided", () => {
     const fnStart = bgSrc.indexOf("async function getProductInfo");
     const fnBody  = bgSrc.slice(fnStart, fnStart + 600);
-    // The ctx branch should not call getSettings()
     expect(fnBody).toContain("if (ctx)");
-    expect(fnBody).toContain("{ settings, tier } = ctx");
-    // getSettings must be in the else branch only
+    expect(fnBody).toContain("({ settings } = ctx)");
     const ctxIdx  = fnBody.indexOf("if (ctx)");
     const elseIdx = fnBody.indexOf("} else {", ctxIdx);
-    const getSettingsIdx = fnBody.indexOf("getSettings", ctxIdx);
+    const batchCtxIdx = fnBody.indexOf("getBatchContext()", ctxIdx);
     expect(elseIdx).toBeGreaterThan(ctxIdx);
-    expect(getSettingsIdx).toBeGreaterThan(elseIdx); // getSettings is in else branch
+    expect(batchCtxIdx).toBeGreaterThan(elseIdx);
   });
 
   it("CHECK_PRODUCT_SCORES_BATCH handler calls getBatchContext()", () => {

@@ -31,7 +31,14 @@ const ScorerEnergyDense = {
       breakdown.push({ criterion: "energy_density", points: 0, maxPoints: 4, status: "not_evaluated", reason: "missing_data" });
     }
 
-    return { score: negativePoints, breakdown };
+    return {
+      negativePoints,
+      maxNegative,
+      positivePoints: 0,
+      maxPositive: 0,
+      score: negativePoints,
+      breakdown,
+    };
   }
 };
 

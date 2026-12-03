@@ -65,6 +65,7 @@ var NutriScoreDB = (() => {
     getCachedProduct: () => getCachedProduct,
     getCatalogMeta: () => getCatalogMeta,
     getDB: () => getDB,
+    getEntriesInRange: () => getEntriesInRange,
     getEntriesSince: () => getEntriesSince,
     getGatewayUrl: () => getGatewayUrl,
     getNextClientSeq: () => getNextClientSeq,
@@ -603,10 +604,10 @@ var NutriScoreDB = (() => {
     ]);
     const current = {
       ...DEFAULT_SETTINGS,
-      diabetes: diabetes ?? true,
-      hypertension: hypertension ?? true,
-      kidney: kidney ?? true,
-      obesity: obesity ?? true,
+      diabetes: diabetes ?? false,
+      hypertension: hypertension ?? false,
+      kidney: kidney ?? false,
+      obesity: obesity ?? false,
       profileName: profileName || "",
       primaryMetric: primaryMetric || "Sugar",
       condition: condition || "healthy",
@@ -668,10 +669,15 @@ var NutriScoreDB = (() => {
   }
   async function purgeAll() {
     const db = await getDB();
-    await Promise.all([
-      db.clear("shopping_ledger"),
-      db.clear("product_cache")
-    ]);
+    const stores = [
+      "shopping_ledger",
+      "product_cache",
+      "pending_cart_syncs",
+      "price_cache"
+    ];
+    await Promise.all(
+      stores.filter((name) => db.objectStoreNames.contains(name)).map((name) => db.clear(name))
+    );
   }
   async function saveProduct(key, result) {
     await cacheProduct(key, result);
@@ -718,7 +724,8 @@ var NutriScoreDB = (() => {
   }
 
   // src/ui/src/app/lib/db/grading.ts
-  var SALT_TO_SODIUM_FACTOR_MG_PER_G = 400;
+  var SALT_TO_SODIUM_FACTOR_MG_PER_G = 393.4;
+  var KJ_TO_KCAL_FACTOR = 0.239;
   var PLAUSIBILITY_BOUNDS = Object.freeze({
     energyKj: { min: 0, max: 4e3 },
     energyKcal: { min: 0, max: 956 },
@@ -841,6 +848,12 @@ var NutriScoreDB = (() => {
       if ("ValueKcal" in val) return parseNumber(val.ValueKcal);
       if ("value" in val) return parseNumber(val.value);
     }
+    if (typeof val === "string") {
+      const trimmed = val.trim().toLowerCase();
+      if (trimmed === "trace" || trimmed === "tr") return 0;
+      const ltMatch = trimmed.match(/^<\s*([0-9]+(?:\.[0-9]+)?)\s*(?:g|mg|kj|kcal)?$/);
+      if (ltMatch) return Number(ltMatch[1]) * 0.5;
+    }
     const n = Number(val);
     if (isNaN(n) || !isFinite(n) || n < 0) return null;
     return n;
@@ -875,9 +888,9 @@ var NutriScoreDB = (() => {
     let energyKj = parseNumber(n.EnergyKJ ?? n.energy_kj ?? n.energyKj);
     let energyKcal = parseNumber(n.EnergyKcal ?? n.energy_kcal ?? n.energyKcal);
     if (energyKj === null && energyKcal !== null) {
-      energyKj = energyKcal * 4.184;
+      energyKj = energyKcal / KJ_TO_KCAL_FACTOR;
     } else if (energyKcal === null && energyKj !== null) {
-      energyKcal = energyKj / 4.184;
+      energyKcal = energyKj * KJ_TO_KCAL_FACTOR;
     }
     const sugarsG = parseNumber(n.SugarsG ?? n.sugars_g ?? n.sugarsG ?? n.Sugars);
     const satFatG = parseNumber(n.SaturatedFatG ?? n.satfat_g ?? n.satFatG ?? n.SaturatedFat);
@@ -961,7 +974,8 @@ var NutriScoreDB = (() => {
     checkField("carbsG", vec.carbsG, "g", PLAUSIBILITY_BOUNDS.carbsG);
     checkField("proteinG", vec.proteinG, "g", PLAUSIBILITY_BOUNDS.proteinG);
     checkField("fibreG", vec.fibreG, "g", PLAUSIBILITY_BOUNDS.fibreG);
-    const g1 = plausibleFields.length > 0;
+    const componentInvalid = vec.sugarsG !== null && vec.carbsG !== null && vec.sugarsG > vec.carbsG + 0.01 || vec.satFatG !== null && vec.fatG !== null && vec.satFatG > vec.fatG + 0.01 || (vec.fatG || 0) + (vec.carbsG || 0) + (vec.proteinG || 0) + (vec.fibreG || 0) > 102;
+    const g1 = plausibleFields.length > 0 && !componentInvalid;
     const g2 = missing.length === 0;
     return { g1, g2, missing, plausibleFields };
   }
@@ -1479,9 +1493,9 @@ var NutriScoreDB = (() => {
     const entries = [];
     const ret = retailer.toUpperCase();
     const identity = p.Identity || {};
-    const prodId = identity.ProductID || p.productId || p.id;
+    const prodId = identity.ProductID || p.product_id || p.productId || p.id;
     if (!prodId) return entries;
-    const sku = identity.RetailerProductId || identity.ProductID;
+    const sku = identity.RetailerProductId || p.retailer_sku || p.sku || identity.ProductID;
     if (sku) {
       entries.push({ key: `sku:${ret}:${String(sku)}`, value: { product_id: String(prodId) } });
     }
@@ -1494,7 +1508,7 @@ var NutriScoreDB = (() => {
     if (gtin) {
       entries.push({ key: `gtin:${String(gtin).trim()}`, value: { product_id: String(prodId) } });
     }
-    const rawName = identity.ProductName || p.name || "";
+    const rawName = identity.ProductName || p.canonical_name || p.name || "";
     const normName = normalizeProductName(rawName);
     const brand = extractBrand(rawName, identity.Brand || p.brand);
     const size = extractSize(identity.PackageSize || p.package_size || rawName);
@@ -1504,6 +1518,70 @@ var NutriScoreDB = (() => {
     const blk = buildBlkKey(ret, brand, bucket);
     entries.push({ key: blk, value: { product_id: String(prodId), is_blk: true } });
     return entries;
+  }
+  function jaroWinkler(s1, s2) {
+    if (s1 === s2) return 1;
+    if (!s1 || !s2) return 0;
+    const maxDist = Math.floor(Math.max(s1.length, s2.length) / 2) - 1;
+    const m1 = new Array(s1.length).fill(false);
+    const m2 = new Array(s2.length).fill(false);
+    let matches = 0;
+    for (let i = 0; i < s1.length; i++) {
+      const start = Math.max(0, i - maxDist);
+      const end = Math.min(i + maxDist + 1, s2.length);
+      for (let j = start; j < end; j++) {
+        if (!m2[j] && s1[i] === s2[j]) {
+          m1[i] = true;
+          m2[j] = true;
+          matches++;
+          break;
+        }
+      }
+    }
+    if (matches === 0) return 0;
+    let k = 0;
+    let transpositions = 0;
+    for (let i = 0; i < s1.length; i++) {
+      if (!m1[i]) continue;
+      while (!m2[k]) k++;
+      if (s1[i] !== s2[k]) transpositions++;
+      k++;
+    }
+    const jaro = (matches / s1.length + matches / s2.length + (matches - transpositions / 2) / matches) / 3;
+    let prefix = 0;
+    for (let i = 0; i < Math.min(4, s1.length, s2.length); i++) {
+      if (s1[i] === s2[i]) prefix++;
+      else break;
+    }
+    return jaro + prefix * 0.1 * (1 - jaro);
+  }
+  function char3GramCosine(a, b) {
+    const grams = (str) => {
+      const map = /* @__PURE__ */ new Map();
+      const clean = `  ${str.toLowerCase()}  `;
+      for (let i = 0; i <= clean.length - 3; i++) {
+        const g = clean.slice(i, i + 3);
+        map.set(g, (map.get(g) || 0) + 1);
+      }
+      return map;
+    };
+    const ga = grams(a);
+    const gb = grams(b);
+    let dot = 0;
+    let na = 0;
+    let nb = 0;
+    for (const [k, v] of ga.entries()) {
+      na += v * v;
+      const vb = gb.get(k);
+      if (vb) dot += v * vb;
+    }
+    for (const v of gb.values()) nb += v * v;
+    const denom = Math.sqrt(na) * Math.sqrt(nb);
+    return denom > 0 ? dot / denom : 0;
+  }
+  function calibratedMatchProbability(features) {
+    const z = -4.8 + 3.6 * features.tokenJw + 2.4 * features.trigramCos + 1.8 * features.sizeRatio + 1.1 * features.brandEq + 0.7 * features.catAgree;
+    return 1 / (1 + Math.exp(-z));
   }
   async function resolveBatch(retailer, observations) {
     if (!observations || observations.length === 0) return [];
@@ -1602,14 +1680,27 @@ var NutriScoreDB = (() => {
             const cand = await fetchProduct(cid);
             if (!cand) continue;
             const candName = cand.Identity?.ProductName || cand.name || "";
-            const tokenSim = computeTokenSetSimilarity(obs.name, candName);
+            const normObs = normalizeProductName(obs.name);
+            const normCand = normalizeProductName(candName);
+            const tokenSim = Math.max(
+              computeTokenSetSimilarity(obs.name, candName),
+              jaroWinkler(normObs, normCand)
+            );
+            const trigramCos = char3GramCosine(normObs, normCand);
             const candSize = extractSize(cand.Identity?.PackageSize || candName);
-            const sizeAgreement = size.value && candSize.value && size.value === candSize.value ? 1 : size.value && candSize.value ? 0.3 : 0.7;
+            const sizeRatio = size.value && candSize.value ? Math.min(size.value, candSize.value) / Math.max(size.value, candSize.value) : 0.7;
             const candBrand = extractBrand(candName, cand.Identity?.Brand);
-            const brandAgreement = brand === candBrand ? 1 : 0.5;
-            const combined = 0.6 * tokenSim + 0.25 * sizeAgreement + 0.15 * brandAgreement;
-            if (combined > bestScore) {
-              bestScore = combined;
+            const brandEq = brand === candBrand ? 1 : 0;
+            const catAgree = obs.categoryHint && cand.Classification?.NutritionCategory && obs.categoryHint.toLowerCase() === String(cand.Classification.NutritionCategory).toLowerCase() ? 1 : 0.5;
+            const prob = calibratedMatchProbability({
+              tokenJw: tokenSim,
+              trigramCos,
+              sizeRatio,
+              brandEq,
+              catAgree
+            });
+            if (prob > bestScore) {
+              bestScore = prob;
               bestProd = cand;
             }
           }
@@ -1635,6 +1726,22 @@ var NutriScoreDB = (() => {
               reason: "below_threshold"
             };
           }
+        }
+      }
+      if (!resolved && obs.categoryHint && indexStore) {
+        const catKey = `cat:${obs.categoryHint.trim().toLowerCase()}`;
+        const catHit = await indexStore.get(catKey);
+        if (catHit?.generic_product) {
+          resolved = {
+            productId: String(catHit.generic_product.productId || catKey),
+            method: "M5",
+            p: 0.5,
+            product: {
+              ...catHit.generic_product,
+              Validation: { ReviewState: "ESTIMATED" },
+              displayOnly: true
+            }
+          };
         }
       }
       if (!resolved) {
@@ -1856,6 +1963,17 @@ var NutriScoreDB = (() => {
     }
   }
 
+  // node_modules/date-fns/addDays.mjs
+  function addDays(date, amount) {
+    const _date = toDate(date);
+    if (isNaN(amount)) return constructFrom(date, NaN);
+    if (!amount) {
+      return _date;
+    }
+    _date.setDate(_date.getDate() + amount);
+    return _date;
+  }
+
   // node_modules/date-fns/addMonths.mjs
   function addMonths(date, amount) {
     const _date = toDate(date);
@@ -1879,6 +1997,24 @@ var NutriScoreDB = (() => {
     }
   }
 
+  // node_modules/date-fns/_lib/defaultOptions.mjs
+  var defaultOptions = {};
+  function getDefaultOptions() {
+    return defaultOptions;
+  }
+
+  // node_modules/date-fns/startOfWeek.mjs
+  function startOfWeek(date, options) {
+    const defaultOptions2 = getDefaultOptions();
+    const weekStartsOn = options?.weekStartsOn ?? options?.locale?.options?.weekStartsOn ?? defaultOptions2.weekStartsOn ?? defaultOptions2.locale?.options?.weekStartsOn ?? 0;
+    const _date = toDate(date);
+    const day = _date.getDay();
+    const diff = (day < weekStartsOn ? 7 : 0) + day - weekStartsOn;
+    _date.setDate(_date.getDate() - diff);
+    _date.setHours(0, 0, 0, 0);
+    return _date;
+  }
+
   // node_modules/date-fns/startOfDay.mjs
   function startOfDay(date) {
     const _date = toDate(date);
@@ -1886,15 +2022,104 @@ var NutriScoreDB = (() => {
     return _date;
   }
 
+  // node_modules/date-fns/addWeeks.mjs
+  function addWeeks(date, amount) {
+    const days = amount * 7;
+    return addDays(date, days);
+  }
+
+  // node_modules/date-fns/startOfMonth.mjs
+  function startOfMonth(date) {
+    const _date = toDate(date);
+    _date.setDate(1);
+    _date.setHours(0, 0, 0, 0);
+    return _date;
+  }
+
+  // node_modules/date-fns/subDays.mjs
+  function subDays(date, amount) {
+    return addDays(date, -amount);
+  }
+
   // node_modules/date-fns/subMonths.mjs
   function subMonths(date, amount) {
     return addMonths(date, -amount);
+  }
+
+  // node_modules/date-fns/subWeeks.mjs
+  function subWeeks(date, amount) {
+    return addWeeks(date, -amount);
   }
 
   // src/ui/src/app/lib/timeframes.ts
   var RETENTION_MONTHS = 3;
   function retentionCutoff(now = /* @__PURE__ */ new Date()) {
     return subMonths(startOfDay(now), RETENTION_MONTHS).getTime();
+  }
+  function getTimeframe(key, nowMs = Date.now()) {
+    const now = new Date(nowMs);
+    switch (key) {
+      case "today": {
+        const start = startOfDay(now).getTime();
+        const prevStart = subDays(start, 1).getTime();
+        const elapsed = nowMs - start;
+        return {
+          key,
+          label: "Today",
+          start,
+          end: nowMs,
+          bucket: "hour",
+          previous: {
+            start: prevStart,
+            end: prevStart + elapsed
+          }
+        };
+      }
+      case "week": {
+        const start = startOfWeek(now, { weekStartsOn: 1 }).getTime();
+        const prevStart = subWeeks(start, 1).getTime();
+        const elapsed = nowMs - start;
+        return {
+          key,
+          label: "This Week",
+          start,
+          end: nowMs,
+          bucket: "day",
+          previous: {
+            start: prevStart,
+            end: prevStart + elapsed
+          }
+        };
+      }
+      case "month": {
+        const start = startOfMonth(now).getTime();
+        const prevStart = subMonths(start, 1).getTime();
+        const elapsed = nowMs - start;
+        return {
+          key,
+          label: "This Month",
+          start,
+          end: nowMs,
+          bucket: "day",
+          previous: {
+            start: prevStart,
+            end: Math.min(prevStart + elapsed, start - 1)
+          }
+        };
+      }
+      case "3months": {
+        const start = retentionCutoff(now);
+        return {
+          key,
+          label: "Past 3 Months",
+          start,
+          end: nowMs,
+          bucket: "week",
+          previous: null
+          // Older data does not exist under 3-month retention policy
+        };
+      }
+    }
   }
 
   // src/ui/src/app/lib/db/cart.ts
@@ -2148,6 +2373,12 @@ var NutriScoreDB = (() => {
     const all = await db.getAllFromIndex("shopping_ledger", "by-addedAt");
     return all.map(normalizeLedgerRow).reverse();
   }
+  async function getEntriesInRange(start, end) {
+    const db = await getDB();
+    const range = typeof IDBKeyRange !== "undefined" ? IDBKeyRange.bound(start, end) : { lower: start, upper: end, lowerOpen: false, upperOpen: false };
+    const rows = await db.getAllFromIndex("shopping_ledger", "by-addedAt", range);
+    return rows.map(normalizeLedgerRow).reverse();
+  }
   async function getAllLedgerRows() {
     const db = await getDB();
     const all = await db.getAllFromIndex("shopping_ledger", "by-addedAt");
@@ -2381,47 +2612,22 @@ var NutriScoreDB = (() => {
   }
 
   // src/ui/src/app/lib/db/analytics.ts
+  var VALID_TIMEFRAMES = /* @__PURE__ */ new Set(["today", "week", "month", "3months"]);
   function resolveTimeframe(timeframeKey, now = Date.now()) {
-    const start = new Date(now);
-    let bucketUnit = "day";
-    let bucketCount;
-    const tickLabelFormat = "short";
-    if (timeframeKey === "today") {
-      start.setHours(0, 0, 0, 0);
-      bucketUnit = "hour";
-      bucketCount = 24;
-    } else if (timeframeKey === "week") {
-      start.setDate(start.getDate() - 7);
-      bucketUnit = "day";
-      bucketCount = 7;
-    } else if (timeframeKey === "month") {
-      start.setMonth(start.getMonth() - 1);
-      bucketUnit = "day";
-      bucketCount = 30;
-    } else if (timeframeKey === "3months") {
-      start.setMonth(start.getMonth() - 3);
-      start.setHours(0, 0, 0, 0);
-      bucketUnit = "week";
-      bucketCount = 12;
-    } else {
-      start.setMonth(start.getMonth() - 3);
-      start.setHours(0, 0, 0, 0);
-      bucketUnit = "week";
-      bucketCount = 12;
-    }
+    const normalized = VALID_TIMEFRAMES.has(timeframeKey) ? timeframeKey : "3months";
+    const tf = getTimeframe(normalized, now);
     const tickLabelFn = (ts) => {
       const d = new Date(ts);
-      if (bucketUnit === "hour") return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      if (bucketUnit === "day") return d.toLocaleDateString([], { month: "short", day: "numeric" });
-      if (bucketUnit === "month") return d.toLocaleDateString([], { month: "short", year: "2-digit" });
-      return d.toLocaleDateString([], { year: "numeric" });
+      if (tf.bucket === "hour") {
+        return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      }
+      return d.toLocaleDateString([], { month: "short", day: "numeric" });
     };
     return {
-      windowStart: start.getTime(),
-      windowEnd: now,
-      bucketUnit,
-      bucketCount,
-      tickLabelFormat,
+      windowStart: tf.start,
+      windowEnd: tf.end,
+      bucketUnit: tf.bucket,
+      tickLabelFormat: "short",
       tickLabelFn
     };
   }
@@ -2433,15 +2639,9 @@ var NutriScoreDB = (() => {
       cursor.setMinutes(0, 0, 0);
     } else if (bucketUnit === "day") {
       cursor.setHours(0, 0, 0, 0);
-    } else if (bucketUnit === "week") {
+    } else {
       cursor.setHours(0, 0, 0, 0);
       cursor.setDate(cursor.getDate() - (cursor.getDay() + 6) % 7);
-    } else if (bucketUnit === "month") {
-      cursor.setDate(1);
-      cursor.setHours(0, 0, 0, 0);
-    } else {
-      cursor.setMonth(Math.floor(cursor.getMonth() / 3) * 3, 1);
-      cursor.setHours(0, 0, 0, 0);
     }
     let safety = 0;
     while (cursor.getTime() <= windowEnd && safety++ < 500) {
@@ -2449,37 +2649,30 @@ var NutriScoreDB = (() => {
       slots.push({ key: `${bucketUnit}-${ts}`, ts, label: tickLabelFn(ts) });
       if (bucketUnit === "hour") cursor.setHours(cursor.getHours() + 1);
       else if (bucketUnit === "day") cursor.setDate(cursor.getDate() + 1);
-      else if (bucketUnit === "week") cursor.setDate(cursor.getDate() + 7);
-      else if (bucketUnit === "month") cursor.setMonth(cursor.getMonth() + 1);
-      else cursor.setMonth(cursor.getMonth() + 3);
+      else cursor.setDate(cursor.getDate() + 7);
     }
     return slots;
   }
   function entryBucketKey(ts, bu) {
     const d = new Date(ts);
     if (bu === "hour") {
-      const s = new Date(d);
-      s.setMinutes(0, 0, 0);
-      return `hour-${s.getTime()}`;
+      const s2 = new Date(d);
+      s2.setMinutes(0, 0, 0);
+      return `hour-${s2.getTime()}`;
     }
     if (bu === "day") {
-      const s = new Date(d);
-      s.setHours(0, 0, 0, 0);
-      return `day-${s.getTime()}`;
+      const s2 = new Date(d);
+      s2.setHours(0, 0, 0, 0);
+      return `day-${s2.getTime()}`;
     }
-    if (bu === "week") {
-      const s = new Date(d);
-      s.setHours(0, 0, 0, 0);
-      s.setDate(s.getDate() - (s.getDay() + 6) % 7);
-      return `week-${s.getTime()}`;
-    }
-    if (bu === "month")
-      return `month-${new Date(d.getFullYear(), d.getMonth(), 1).getTime()}`;
-    return `quarter-${new Date(d.getFullYear(), Math.floor(d.getMonth() / 3) * 3, 1).getTime()}`;
+    const s = new Date(d);
+    s.setHours(0, 0, 0, 0);
+    s.setDate(s.getDate() - (s.getDay() + 6) % 7);
+    return `week-${s.getTime()}`;
   }
   var GRADE_ORDER = ["A", "B", "C", "D", "E"];
   function computeAverageGrade(counts) {
-    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+    const total = GRADE_ORDER.reduce((sum, g) => sum + (counts[g] || 0), 0);
     if (total === 0) return null;
     const gradeValue = { A: 1, B: 2, C: 3, D: 4, E: 5 };
     const weighted = GRADE_ORDER.reduce((sum, g) => sum + gradeValue[g] * (counts[g] || 0), 0);
@@ -2488,8 +2681,10 @@ var NutriScoreDB = (() => {
   }
   function recordBasketQuality(e, counts, gradePts, state) {
     const g = e.gradeSnapshot || e.grade;
-    counts[g] = (counts[g] || 0) + 1;
-    state.ptsSum += gradePts[g] || 0;
+    if (g && g !== "UNKNOWN") {
+      counts[g] = (counts[g] || 0) + 1;
+      state.ptsSum += gradePts[g] || 0;
+    }
   }
   function recordCategorySpend(e, categoryMap) {
     const rowPrice = e.priceSnapshot ?? 0;
@@ -2500,13 +2695,38 @@ var NutriScoreDB = (() => {
       m.n += 1;
     }
   }
-  function tallyDiseaseRiskCounters(riskFlags, risk) {
-    if (!riskFlags) return;
-    if (riskFlags.diabetes) risk.diabetes++;
-    if (riskFlags.hypertension) risk.hypertension++;
-    if (riskFlags.renal) risk.kidney++;
-    if (riskFlags.obesity) risk.obesity++;
-    if (riskFlags.cvd) risk.cvd++;
+  function tallyDiseaseRiskCounters(riskFlags, sugar, sodium, satFat, risk) {
+    let itemFlagged = false;
+    if (riskFlags) {
+      if (riskFlags.diabetes) {
+        risk.diabetes++;
+        itemFlagged = true;
+      }
+      if (riskFlags.hypertension) {
+        risk.hypertension++;
+        itemFlagged = true;
+      }
+      if (riskFlags.renal) {
+        risk.kidney++;
+        itemFlagged = true;
+      }
+      if (riskFlags.obesity) {
+        risk.obesity++;
+        itemFlagged = true;
+      }
+      if (riskFlags.cvd) {
+        risk.cvd++;
+        itemFlagged = true;
+      }
+    }
+    if (!itemFlagged) {
+      if (sodium !== null && sodium > 600 || sugar !== null && sugar > 10 || satFat !== null && satFat > 5) {
+        itemFlagged = true;
+      }
+    }
+    if (itemFlagged) {
+      risk.flaggedItems++;
+    }
   }
   function recordNutrientTrendBucket(e, sugar, sodium, satFat, acc, tf, state) {
     const hasAny = sugar !== null || sodium !== null || satFat !== null;
@@ -2537,7 +2757,7 @@ var NutriScoreDB = (() => {
     const sugar = e.nutritionSnapshot?.sugarsG ?? e.sugarsG ?? null;
     const sodium = e.nutritionSnapshot?.sodiumMg ?? e.sodiumMg ?? null;
     const satFat = e.nutritionSnapshot?.satFatG ?? e.satFatG ?? null;
-    tallyDiseaseRiskCounters(e.riskFlags, risk);
+    tallyDiseaseRiskCounters(e.riskFlags, sugar, sodium, satFat, risk);
     recordNutrientTrendBucket(e, sugar, sodium, satFat, acc, tf, countState);
   }
   function calculateAnalytics(filteredLedger, totalStoredCount, tf) {
@@ -2545,10 +2765,19 @@ var NutriScoreDB = (() => {
     const ptsState = { ptsSum: 0 };
     const gradePts = { A: 1, B: 3, C: 7, D: 12, E: 20 };
     const categoryMap = {};
-    const risk = { diabetes: 0, hypertension: 0, kidney: 0, obesity: 0, cvd: 0 };
+    const risk = {
+      diabetes: 0,
+      hypertension: 0,
+      kidney: 0,
+      obesity: 0,
+      cvd: 0,
+      flaggedItems: 0
+    };
     const slots = generateBucketSlots(tf);
     const acc = {};
-    for (const s of slots) acc[s.key] = { sodium: 0, nSodium: 0, sugar: 0, nSugar: 0, satFat: 0, nSatFat: 0, n: 0 };
+    for (const s of slots) {
+      acc[s.key] = { sodium: 0, nSodium: 0, sugar: 0, nSugar: 0, satFat: 0, nSatFat: 0, n: 0 };
+    }
     const countState = { validCount: 0, missingCount: 0 };
     for (const e of filteredLedger) {
       accumulateLedgerEntry(e, counts, gradePts, ptsState, categoryMap, risk, acc, tf, countState);
@@ -2560,17 +2789,20 @@ var NutriScoreDB = (() => {
     })).sort((a, b) => b.avgPrice - a.avgPrice).slice(0, 6);
     const trendData = slots.map((s) => {
       const b = acc[s.key];
+      const sodiumAvg = b.nSodium > 0 ? Math.round(b.sodium / b.nSodium) : null;
+      const sugarAvg = b.nSugar > 0 ? Math.round(b.sugar / b.nSugar * 10) / 10 : null;
+      const satFatAvg = b.nSatFat > 0 ? Math.round(b.satFat / b.nSatFat * 10) / 10 : null;
       return {
         ts: s.ts,
         label: s.label,
         id: s.key,
-        sodiumMg: b.nSodium > 0 ? Math.round(b.sodium / b.nSodium) : null,
-        sugarsG: b.nSugar > 0 ? Math.round(b.sugar / b.nSugar * 10) / 10 : null,
-        satFatG: b.nSatFat > 0 ? Math.round(b.satFat / b.nSatFat * 10) / 10 : null,
+        sodiumMg: sodiumAvg,
+        sugarsG: sugarAvg,
+        satFatG: satFatAvg,
         hasData: b.n > 0,
-        sodium: b.nSodium > 0 ? Math.round(b.sodium / b.nSodium) : 0,
-        sugar: b.nSugar > 0 ? Math.round(b.sugar / b.nSugar * 10) / 10 : 0,
-        satFat: b.nSatFat > 0 ? Math.round(b.satFat / b.nSatFat * 10) / 10 : 0
+        sodium: sodiumAvg,
+        sugar: sugarAvg,
+        satFat: satFatAvg
       };
     });
     return {
@@ -2595,7 +2827,8 @@ var NutriScoreDB = (() => {
         hypertension: risk.hypertension,
         kidney: risk.kidney,
         obesity: risk.obesity,
-        cvd: risk.cvd
+        cvd: risk.cvd,
+        flaggedItems: risk.flaggedItems
       }
     };
   }
@@ -2710,15 +2943,22 @@ var NutriScoreDB = (() => {
     return 1;
   }
   async function enqueueTelemetryEvent(options) {
-    if (!options.consentRef || !options.consentRef.trim()) {
+    if (options.consentActive === false || !options.consentRef || !options.consentRef.trim()) {
       telemetryDroppedCount++;
-      console.warn("[Telemetry] Event dropped: missing mandatory consent_ref receipt");
+      console.warn("[Telemetry] Event dropped: missing or inactive consent_ref receipt");
       return null;
     }
     if (!options.shopperRef || !options.shopperRef.trim()) {
       telemetryDroppedCount++;
       console.warn("[Telemetry] Event dropped: missing shopper_ref alias");
       return null;
+    }
+    if (typeof chrome !== "undefined" && chrome.storage?.local) {
+      const c2State = await chrome.storage.local.get("telemetry_consent_c2_active").catch(() => null);
+      if (c2State && c2State.telemetry_consent_c2_active === false) {
+        await purgeTelemetryQueue();
+        return null;
+      }
     }
     const now = Date.now();
     if (now - rateWindowStart < 1e3) {
@@ -2746,6 +2986,9 @@ var NutriScoreDB = (() => {
     }
     const eventId = generateUlid(now);
     const clientSeq = await getNextClientSeq();
+    const sig = typeof globalThis.NutriSecureTokenStore?.signTelemetryPayload === "function" ? await globalThis.NutriSecureTokenStore.signTelemetryPayload(
+      `${eventId}|${clientSeq}|${options.type}|${options.shopperRef}|${options.consentRef}`
+    ).catch(() => void 0) : void 0;
     const record = {
       schema: "nutriscore.telemetry/1.1",
       event_id: eventId,
@@ -2763,6 +3006,7 @@ var NutriScoreDB = (() => {
         ext: options.extVersion || "1.1.0"
       },
       payload: options.payload,
+      ...sig ? { sig } : {},
       status: "pending",
       attempts: 0,
       createdAt: now

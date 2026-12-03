@@ -3,6 +3,7 @@ import pluginJs from '@eslint/js'
 import tseslint from 'typescript-eslint'
 import pluginReactHooks from 'eslint-plugin-react-hooks'
 import pluginSecurity from 'eslint-plugin-security'
+import pluginJsxA11y from 'eslint-plugin-jsx-a11y'
 
 export default [
   {
@@ -110,8 +111,11 @@ export default [
     files: ['src/ui/src/**/*.{ts,tsx}', 'scripts/**/*.ts'],
     plugins: {
       'react-hooks': pluginReactHooks,
+      'jsx-a11y': pluginJsxA11y,
     },
     rules: {
+      ...pluginJsxA11y.flatConfigs.recommended.rules,
+      'jsx-a11y/label-has-associated-control': ['error', { assert: 'either' }],
       'react-hooks/rules-of-hooks': 'error',
       'react-hooks/exhaustive-deps': 'warn',
       '@typescript-eslint/no-explicit-any': 'warn',

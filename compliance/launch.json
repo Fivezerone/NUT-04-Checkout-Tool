@@ -16,5 +16,71 @@
   "compliance_officer": {
     "role": "Data Protection Officer",
     "contact": "dpo@nutriscore.test"
+  },
+  "governance_gates": {
+    "oq_003_hosting_hsm": {
+      "spec_decision": 1,
+      "owner": "CTO",
+      "needed_by": "P0_key_ceremony",
+      "status": "RESOLVED",
+      "resolution": "Kenya-hosted PostgreSQL 16 + Vault Transit / SoftHSMv2 (dev) & Kenya HSM PKCS#11 (prod); zero foreign egress."
+    },
+    "oq_004_controller_processor_contracts": {
+      "spec_decision": 2,
+      "owner": "General Counsel",
+      "needed_by": "first_customer_contract",
+      "status": "PENDING_COUNSEL_REVIEW",
+      "blocking": ["P1_production_cutover"]
+    },
+    "oq_005_expert_determination_firm": {
+      "spec_decision": 3,
+      "owner": "Privacy Lead",
+      "needed_by": "first_insurer_t4_release",
+      "status": "PENDING_STATISTICIAN_ENGAGEMENT",
+      "blocking": ["P4_insurer_enclave_release"]
+    },
+    "oq_006_guideline_library_v1_signoff": {
+      "spec_decision": 4,
+      "owner": "Clinical Lead",
+      "needed_by": "P1_exit",
+      "status": "PENDING_CLINICAL_SIGNOFF",
+      "blocking": ["P1_exit", "P3_pilot"]
+    },
+    "oq_007_default_block_mode": {
+      "spec_decision": 5,
+      "owner": "Clinical Lead & Product",
+      "needed_by": "P1_exit",
+      "status": "RESOLVED",
+      "resolution": "confirm_and_override default (hard block reserved strictly for declared allergens)"
+    },
+    "oq_008_retailer_sdk_vs_adapter": {
+      "spec_decision": 6,
+      "owner": "CTO & VP BD",
+      "needed_by": "pilot_partner_signature",
+      "status": "PENDING_PARTNER_ALIGNMENT",
+      "blocking": ["P3_pilot_partner_launch"]
+    },
+    "oq_009_us_hipaa_tenant_2027": {
+      "spec_decision": 7,
+      "owner": "CEO",
+      "needed_by": "2027-Q1",
+      "status": "PENDING_EXECUTIVE_DECISION",
+      "blocking": ["US_tenant_provisioning"]
+    },
+    "oq_010_quasi_identifiers_risk_threshold": {
+      "spec_decision": 8,
+      "owner": "Privacy Lead & Statistician",
+      "needed_by": "first_insurer_t4_release",
+      "status": "PENDING_EXPERT_DETERMINATION",
+      "target_max_risk": 0.09,
+      "quasi_identifiers": [
+        "age_band",
+        "sex",
+        "county",
+        "cohort",
+        "enrolment_month"
+      ],
+      "blocking": ["P4_insurer_enclave_release", "T-09"]
+    }
   }
 }

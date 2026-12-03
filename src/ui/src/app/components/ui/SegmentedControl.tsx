@@ -1,4 +1,4 @@
-import * as React from 'react'
+import * as React from 'preact/compat';
 
 export interface SegmentOption<T extends string = string> {
   value: T
@@ -43,7 +43,7 @@ export function SegmentedControl<T extends string = string>({
             } ${
               isSelected
                 ? 'bg-surface text-strong shadow-xs font-semibold'
-                : 'text-muted hover:text-foreground'
+                : 'text-muted-foreground hover:text-foreground'
             }`}
           >
             {opt.icon && <span className="w-3.5 h-3.5 shrink-0">{opt.icon}</span>}

@@ -1,89 +1,79 @@
 // src/ui/src/app/components/ui/GradeBadge.tsx
-// Official Nutri-Score Grade A-E Badge Component (§4.3 / §5.3)
+// Nutri-Score Grade A-E Badge Component (§4.3 / §5.3 / Decision §5.7 #3)
+// Consumes SVG graphic pack from src/shared/assets/nutriscore and CSS variables (zero hex literals).
 
-import React from 'react';
+import type { FunctionComponent } from 'preact';
+import { Info } from 'lucide-react';
+import {
+  NUTRISCORE_GRADE_META,
+  type OfficialNutriGrade,
+} from '../../../../../shared/assets/nutriscore';
+import type { ScoringStatus } from '../../lib/nutriscore';
 
 export type NutriGrade = 'a' | 'b' | 'c' | 'd' | 'e' | 'A' | 'B' | 'C' | 'D' | 'E';
 
 interface GradeBadgeProps {
-  grade: NutriGrade | null | undefined;
+  grade: NutriGrade | 'UNKNOWN' | null | undefined;
+  scoringStatus?: ScoringStatus;
   size?: 'sm' | 'md' | 'lg';
   showScale?: boolean;
+  showGraphic?: boolean;
   className?: string;
 }
 
-const GRADE_DATA: Record<
-  string,
-  { label: string; bg: string; text: string; description: string }
-> = {
-  A: {
-    label: 'A',
-    bg: '#038141',
-    text: '#ffffff',
-    description: 'Very Good nutritional quality',
-  },
-  B: {
-    label: 'B',
-    bg: '#85bb2f',
-    text: '#14320a',
-    description: 'Good nutritional quality',
-  },
-  C: {
-    label: 'C',
-    bg: '#fecb02',
-    text: '#3a2e00',
-    description: 'Average nutritional quality',
-  },
-  D: {
-    label: 'D',
-    bg: '#ee8100',
-    text: '#331c00',
-    description: 'Poor nutritional quality',
-  },
-  E: {
-    label: 'E',
-    bg: '#d1320a',
-    text: '#ffffff',
-    description: 'Unfavourable nutritional quality',
-  },
-};
+const ALL_GRADES: OfficialNutriGrade[] = ['A', 'B', 'C', 'D', 'E'];
 
-const ALL_GRADES = ['A', 'B', 'C', 'D', 'E'];
-
-export const GradeBadge: React.FC<GradeBadgeProps> = ({
+export const GradeBadge: FunctionComponent<GradeBadgeProps> = ({
   grade,
+  scoringStatus,
   size = 'md',
   showScale = false,
+  showGraphic = false,
   className = '',
 }) => {
-  const normGrade = grade ? grade.toUpperCase() : null;
-  const gradeInfo = normGrade ? GRADE_DATA[normGrade] : null;
+  const normalized =
+    grade && typeof grade === 'string' && grade.toUpperCase() !== 'UNKNOWN'
+      ? (grade.toUpperCase() as OfficialNutriGrade)
+      : null;
+  const gradeInfo =
+    normalized && normalized in NUTRISCORE_GRADE_META && scoringStatus !== 'insufficient_data' && scoringStatus !== 'not_attempted'
+      ? NUTRISCORE_GRADE_META[normalized]
+      : null;
 
   const sizeClasses = {
-    sm: 'text-xs px-2 py-0.5 min-w-[24px]',
-    md: 'text-sm px-2.5 py-1 min-w-[32px]',
-    lg: 'text-lg px-3.5 py-1.5 min-w-[42px] font-bold',
+    sm: 'text-xs px-2 py-0.5 min-w-[24px] min-h-[24px]',
+    md: 'text-sm px-2.5 py-1 min-w-[32px] min-h-[28px]',
+    lg: 'text-lg px-3.5 py-1.5 min-w-[42px] min-h-[36px] font-bold',
   }[size];
+
+  if (showGraphic && normalized && gradeInfo) {
+    return (
+      <span
+        className={`inline-flex items-center [&>svg]:h-9 [&>svg]:w-auto ${className}`}
+        dangerouslySetInnerHTML={{ __html: gradeInfo.svg }}
+      />
+    );
+  }
 
   if (showScale) {
     return (
       <div
         className={`inline-flex items-center gap-1 p-1 bg-surface rounded-md border border-border-subtle shadow-sm ${className}`}
         role="group"
-        aria-label={`Nutri-Score Scale, current grade ${normGrade || 'Unscored'}`}
+        aria-label={`Nutri-Score Scale, current grade ${normalized || 'Unscored'}`}
       >
         {ALL_GRADES.map((g) => {
-          const isActive = g === normGrade;
-          const info = GRADE_DATA[g];
+          const isActive = g === normalized;
+          const info = NUTRISCORE_GRADE_META[g];
           return (
             <span
               key={g}
               style={{
-                backgroundColor: isActive ? info.bg : '#e2e8f0',
-                color: isActive ? info.text : '#64748b',
+                backgroundColor: isActive ? info.bgVar : 'var(--sem-surface-muted)',
+                color: isActive ? info.onVar : 'var(--sem-muted-foreground)',
               }}
               className={`inline-flex items-center justify-center font-bold rounded transition-transform ${
-                isActive ? 'scale-110 shadow-sm z-10 px-2.5 py-1 text-sm' : 'px-1.5 py-0.5 text-xs opacity-75'
+                isActive ? 'scale-110 shadow-sm z-10 px-2.5 py-1 text-sm' : 'px-1.5 py-0.5 text-xs opacity-80'
               }`}
               aria-current={isActive ? 'true' : undefined}
             >
@@ -96,9 +86,21 @@ export const GradeBadge: React.FC<GradeBadgeProps> = ({
   }
 
   if (!gradeInfo) {
+    if (scoringStatus === 'insufficient_data') {
+      return (
+        <span
+          className={`inline-flex items-center justify-center gap-1 font-semibold rounded bg-surface text-strong border border-border-control ${sizeClasses} ${className}`}
+          aria-label="Limited nutritional info"
+        >
+          <Info className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span>Limited Info</span>
+        </span>
+      );
+    }
+
     return (
       <span
-        className={`inline-flex items-center justify-center font-semibold rounded bg-muted text-muted-foreground border border-border-subtle ${sizeClasses} ${className}`}
+        className={`inline-flex items-center justify-center font-semibold rounded bg-surface-muted text-muted-foreground border border-border-subtle ${sizeClasses} ${className}`}
         aria-label="Product Unscored"
       >
         —
@@ -108,13 +110,12 @@ export const GradeBadge: React.FC<GradeBadgeProps> = ({
 
   return (
     <span
-      style={{ backgroundColor: gradeInfo.bg, color: gradeInfo.text }}
+      style={{ backgroundColor: gradeInfo.bgVar, color: gradeInfo.onVar }}
       className={`inline-flex items-center justify-center font-bold rounded shadow-sm ${sizeClasses} ${className}`}
-      aria-label={`Nutri-Score Grade ${normGrade}: ${gradeInfo.description}`}
-      title={`Nutri-Score ${normGrade} — ${gradeInfo.description}`}
+      aria-label={`Nutri-Score Grade ${normalized}: ${gradeInfo.description}`}
+      title={`Nutri-Score ${normalized} — ${gradeInfo.description}`}
     >
-      {normGrade}
+      {normalized}
     </span>
   );
 };
-

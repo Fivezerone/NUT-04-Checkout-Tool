@@ -48,9 +48,12 @@ export function evaluateReleaseGate(config, options = {}) {
     }
   }
 
-  // 1. Check DPIA document existence
+  // 1. Check DPIA document existence (handles case-sensitive Linux checkouts where Docs/ is capitalized)
   const dpiaDocRelative = config.dpia?.document || 'docs/compliance/dpia/DPIA-draft.md'
-  const dpiaDocPath = resolve(root, dpiaDocRelative)
+  let dpiaDocPath = resolve(root, dpiaDocRelative)
+  if (!existsSync(dpiaDocPath) && dpiaDocRelative.startsWith('docs/')) {
+    dpiaDocPath = resolve(root, `Docs/${dpiaDocRelative.slice(5)}`)
+  }
   const dpiaExists = options.checkDpiaFile === false ? true : existsSync(dpiaDocPath)
 
   if (!dpiaExists) {
@@ -176,6 +179,20 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   console.log('='.repeat(70))
 
   const result = checkReleaseGate()
+  // Also enforce official Nutri-Score SVG registration status (§5.7 #3)
+  const nutriManifestPath = resolve(ROOT, 'src/shared/assets/nutriscore/manifest.json')
+  if (!existsSync(nutriManifestPath)) {
+    result.errors.push('Missing Nutri-Score graphic asset pack manifest')
+    result.passed = false
+  } else {
+    const nm = JSON.parse(readFileSync(nutriManifestPath, 'utf8'))
+    if (nm.registrationStatus !== 'registered') {
+      result.errors.push(
+        `Nutri-Score SVG pack registrationStatus="${nm.registrationStatus}" (must be "registered" for release per §5.7 #3)`,
+      )
+      result.passed = false
+    }
+  }
 
   console.log(
     `DPIA File Present:       ${result.details.dpiaExists ? 'PASS' : 'FAIL'} (${result.details.dpiaFile})`,

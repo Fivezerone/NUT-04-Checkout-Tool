@@ -19,23 +19,26 @@ NUT-04 | JHUB Africa AfyaVentures | June 2026
 | Primary Source of Truth | NutriScore\_Requirements\_v2\_Evidence\_Linked (NUT-04, June 2026) |
 | Student Lead | Kibet -- B.Sc. Electronic & Computer Engineering, JKUAT, Year 3 |
 | Programme | JHUB Africa AfyaVentures 2026 |
-| Document Status | Approved -- Architecture Baseline v1.0 (historical design intent — see reconciliation note below) |
+| Document Status | Approved -- Historical Architecture Baseline v1.0 (with authoritative November 2026 production reconciliation) |
 
-# **Current Implementation Status (reconciliation note, added August 2026)**
+# **Current Implementation Status (Authoritative Reconciliation, November 2026)**
 
-This document is the **original architecture baseline**, written in June 2026 before implementation began. Read it as a record of design intent, not as a description of the shipped extension. `02_System_Architecture_NUT-04.md` (v1.1) is the current, authoritative reconciliation of spec vs. shipped code; where the two disagree, that document and the running source in `github.com/Fivezerone/NUTRISCORE` govern. The load-bearing divergences, confirmed by direct inspection of `src/extension`:
+This document serves as the **historical architectural baseline**, originally drafted in June 2026 and reconciled in August 2026. For the current, binding production architecture, refer to `02_System_Architecture_NUT-04.md` (v2.0), `Docs/README.md`, and `android/MOBILE_ARCHITECTURE_PLAN.md`.
 
-| Baseline design (this document) | Current shipped reality |
-| --- | --- |
-| `OpenFoodFactsAPI` is the primary nutrition source; `KenyanFallbackDatabase` is the fallback | No live network call exists anywhere in `background.js`. Every lookup resolves against the bundled canonical datasets (`naivas_final.json`, `carrefour_final.json`) via `NutriScoreDB.resolveProductMatch()`. `KenyanFallbackDatabase` / `fallback-db.json` was never built — superseded by the layered, provenance-carrying dataset design in Requirements Spec §10.5 |
-| `IndexedDBCache` stores exactly 7 `NutritionalProfile` fields (DATA-001), 7-day TTL | The shipped schema is a nested, multi-field `CanonicalGroceryProduct` record (Identity/Classification/Packaging/Nutrition/NutritionProvenance/Validation/Price), not a flat 7-field cache. IndexedDB is at schema **v8** with 8 object stores; cached results persist until explicitly purged, not on a 7-day TTL |
-| `UIWidget` is built in Preact (`widget.tsx`) | Popup and dashboard are Vite + **React** (`popup.tsx`, `dashboard.tsx`); the badge/flyout itself is vanilla JS (`adapters/shared-ui.js`), not Preact — an unreconciled conflict with NFR-004 |
-| Message contract: `SCORE_REQUEST` / `SCORE_RESPONSE` / `ALTERNATIVES_REQUEST` / `ALTERNATIVES_RESPONSE` | The real `chrome.runtime` action names are `CHECK_PRODUCT_SCORE`, `LOG_CART_ADD`, `SYNC_CART_STATE`, `REMOVE_CART_ITEM`, `CART_CLEARED`, `ORDER_PLACED` — none of this baseline's message names exist in the shipped source |
-| `AlternativesEngine` invoked only for D/E-scored products, returns ranked alternatives | Now functional end-to-end and matches this baseline's ranking intent (grade → category → price), but runs for **any** non-excluded product, not only D/E grades. `NutriScoreDB.getAllProducts()` exists and supplies real candidates; price-proximity uses a live scan-time cache, not a static field |
-| Firebase/Firestore is not part of this baseline at all | An optional Firebase/Firestore sync layer was added after this baseline, then **fully removed**. No trace remains except a dead `firebase-sync.js` reference in `build.cjs` |
-| — (not present in this baseline) | `adapters/grade-colors.js` — a small shared grade→colour/label module added later, loaded ahead of `shared-ui.js` in both retailer content-script bundles |
+Below is the verified reconciliation table tracing the original baseline design intent to the current production platform:
 
-The Mermaid diagram in §9 has been redrawn to show the **current shipped architecture**. The PlantUML source in §8 and the component/interface tables in §3–§7 are left as **historical baseline documentation** of original design intent and are not updated line-by-line here — cross-reference the table above and the System Architecture document for current status on any specific component.
+| Original Baseline Intent (June 2026) | Intermediate Prototype (August 2026) | Verified Current Production Platform (November 2026) |
+| :--- | :--- | :--- |
+| **Primary Data Source:** `OpenFoodFactsAPI` with fallback to static Kenyan JSON. | Bundled offline JSON datasets (`naivas_final.json`, `carrefour_final.json`). | **Signed Remote Catalog Sync & Gateway:** PostgreSQL 16 `catalog_products` with signed releases (`catalog_releases`), cached client-side in IndexedDB (`NutriScoreDB`) and mobile SQLite (`NutriScoreDatabase`). |
+| **Backend Integration:** No backend server planned. | Experimental Supabase cloud prototype. | **Sovereign Docker Microservices Mesh:** Supabase completely decommissioned (`ADR-001`). Relational Postgres 16 (`dbmate`), Keycloak 26.2.5 (`/auth/*`), PostgREST 12.2.3 (`/api/*`), Node.js API (`services/api/`, `/v1/*`), and Caddy 2.9.1 reverse proxy. |
+| **Client Platform:** Chrome Browser Extension only. | Chrome Extension MV3 only. | **Multi-Platform Ecosystem:** Chrome MV3 Extension (`src/extension/`), Clinic Admin Dashboard (`src/ui/src/cad/`), and Standalone Native Android Companion (`android/`, Kotlin + Compose + Room ORM + CameraX). |
+| **Clinical Prescriptions:** Not in scope. | Basic hardcoded disease thresholds. | **Dietary Profile Tokens (DPT):** Cryptographic Ed25519-signed tokens with mathematical step-up banding (`BANDS`), allowlisted dimensionless limits, and **zero medical condition strings** (`ADR-010`). |
+| **Audit & Governance:** No audit ledger planned. | Basic application error logging. | **Immutable WORM Audit Ledger:** Tamper-evident ledger in `audit.audit_entry` enforcing SHA-256 hash chaining and `NOLOGIN NOBYPASSRLS` service roles (`ADR-012`). |
+| **Data Retention:** Indefinite client storage. | Ad-hoc clearing on schema changes. | **Strict Dual-Tier Retention (ADR-005):** 90-day device storage ceiling enforced daily via alarms/WorkManager; 20-year sovereign clinical data retention. |
+| **UI Framework:** Preact widget (`widget.tsx`). | React SPA via Vite. | **Preact 10 + Tailwind CSS v4:** Eager gzip budget compliant (Popup 37.26KB, Sidepanel 34.27KB, Dashboard 69.37KB, CAD 82.09KB). W3C DTCG design tokens (`tokens.theme.css`). |
+| **Test Coverage:** No tests written. | No tests written. | **1,223 Vitest Tests across 66 Suites:** 100% pass rate; 0 TypeScript errors (`tsc --noEmit`), 0 ESLint errors; 15 CI quality gates (`bin/nut.ps1 ci`). |
+
+The Mermaid diagrams and PlantUML models below reflect historical baseline intent. Consult `02_System_Architecture_NUT-04.md` (v2.0) for living C4 diagrams.
 
 # **1. Purpose and Scope**
 

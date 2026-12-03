@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env node
+#!/usr/bin/env node
 /** Prevent security regressions that the CAD blueprint explicitly bans. */
 
 import { execFileSync } from 'node:child_process'

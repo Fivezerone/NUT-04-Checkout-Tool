@@ -1,4 +1,4 @@
-import * as React from 'react'
+import * as React from 'preact/compat';
 
 export interface InputProps extends React.InputHTMLAttributes<HTMLInputElement> {
   label?: string
@@ -26,7 +26,7 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>(
           disabled={disabled}
           aria-invalid={!!error}
           aria-describedby={error ? errorId : helperText ? helperId : undefined}
-          className={`h-10 px-3 py-2 bg-surface text-foreground placeholder:text-muted text-[12px] rounded-xl border ${
+          className={`h-10 px-3 py-2 bg-surface text-foreground placeholder:text-muted-foreground text-[12px] rounded-xl border ${
             error ? 'border-status-critical focus-visible:ring-status-critical' : 'border-border-control focus-visible:ring-focus'
           } outline-none focus-visible:ring-2 disabled:opacity-50 disabled:bg-surface-raised transition-colors ${className}`.trim()}
           {...props}
@@ -37,7 +37,7 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>(
           </p>
         )}
         {!error && helperText && (
-          <p id={helperId} className="text-[12px] text-muted">
+          <p id={helperId} className="text-[12px] text-muted-foreground">
             {helperText}
           </p>
         )}

@@ -63,7 +63,7 @@ import {
 } from '../../cad/flags'
 import { verifyAuditHashChain, type AuditVerificationStatus } from '../../cad/views/AuditLogView'
 import type { AuditLogEntry } from '../../cad/types'
-import { supabase } from '../../services/storage'
+import { apiClient } from '../../services/storage'
 
 describe('WP-09: CAD Interim Fixes (F-01, F-03, F-05, ns.cad.strict_states)', () => {
   beforeEach(() => {
@@ -193,7 +193,7 @@ describe('WP-09: CAD Interim Fixes (F-01, F-03, F-05, ns.cad.strict_states)', ()
       globalThis.fetch = fakeFetch as any
 
       try {
-        const query = (supabase as any).from('patient_targets')
+        const query = apiClient.from('patient_targets')
         const res = await query.select('*').eq('tenant_id', 'test-tenant')
         expect(res.data).toBeDefined()
         expect(capturedHeaders['Authorization']).toBe('Bearer test-cad-bearer-jwt-12345')
@@ -215,7 +215,7 @@ describe('WP-09: CAD Interim Fixes (F-01, F-03, F-05, ns.cad.strict_states)', ()
       globalThis.fetch = fakeFetch as any
 
       try {
-        const query = (supabase as any).from('clinical_records')
+        const query = apiClient.from('clinical_records')
         const res = await query.select('*').eq('id', 'missing-id').maybeSingle()
 
         // F-03 fix: error must not be null when HTTP 500 occurred!

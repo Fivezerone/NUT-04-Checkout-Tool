@@ -1,4 +1,4 @@
-import * as React from 'react'
+import * as React from 'preact/compat';
 
 export interface IconButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   'aria-label': string
@@ -18,7 +18,7 @@ export const IconButton = React.forwardRef<HTMLButtonElement, IconButtonProps>(
     }[size]
 
     const variantStyles = {
-      primary: 'bg-brand-mint hover:bg-brand-mint/90 text-brand-navy font-semibold shadow-xs',
+      primary: 'bg-brand hover:bg-brand-hover text-on-brand font-semibold shadow-xs',
       secondary: 'bg-surface hover:bg-surface-raised border border-border-control text-strong',
       destructive: 'bg-status-critical/10 text-status-critical hover:bg-status-critical hover:text-white',
       ghost: 'bg-transparent hover:bg-surface-raised text-strong',

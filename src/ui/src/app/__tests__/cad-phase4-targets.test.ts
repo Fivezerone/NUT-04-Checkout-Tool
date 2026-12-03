@@ -151,9 +151,9 @@ describe('CAD Phase 4: Rules Engine, Targets & Signed Bundles (T16 - T25)', () =
       expect(res.provenance).toBe('label_direct')
     })
 
-    it('derives sodium at 400 mg per 1g of salt when sodium is missing', () => {
-      const res = resolveSodium(null, 2.5) // 2.5g salt * 400 = 1000mg sodium
-      expect(res.valueMg).toBe(1000)
+    it('derives sodium at 393.4 mg per 1g of salt when sodium is missing (Spec §2.5)', () => {
+      const res = resolveSodium(null, 2.5) // 2.5g salt * 393.4 = 983.5mg sodium
+      expect(res.valueMg).toBe(983.5)
       expect(res.provenance).toBe('derived')
     })
 

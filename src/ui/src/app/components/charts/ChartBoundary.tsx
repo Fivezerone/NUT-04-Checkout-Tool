@@ -1,4 +1,4 @@
-import React from "react";
+import * as React from 'preact/compat';
 
 interface ChartBoundaryProps {
   label: string;
@@ -30,7 +30,7 @@ export class ChartBoundary extends React.Component<ChartBoundaryProps, ChartBoun
       return (
         <div
           role="alert"
-          className="flex items-center justify-center p-4 text-sm text-muted-foreground rounded-lg border border-muted"
+          className="flex items-center justify-center p-4 text-sm text-muted-foreground rounded-lg border border-border-subtle"
           style={{ minHeight: 80 }}
         >
           Couldn't draw {this.props.label}. Your data is safe — reload to retry.

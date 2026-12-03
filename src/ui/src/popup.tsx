@@ -1,101 +1,89 @@
-import * as React from "react";
-import { createRoot } from "react-dom/client";
-import { useEffect, useState } from "react";
-import { Popup } from "./app/components/Popup";
-import { ThemeProvider } from "./app/context/ThemeContext";
-import type { ChromeExtensionStorage } from "./services/storage";
-import { SESSION_STORAGE_KEY } from "../../shared/session-key.mjs";
-import "./styles/index.css";
+import { render } from 'preact'
+import { useEffect, useState } from 'preact/hooks'
+import { Popup } from './app/components/Popup'
+import { EnvErrorScreen } from './app/components/EnvErrorScreen'
+import { ThemeProvider } from './app/context/ThemeContext'
+import type { ChromeExtensionStorage } from './services/storage'
+import { SESSION_STORAGE_KEY } from '../../shared/session-key.mjs'
+import { validateEnvironment } from './env'
+import './styles/popup.css'
 
-/**
- * User auth state as seen by the popup.
- *
- *  'checking'      – async init not yet complete (render nothing to avoid flash)
- *  'loggedIn'      – valid session + onboarding done → "View Shopping Analytics"
- *  'incomplete'    – valid session + onboarding NOT done → "Finish Sign Up"
- *  'returning'     – no session + onboarding done → "Log In"
- *  'new'           – no session + never onboarded → "Sign Up"
- */
-type PopupAuthState = 'checking' | 'loggedIn' | 'incomplete' | 'returning' | 'new';
+type PopupAuthState = 'checking' | 'loggedIn' | 'incomplete' | 'returning' | 'new'
+
+function deriveRetailerFromHostname(hostname: string): string {
+  const lower = hostname.toLowerCase()
+  if (lower.includes('carrefour')) return 'carrefour'
+  if (lower.includes('naivas')) return 'naivas'
+  if (lower.includes('quickmart')) return 'quickmart'
+  return lower.replace(/^www\./, '')
+}
 
 function PopupRoot() {
-  const [siteActive, setSiteActive] = useState(false);
-  const [siteName, setSiteName] = useState("");
-  const [scoredCount, setScoredCount] = useState(0);
-  const [totalCount, setTotalCount] = useState(0);
-  const [basketGrade, setBasketGrade] = useState<'A' | 'B' | 'C' | 'D' | 'E' | null>(null);
+  const [siteActive, setSiteActive] = useState(false)
+  const [siteName, setSiteName] = useState('')
+  const [retailerCode, setRetailerCode] = useState('')
+  const [scoredCount, setScoredCount] = useState(0)
+  const [totalCount, setTotalCount] = useState(0)
+  const [basketGrade, setBasketGrade] = useState<'A' | 'B' | 'C' | 'D' | 'E' | null>(null)
 
-  const [authState, setAuthState] = useState<PopupAuthState>('checking');
-  const [userData, setUserData] = useState<Partial<ChromeExtensionStorage> | null>(null);
+  const [authState, setAuthState] = useState<PopupAuthState>('checking')
+  const [userData, setUserData] = useState<Partial<ChromeExtensionStorage> | null>(null)
 
-  /** Resolve auth state directly from OIDC local storage without bundling heavy REST client */
   async function resolveAuthState() {
     try {
-      const local = typeof chrome !== "undefined" && chrome.storage?.local
-        ? await (chrome.storage.local.get([
-            SESSION_STORAGE_KEY,
-            'partial_onboarding',
-            'user_preferences',
-            'user_account',
-            'onboarding_completed',
-            'nutri_entitlement',
-            'nutriscore_is_premium'
-          ]) as Promise<Record<string, any>>)
-        : {} as Record<string, any>;
+      const local =
+        typeof chrome !== 'undefined' && chrome.storage?.local
+          ? await (chrome.storage.local.get([
+              SESSION_STORAGE_KEY,
+              'partial_onboarding',
+              'user_preferences',
+              'user_account',
+              'onboarding_completed',
+              'patient_consent_accepted',
+            ]) as Promise<Record<string, unknown>>)
+          : ({} as Record<string, unknown>)
 
-      const session = local[SESSION_STORAGE_KEY] || null;
-      const storageData = {
-        partial_onboarding: local.partial_onboarding,
-        user_preferences: local.user_preferences,
-        user_account: local.user_account
-      };
-
-      let isOnboarded = !!local.onboarding_completed;
-      let isPremium = local.nutriscore_is_premium === true || !!local.nutri_entitlement;
-
-      if (local.nutri_entitlement) {
-        const ent = local.nutri_entitlement;
-        if (ent.tier === 'premium' || ent.tier === 'clinical') {
-          isPremium = true;
-          isOnboarded = true;
-        }
+      const session = local[SESSION_STORAGE_KEY] || null
+      const storageData: Partial<ChromeExtensionStorage> = {
+        partial_onboarding: local.partial_onboarding as Record<string, unknown> | undefined,
+        user_preferences: local.user_preferences as Record<string, unknown> | undefined,
+        user_account: local.user_account as ChromeExtensionStorage['user_account'],
       }
+
+      const isOnboarded = Boolean(local.onboarding_completed || local.patient_consent_accepted)
 
       setUserData({
         ...storageData,
         onboarding_completed: isOnboarded,
-        nutriscore_is_premium: isPremium
-      });
+      })
 
       if (session) {
-        setAuthState(isOnboarded ? 'loggedIn' : 'incomplete');
+        setAuthState(isOnboarded ? 'loggedIn' : 'incomplete')
       } else {
-        setAuthState(isOnboarded ? 'returning' : 'new');
+        setAuthState(isOnboarded ? 'returning' : 'new')
       }
     } catch (e) {
-      console.warn('[popup] resolveAuthState error (showing returning state):', e);
-      setAuthState('returning');
+      console.warn('[popup] resolveAuthState error:', e)
+      setAuthState('returning')
     }
   }
 
   useEffect(() => {
-    resolveAuthState();
+    resolveAuthState()
 
-    // ── Basket grade session sync ─────────────────────────────────────────
-    if (typeof chrome !== "undefined" && chrome.storage?.session) {
+    if (typeof chrome !== 'undefined' && chrome.storage?.session) {
       chrome.storage.session.get(['basket_grade'], (data) => {
-        if (data?.basket_grade) setBasketGrade(data.basket_grade as any);
-      });
+        if (data?.basket_grade) setBasketGrade(data.basket_grade as 'A' | 'B' | 'C' | 'D' | 'E')
+      })
     }
 
-    // ── Storage change listener ───────────────────────────────────────────
     const storageListener = (
       changes: { [key: string]: chrome.storage.StorageChange },
       areaName?: string,
     ) => {
       if (areaName === 'session') {
         if (changes.basket_grade) {
-          setBasketGrade((changes.basket_grade.newValue as any) || null);
+          setBasketGrade((changes.basket_grade.newValue as 'A' | 'B' | 'C' | 'D' | 'E' | null) || null)
         }
       }
       if (!areaName || areaName === 'local') {
@@ -103,103 +91,105 @@ function PopupRoot() {
           (k) =>
             k === SESSION_STORAGE_KEY ||
             k === 'onboarding_completed' ||
-            k === 'nutri_entitlement',
-        );
+            k === 'patient_consent_accepted',
+        )
         if (authKeyChanged || changes.user_account || changes.user_preferences) {
-          resolveAuthState();
+          resolveAuthState()
         }
       }
-    };
-
-    if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
-      chrome.storage.onChanged.addListener(storageListener);
     }
 
-    // ── Page stats (active tab NutriScore activity) ──────────────────────
+    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+      chrome.storage.onChanged.addListener(storageListener)
+    }
+
     function fetchStats() {
-      if (typeof chrome !== "undefined" && chrome.tabs) {
+      if (typeof chrome !== 'undefined' && chrome.tabs) {
         chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-          const tab = tabs[0];
+          const tab = tabs[0]
           if (tab?.id && tab.url) {
-            let url: URL;
-            try { url = new URL(tab.url); } catch { return; }
-            chrome.tabs.sendMessage(tab.id, { action: "GET_PAGE_STATS" }, (response) => {
+            let url: URL
+            try {
+              url = new URL(tab.url)
+            } catch {
+              return
+            }
+            chrome.tabs.sendMessage(tab.id, { action: 'GET_PAGE_STATS' }, (response) => {
               if (chrome.runtime.lastError) {
-                setSiteActive(false);
+                setSiteActive(false)
               } else if (response) {
-                setSiteActive(true);
-                setSiteName(url.hostname.replace("www.", ""));
-                setScoredCount(response.count || 0);
-                setTotalCount(response.total || 0);
+                setSiteActive(true)
+                const cleanHost = url.hostname.replace(/^www\./, '')
+                setSiteName(cleanHost)
+                setRetailerCode(
+                  String(response.retailer || deriveRetailerFromHostname(url.hostname)).toLowerCase(),
+                )
+                setScoredCount(response.count || 0)
+                setTotalCount(response.total || 0)
               }
-            });
+            })
           }
-        });
+        })
       }
     }
 
-    fetchStats();
+    fetchStats()
 
-    const msgListener = (msg: any) => {
-      if (msg.action === "POPUP_STATS_UPDATE") fetchStats();
-    };
+    const msgListener = (msg: { action?: string }) => {
+      if (msg.action === 'POPUP_STATS_UPDATE') fetchStats()
+    }
 
-    if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
-      chrome.runtime.onMessage.addListener(msgListener);
+    if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
+      chrome.runtime.onMessage.addListener(msgListener)
     }
 
     return () => {
-      if (typeof chrome !== "undefined") {
-        chrome.runtime?.onMessage?.removeListener(msgListener);
-        chrome.storage?.onChanged?.removeListener(storageListener);
+      if (typeof chrome !== 'undefined') {
+        chrome.runtime?.onMessage?.removeListener(msgListener)
+        chrome.storage?.onChanged?.removeListener(storageListener)
       }
-    };
-  }, []);
-
-  // Don't render anything until we know the auth state — prevents flickering
-  if (authState === 'checking') return null;
-
-  // ── Navigation handlers ────────────────────────────────────────────────────
-
-  const handleOpenDashboard = () => {
-    if (typeof chrome !== "undefined" && chrome.tabs?.create) {
-      chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html") });
-    } else {
-      window.open("dashboard.html", "_blank");
     }
-  };
+  }, [])
 
-  /**
-   * handleOpenAuth — navigates unauthenticated or incomplete patients to the
-   * care enrollment and consent gate inside dashboard.html.
-   */
-  const handleOpenAuth = () => {
-    if (typeof chrome !== "undefined" && chrome.tabs?.create) {
-      chrome.tabs.create({
-        url: chrome.runtime.getURL("dashboard.html"),
-      });
+  if (authState === 'checking') return null
+
+  const openDashboardUrl = (hashPath = '#/overview') => {
+    if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
+      chrome.tabs.create({ url: chrome.runtime.getURL(`dashboard.html${hashPath}`) })
     } else {
-      window.open("dashboard.html", "_blank");
+      window.open(`dashboard.html${hashPath}`, '_blank')
     }
-  };
+  }
 
   return (
     <ThemeProvider>
       <Popup
         siteActive={siteActive}
         siteName={siteName}
+        retailerCode={retailerCode}
         scoredCount={scoredCount}
         totalCount={totalCount}
         basketGrade={basketGrade}
         userData={userData}
-        onOpenDashboard={handleOpenDashboard}
+        onOpenDashboard={() => openDashboardUrl('#/overview')}
         hasActiveSession={authState === 'loggedIn' || authState === 'incomplete'}
         isIncomplete={authState === 'incomplete'}
         onboardingCompleted={authState === 'returning' || authState === 'loggedIn'}
-        onOpenAuth={handleOpenAuth}
+        onOpenAuth={() => openDashboardUrl('#/overview')}
       />
     </ThemeProvider>
-  );
+  )
 }
 
-createRoot(document.getElementById("root")!).render(<PopupRoot />);
+const popupRootEl = document.getElementById('root')
+if (popupRootEl) {
+  const envError = validateEnvironment()
+  render(
+    envError ? (
+      <EnvErrorScreen message={envError} surfaceName="NutriScore Popup" />
+    ) : (
+      <PopupRoot />
+    ),
+    popupRootEl,
+  )
+}

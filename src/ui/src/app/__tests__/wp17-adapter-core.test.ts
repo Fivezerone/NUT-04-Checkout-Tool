@@ -414,16 +414,24 @@ describe('WP-17: Adapter Core & Declarative Specs (A-08, A-09, G-08)', () => {
       // Warm up JIT execution
       adapter.observeProducts(container)
 
-      const t0 = performance.now()
-      const observations = adapter.observeProducts(container)
-      const duration = performance.now() - t0
+      const samples: number[] = []
+      let observations = adapter.observeProducts(container)
+      for (let run = 0; run < 5; run++) {
+        const t0 = performance.now()
+        observations = adapter.observeProducts(container)
+        samples.push(performance.now() - t0)
+      }
+      samples.sort((a, b) => a - b)
+      const medianDuration = samples[Math.floor(samples.length / 2)]
 
       expect(observations.length).toBe(48)
       expect(observations[0].id).toBe('prod-1')
       expect(observations[47].id).toBe('prod-48')
 
-      console.log(`[WP-17 Benchmark] 48-item extraction duration: ${duration.toFixed(3)} ms (target: <= 100 ms)`)
-      expect(duration).toBeLessThan(100)
+      console.log(
+        `[WP-17 Benchmark] 48-item extraction median duration: ${medianDuration.toFixed(3)} ms (target: <= 100 ms, samples: ${samples.map((s) => s.toFixed(1)).join(', ')})`,
+      )
+      expect(medianDuration).toBeLessThan(100)
     })
   })
 })

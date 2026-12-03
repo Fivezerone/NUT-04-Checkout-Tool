@@ -1,4 +1,5 @@
-import React, { useEffect, useRef } from 'react'
+import * as React from 'preact/compat';
+import { useEffect, useRef } from 'preact/hooks';
 import { Search, X } from 'lucide-react'
 import { TAB_LABELS } from './AppShell'
 
@@ -50,31 +51,31 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         e.preventDefault()
         onClose()
       }}
-      onClick={(e) => {
-        if (e.target === dialogRef.current) {
-          onClose()
-        }
-      }}
       className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-start justify-center pt-20 p-4 border-0 w-full h-full m-0 max-w-none max-h-none bg-transparent"
     >
-      <div
-        className="w-full max-w-lg bg-surface rounded-2xl border border-border-control shadow-xl overflow-hidden flex flex-col"
-        onClick={(e) => e.stopPropagation()}
-      >
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label="Close command palette backdrop"
+        onClick={onClose}
+        className="fixed inset-0 w-full h-full border-0 bg-transparent p-0 m-0 cursor-default"
+      />
+      <div className="relative z-10 w-full max-w-lg bg-surface rounded-2xl border border-border-control shadow-xl overflow-hidden flex flex-col">
         <div className="p-3 border-b border-border-control/20 flex items-center gap-2">
-          <Search size={16} className="text-muted shrink-0" />
+          <Search size={16} className="text-muted-foreground shrink-0" />
           <input
             ref={inputRef}
             type="text"
+            aria-label="Jump to clinical view or command"
             value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
+            onChange={(e) => onSearchChange(e.currentTarget.value)}
             placeholder="Jump to clinical view or command..."
-            className="w-full bg-transparent text-[14px] text-strong placeholder:text-muted outline-none"
+            className="w-full bg-transparent text-[14px] text-strong placeholder:text-muted-foreground outline-none"
           />
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded text-muted hover:text-strong"
+            className="p-1 rounded text-muted-foreground hover:text-strong"
             aria-label="Close command palette"
           >
             <X size={16} />
@@ -82,11 +83,11 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         </div>
 
         <div className="p-2 max-h-64 overflow-y-auto flex flex-col gap-1">
-          <span className="px-2 py-1 text-[12px] font-bold uppercase tracking-wider text-muted">
+          <span className="px-2 py-1 text-[12px] font-bold uppercase tracking-wider text-muted-foreground">
             Available Views
           </span>
           {filteredItems.length === 0 ? (
-            <div className="p-4 text-center text-muted text-[12px]">No matching views</div>
+            <div className="p-4 text-center text-muted-foreground text-[12px]">No matching views</div>
           ) : (
             filteredItems.map((tabId) => (
               <button
@@ -103,7 +104,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                 }`}
               >
                 <span>{TAB_LABELS[tabId] || tabId}</span>
-                <span className="text-[12px] font-mono text-muted">Jump →</span>
+                <span className="text-[12px] font-mono text-muted-foreground">Jump →</span>
               </button>
             ))
           )}

@@ -36,7 +36,6 @@ export const DEFAULT_SETTINGS = {
   user_account: { fullName: 'Guest', email: '' },
   user_preferences: {
     healthMode: false,
-    notificationFrequency: 'realtime',
     selectedTags: [],
     termsAccepted: false,
     privacyAccepted: false,

@@ -10,7 +10,8 @@ RUN groupadd --gid 1001 appgroup \
 
 WORKDIR /app
 
-COPY --chown=appuser:appgroup package.json ./
+COPY --chown=appuser:appgroup package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts
 COPY --chown=appuser:appgroup src ./src
 
 USER appuser

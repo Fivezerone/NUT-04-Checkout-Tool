@@ -7,6 +7,12 @@
     "types": ["vite/client", "chrome"],
     "strict": true,
     "jsx": "react-jsx",
+    "jsxImportSource": "preact",
+    "paths": {
+      "@/*": ["./src/ui/src/*"],
+      "react": ["./node_modules/preact/compat/src/index.d.ts"],
+      "react-dom": ["./node_modules/preact/compat/src/index.d.ts"]
+    },
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
     "noEmit": true,

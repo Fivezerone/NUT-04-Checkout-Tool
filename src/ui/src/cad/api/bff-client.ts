@@ -39,6 +39,8 @@ export class BffError extends Error {
   }
 }
 
+import type { Tenant } from '../types'
+
 export interface CapabilitiesResponse {
   caps: string[]
   caps_hash: string
@@ -47,6 +49,15 @@ export interface CapabilitiesResponse {
     id: string
     label: string
   }
+  user?: {
+    id: string
+    email: string
+    licence_verified?: boolean
+    role?: string
+    acr?: string
+    amr?: string[]
+  }
+  tenant_record?: Tenant
 }
 
 export class BffClient {
@@ -133,6 +144,63 @@ export class BffClient {
       this.setCsrfToken(res.csrf_token)
     }
     return res
+  }
+
+  async pkceCallback(payload: {
+    code: string
+    code_verifier: string
+    redirect_uri: string
+  }): Promise<{
+    ok: boolean
+    csrf_token?: string
+    user?: { id: string; email: string }
+    claims?: {
+      userId: string
+      email?: string
+      tenantId: string
+      role: string
+      licenceVerified: boolean
+      acr?: string
+      amr?: string[]
+    }
+    tenant?: Tenant
+  }> {
+    const res = await this.request<{
+      ok: boolean
+      csrf_token?: string
+      user?: { id: string; email: string }
+      claims?: {
+        userId: string
+        email?: string
+        tenantId: string
+        role: string
+        licenceVerified: boolean
+        acr?: string
+        amr?: string[]
+      }
+      tenant?: Tenant
+    }>('/v1/auth/pkce-callback', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+    if (res.csrf_token) {
+      this.setCsrfToken(res.csrf_token)
+    }
+    return res
+  }
+
+  async verifyMfa(code: string): Promise<{ ok: boolean; acr?: string; amr?: string[]; mfaVerified?: boolean }> {
+    return this.request('/v1/auth/mfa/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    })
+  }
+
+  async switchTenant(tenantId: string): Promise<{ ok: boolean; tenant: Tenant; tenantId: string }> {
+    return this.request('/v1/auth/switch-tenant', {
+      method: 'POST',
+      body: JSON.stringify({ tenantId }),
+    })
   }
 
   async logout(): Promise<void> {

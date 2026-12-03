@@ -6,7 +6,7 @@
  * Flag: ns.cad.bff_client
  */
 
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo } from 'preact/hooks';
 import { defaultBffClient, BffClient, type CapabilitiesResponse } from '../api/bff-client'
 import { deriveNavigationFromCapabilities, getCadNavigationIds, type CadNavigationId } from '../navigation'
 import { isCadFlagEnabled } from '../flags'

@@ -3,7 +3,8 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>NutriScore Settings</title>
+    <meta name="ns-surface" content="shopper" />
+    <title>NutriScore Care Plan &amp; Settings</title>
     <script src="/theme-init.js"></script>
     <style>
       html, body {
@@ -13,8 +14,14 @@
       }
     </style>
   </head>
-  <body class="bg-canvas text-foreground antialiased selection:bg-brand-mint selection:text-brand-navy">
+  <body class="bg-canvas text-foreground antialiased selection:bg-brand selection:text-on-brand">
     <div id="root"></div>
+    <noscript>
+      <p style="padding:16px;font-family:sans-serif;">
+        Settings have moved to the Care Plan view.
+        <a href="dashboard.html#/care">Open Care Plan &amp; Privacy Settings</a>.
+      </p>
+    </noscript>
     <script type="module" src="/src/options.tsx"></script>
   </body>
 </html>

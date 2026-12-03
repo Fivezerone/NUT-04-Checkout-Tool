@@ -1,4 +1,4 @@
-import * as React from 'react'
+import * as React from 'preact/compat';
 
 export interface BadgeProps extends React.HTMLAttributes<HTMLSpanElement> {
   variant?: 'neutral' | 'info' | 'warning' | 'critical' | 'success' | 'outline'

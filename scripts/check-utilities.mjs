@@ -189,6 +189,7 @@ const ALLOW_LIST = new Set([
   // Arbitrary pixel / rem values: handled if compiled
 ])
 
+const BANNED_UTILITIES = new Set(['text-muted', 'bg-muted'])
 const unresolved = new Map() // token -> Set(filePaths)
 let totalColourTokens = 0
 const inspectedTokens = new Set()
@@ -232,7 +233,8 @@ for (const file of sourceFiles) {
       // Check if rawToken or un-prefixed token or un-opacity token exists in CSS
       const candidateTokens = [rawToken, baseToken, baseWithoutOpacity]
 
-      const isResolved = candidateTokens.some((cand) => cssClasses.has(cand))
+      const isBanned = BANNED_UTILITIES.has(baseWithoutOpacity)
+      const isResolved = !isBanned && candidateTokens.some((cand) => cssClasses.has(cand))
 
       if (!isResolved) {
         if (!unresolved.has(rawToken)) {

@@ -19,46 +19,57 @@ const __dirname  = dirname(__filename);
 const REPO_ROOT  = resolve(__dirname, '..', '..', '..', '..', '..');
 const bgSrc      = readFileSync(join(REPO_ROOT, 'src', 'extension', 'background.js'), 'utf8');
 
-describe('D-05 — multi-client refresh storm prevention', () => {
-  test('background.js defines the sb() singleton factory', () => {
-    expect(bgSrc).toContain('const sb = ()');
-    // Singleton: only initialised once via ??=
-    expect(bgSrc).toContain('??= NutriSupabase.create(');
+describe('D-05 — single service-worker REST client factory (zero Supabase)', () => {
+  test('background.js defines the shared getSwApiClient factory without Supabase', () => {
+    expect(bgSrc).toContain('function getSwApiClient()');
+    expect(bgSrc).not.toContain('NutriSupabase');
+    expect(bgSrc).toContain('NutriCatalogSync.init(getSwApiClient)');
   });
 
-  test('background.js defines currentTier() with 30s memo guard', () => {
-    expect(bgSrc).toContain('async function currentTier()');
-    expect(bgSrc).toContain('30_000');
-    expect(bgSrc).toContain('_tierAt');
-  });
-
-  test('getProductInfo does NOT directly call NutriSupabase.create()', () => {
-    // Locate getProductInfo function body
+  test('background.js hoists getBatchContext once per batch rather than calling per item', () => {
+    expect(bgSrc).toContain('async function getBatchContext()');
     const fnStart = bgSrc.indexOf('async function getProductInfo(');
-    const fnEnd   = bgSrc.indexOf('\nasync function ', fnStart + 1);
+    const fnEnd   = bgSrc.indexOf('\nif (typeof chrome', fnStart + 1);
     const body    = bgSrc.slice(fnStart, fnEnd === -1 ? undefined : fnEnd);
-    expect(body).not.toContain('NutriSupabase.create(');
+    expect(body).toContain('if (ctx)');
+    expect(body).toContain('await getBatchContext()');
   });
 
-  test('getProductInfo uses currentTier() instead of inline resolveTier', () => {
-    const fnStart = bgSrc.indexOf('async function getProductInfo(');
-    const fnEnd   = bgSrc.indexOf('\nasync function ', fnStart + 1);
-    const body    = bgSrc.slice(fnStart, fnEnd === -1 ? undefined : fnEnd);
-    expect(body).toContain('await currentTier()');
-  });
+  test('getSwApiClient reads bearer token from OIDC session and executes authenticated requests', async () => {
+    const fnStart = bgSrc.indexOf('function getSwApiClient()');
+    const fnEnd = bgSrc.indexOf('\nconst _lastCartAt', fnStart);
+    const factoryCode = bgSrc.slice(fnStart, fnEnd);
 
-  test('REFRESH_ENTITLEMENT handler invalidates tier memo (_tierAt = 0)', () => {
-    expect(bgSrc).toContain('_tierAt = 0');
-  });
+    const fakeFetch = async (url: string, init: any) => ({
+      ok: true,
+      status: 200,
+      json: async () => [{ url, auth: init?.headers?.Authorization }],
+    });
 
-  test('30s memo guard logic: stale after 30s, fresh within', () => {
-    // Pure logic verification
-    function memoGuard(tier: string | undefined, tierAt: number, now: number): boolean {
-      return !!(tier && now - tierAt < 30_000);
-    }
-    const now = Date.now();
-    expect(memoGuard('premium', now - 10_000, now)).toBe(true);   // 10s old → hit
-    expect(memoGuard('premium', now - 30_001, now)).toBe(false);  // 30s+ → miss
-    expect(memoGuard(undefined, now,           now)).toBe(false);  // undefined → miss
+    const factory = new Function(
+      'NUTRI_CONFIG',
+      'OIDC_SESSION_KEY',
+      'chrome',
+      'fetch',
+      `${factoryCode}; return getSwApiClient();`
+    );
+
+    const client = factory(
+      { API_URL: 'https://api.example.test/api/' },
+      'nutri_oidc_session',
+      {
+        storage: {
+          local: {
+            get: async () => ({ nutri_oidc_session: { access_token: 'oidc-jwt-123' } }),
+          },
+        },
+      },
+      fakeFetch
+    );
+
+    const res = await client.from('catalog_releases').select('manifest').eq('is_current', true).single();
+    expect(res.error).toBeNull();
+    expect(res.data[0].auth).toBe('Bearer oidc-jwt-123');
+    expect(res.data[0].url).toContain('https://api.example.test/api/catalog_releases');
   });
 });

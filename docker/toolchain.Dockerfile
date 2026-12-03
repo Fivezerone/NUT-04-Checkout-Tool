@@ -81,13 +81,13 @@ CMD ["npm", "run", "dev"]
 # ---------------------------------------------------------------------------
 FROM deps AS ci
 
-# Copy full source (excluding .dockerignore patterns)
-COPY --chown=appuser:appgroup . .
-
-# Install CI-only global tools
+# Install CI-only global tools before copying source so source edits keep layer cache warm
 RUN --mount=type=cache,target=/home/appuser/.npm,uid=1001,gid=1001 \
     npm install -g knip@5 depcheck@1 madge@8 jscpd@4 \
   && npx --yes playwright install --with-deps chromium 2>/dev/null || true
+
+# Copy full source (excluding .dockerignore patterns)
+COPY --chown=appuser:appgroup . .
 
 USER appuser
 

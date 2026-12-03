@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env node
+#!/usr/bin/env node
 /**
  * NutriScore CAD Phase 5 — Audit Chain Verifier
  *

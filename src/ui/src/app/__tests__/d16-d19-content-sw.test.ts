@@ -70,28 +70,23 @@ describe('D-16 — transient failure poisoning', () => {
 });
 
 // ---------------------------------------------------------------------------
-// D-17 (updated for Phase 3 / F-01)
+// D-17 (updated for OIDC / alarm-driven catalog readiness)
 // ---------------------------------------------------------------------------
-describe('D-17 — SW init does not block scoring on entitlement', () => {
-  test('entitlement refresh is NOT called on boot — alarm-driven only (F-01)', () => {
+describe('D-17 — SW init does not block scoring on consumer entitlement', () => {
+  test('ensureCatalogReady does not depend on consumer entitlement or legacy initializeDatabases', () => {
     const src = read('src/extension/background.js');
 
-    // Phase 3 / F-01: initializeDatabases() has been removed.
-    // There must be NO call to NutriEntitlement.refresh() outside the alarm handler.
     expect(src).not.toContain('function initializeDatabases');
+    expect(src).not.toContain('NutriEntitlement');
 
-    // ensureCatalogReady must not contain a refresh() call.
-    const startIdx = src.indexOf('async function ensureCatalogReady');
+    const startIdx = src.indexOf('function ensureCatalogReady');
     const endIdx   = src.indexOf('\n}', startIdx) + 2;
     const readyBlock = src.slice(startIdx, endIdx);
-    const codeOnly = readyBlock.replace(/\/\/[^\n]*/g, '');
-    expect(codeOnly).not.toContain('NutriEntitlement.refresh()');
+    expect(readyBlock).toContain('ensureStorageReady');
+    expect(readyBlock).toContain('NutriCatalogSync.ensureReady');
 
-    // The 'entitlement-refresh' alarm handler MUST call refresh() (the only allowed site).
-    const alarmHandlerStart = src.indexOf('"entitlement-refresh"');
-    expect(alarmHandlerStart).toBeGreaterThan(-1);
-    const alarmBlock = src.slice(alarmHandlerStart, alarmHandlerStart + 500);
-    expect(alarmBlock).toContain('NutriEntitlement.refresh()');
+    expect(src).toContain('"ledger-retention"');
+    expect(src).toContain('runRetentionPurge');
   });
 });
 
@@ -143,7 +138,7 @@ describe('D-19 — evidenceLevel / zero hiding / float noise', () => {
     // Old filter: Number(r.val) !== 0
     expect(src).not.toContain('Number(r.val) !== 0');
     // New filter: null/undefined/'' only
-    expect(src).toContain("r.val !== null && r.val !== undefined && r.val !== ''");
+    expect(src).toContain('r.val !== null && r.val !== undefined && r.val !== ""');
   });
 
   // Pure logic: round0 behaviour

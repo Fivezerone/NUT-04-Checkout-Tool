@@ -2,14 +2,15 @@
 // Shopper Dashboard (Patient Shopping Analytics)
 // Reference: CAD-Only Identity & Onboarding Rollback (Phase 4)
 
-import * as React from "react";
-import { useState, useEffect, lazy, Suspense } from "react";
-import { createRoot } from "react-dom/client";
+import { render } from "preact";
+import { useState, useEffect, lazy, Suspense } from "preact/compat";
 import { ShopperShell } from "./app/components/ShopperShell";
+import { EnvErrorScreen } from "./app/components/EnvErrorScreen";
 import { ThemeProvider } from "./app/context/ThemeContext";
-import { supabase, signOutUser, setOnboardingCompleted } from "./services/storage";
+import { apiClient, signOutUser, setOnboardingCompleted } from "./services/storage";
 import { AlertTriangle } from "lucide-react";
-import "./styles/index.css";
+import { validateEnvironment } from "./env";
+import "./styles/shopper.css";
 
 import type { ConsentAcceptance } from "./app/components/ConsentGate";
 const ConsentGate = lazy(() =>
@@ -58,23 +59,27 @@ async function checkEnrollmentAndProfile(userId: string, fallbackName: string): 
 
   try {
     const [memberResult, userResult, consentResult] = await Promise.all([
-      supabase
+      apiClient
         .from("tenant_members")
         .select("status, role, tenant_id")
         .eq("user_id", userId)
         .maybeSingle(),
-      supabase
+      apiClient
         .from("users")
         .select("full_name, condition, metric, onboarding_completed")
         .eq("id", userId)
         .maybeSingle(),
-      supabase
+      apiClient
         .from("consents")
         .select("id")
         .eq("patient_id", userId)
         .eq("consent_version", "2.0")
         .maybeSingle(),
     ]);
+
+    if (memberResult.error || userResult.error || consentResult.error) {
+      return TRANSIENT;
+    }
 
     const member = memberResult.data;
     const userRow = userResult.data;
@@ -143,7 +148,7 @@ function DashboardRoot() {
   useEffect(() => {
     async function init() {
       try {
-        const { data: { session } } = await supabase.auth.getSession();
+        const { data: { session } } = await apiClient.auth.getSession();
 
         if (!session) {
           setAuthState("unauthenticated");
@@ -215,26 +220,27 @@ function DashboardRoot() {
 
   if (!ready) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-canvas">
-        <p className="text-[12px] text-muted font-medium">Loading Shopper Dashboard...</p>
-      </div>
+      <main className="min-h-screen flex flex-col items-center justify-center gap-2 bg-canvas">
+        <h1 className="sr-only">Shopper Dashboard</h1>
+        <p className="text-[12px] text-muted-foreground font-medium">Loading Shopper Dashboard...</p>
+      </main>
     );
   }
 
   if (authState === 'offline') {
     return (
       <ThemeProvider>
-        <div className="min-h-screen flex flex-col items-center justify-center gap-3 p-6 text-center bg-canvas">
-          <p className="text-[14px] font-semibold text-strong">Connection Offline</p>
-          <p className="text-[12px] text-muted">Could not verify clinic enrollment status.</p>
+        <main className="min-h-screen flex flex-col items-center justify-center gap-3 p-6 text-center bg-canvas">
+          <h1 className="text-[14px] font-semibold text-strong">Connection Offline</h1>
+          <p className="text-[12px] text-muted-foreground">Could not verify clinic enrollment status.</p>
           <button
             type="button"
-            className="px-4 py-2 text-[12px] rounded-xl bg-brand-mint text-brand-navy font-semibold hover:bg-brand-mint/90 transition cursor-pointer"
+            className="px-4 py-2 text-[12px] rounded-xl bg-brand text-on-brand font-semibold hover:bg-brand-hover transition cursor-pointer"
             onClick={retryInit}
           >
             Retry
           </button>
-        </div>
+        </main>
       </ThemeProvider>
     );
   }
@@ -244,9 +250,10 @@ function DashboardRoot() {
       <ThemeProvider>
         <Suspense
           fallback={
-            <div className="min-h-screen flex items-center justify-center bg-canvas">
-              <p className="text-[12px] text-muted">Loading...</p>
-            </div>
+            <main className="min-h-screen flex flex-col items-center justify-center bg-canvas">
+              <h1 className="sr-only">Shopper Dashboard</h1>
+              <p className="text-[12px] text-muted-foreground">Loading...</p>
+            </main>
           }
         >
           <ConsentGate
@@ -264,12 +271,12 @@ function DashboardRoot() {
   if (authState === "suspended") {
     return (
       <ThemeProvider>
-        <div className="min-h-screen bg-canvas flex flex-col items-center justify-center p-6 text-center font-sans">
+        <main className="min-h-screen bg-canvas flex flex-col items-center justify-center p-6 text-center font-sans">
           <div className="w-12 h-12 bg-status-warning-subtle text-status-warning rounded-2xl flex items-center justify-center mx-auto mb-3 shadow-xs">
             <AlertTriangle className="w-6 h-6" />
           </div>
-          <h2 className="text-[16px] font-bold text-strong">Clinical Care Enrollment Paused</h2>
-          <p className="text-[12px] text-muted max-w-sm mt-1.5 leading-relaxed">
+          <h1 className="text-[16px] font-bold text-strong">Clinical Care Enrollment Paused</h1>
+          <p className="text-[12px] text-muted-foreground max-w-sm mt-1.5 leading-relaxed">
             Your clinical nutrition monitoring has been paused or deactivated by your clinical care team. Please contact your primary clinic to review your care enrollment.
           </p>
           <button
@@ -279,7 +286,7 @@ function DashboardRoot() {
           >
             Sign Out
           </button>
-        </div>
+        </main>
       </ThemeProvider>
     );
   }
@@ -293,4 +300,15 @@ function DashboardRoot() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(<DashboardRoot />);
+const dashRootEl = document.getElementById("root");
+if (dashRootEl) {
+  const envError = validateEnvironment();
+  render(
+    envError ? (
+      <EnvErrorScreen message={envError} surfaceName="NutriScore Dashboard" />
+    ) : (
+      <DashboardRoot />
+    ),
+    dashRootEl,
+  );
+}

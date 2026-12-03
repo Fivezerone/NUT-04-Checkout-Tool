@@ -2,10 +2,11 @@
 // Clinic Staff & Licence Management (RBAC Provisioning)
 // Reference: Reports/Plans/CAD_IMPLEMENTATION_PLAN.md (§7.1, §7.2, §7.3)
 
-import React, { useState, useEffect, useRef } from 'react'
+import * as React from 'preact/compat';
+import { useState, useEffect, useRef } from 'preact/hooks';
 import { useCadAuth } from '../context/AuthContext'
 import type { CadRole, TenantMember } from '../types'
-import { UserPlus, UserX, CheckCircle, AlertTriangle, Copy, Check, X } from 'lucide-react'
+import { UserPlus, UserX, CheckCircle, AlertTriangle, Copy, Check, X, RefreshCw } from 'lucide-react'
 import { PageHeader, StatusBadge } from '../components/Primitives'
 import { DataTable } from '../../app/components/ui/DataTable'
 import { Badge } from '../../app/components/ui/Badge'
@@ -34,6 +35,7 @@ export const UserManagementView: React.FC = () => {
   const { claims, activeTenant, availableTenants } = useCadAuth()
   const [members, setMembers] = useState<TenantMember[]>([])
   const [loading, setLoading] = useState<boolean>(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [showInviteModal, setShowInviteModal] = useState<boolean>(false)
   const dialogRef = useRef<HTMLDialogElement>(null)
 
@@ -88,22 +90,29 @@ export const UserManagementView: React.FC = () => {
 
   const loadMembers = async () => {
     setLoading(true)
+    setLoadError(null)
     try {
       const data = await cadApi.getMembers(selectedTenantId || claims.tenantId)
       setMembers(data)
-    } catch {
+    } catch (err: any) {
       setMembers([])
+      setLoadError(err?.message || 'Unable to load clinic staff records.')
     } finally {
       setLoading(false)
     }
   }
 
   const toggleVerifyLicence = async (memberUserId: string, currentStatus: boolean) => {
-    setMembers((prev) =>
-      prev.map((m) =>
-        m.user_id === memberUserId ? { ...m, licence_verified: !currentStatus } : m,
-      ),
-    )
+    setErrorMsg(null)
+    try {
+      const res = await cadApi.updateStaffMember(memberUserId, {
+        licence_verified: !currentStatus,
+        tenantId: selectedTenantId || claims.tenantId,
+      })
+      setMembers((prev) => prev.map((m) => (m.user_id === memberUserId ? res.member : m)))
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to update clinician licence verification state.')
+    }
   }
 
   const handleStatusChange = async (
@@ -111,9 +120,16 @@ export const UserManagementView: React.FC = () => {
     _targetRole: CadRole,
     newStatus: 'active' | 'suspended' | 'deactivated',
   ) => {
-    setMembers((prev) =>
-      prev.map((m) => (m.user_id === memberUserId ? { ...m, status: newStatus } : m)),
-    )
+    setErrorMsg(null)
+    try {
+      const res = await cadApi.updateStaffMember(memberUserId, {
+        status: newStatus,
+        tenantId: selectedTenantId || claims.tenantId,
+      })
+      setMembers((prev) => prev.map((m) => (m.user_id === memberUserId ? res.member : m)))
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to update staff account status.')
+    }
   }
 
   const handleInvite = async (e: React.FormEvent) => {
@@ -183,19 +199,42 @@ export const UserManagementView: React.FC = () => {
           </>
         }
         actions={
-          permittedProvisionRoles.length > 0 ? (
-            <Button
-              variant="primary"
-              onClick={() => {
-                setProvisionSuccess(null)
-                setShowInviteModal(true)
-              }}
-            >
-              <UserPlus size={17} /> Provision member
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" onClick={loadMembers}>
+              <RefreshCw size={15} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
+              Refresh
             </Button>
-          ) : undefined
+            {permittedProvisionRoles.length > 0 && (
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setProvisionSuccess(null)
+                  setShowInviteModal(true)
+                }}
+              >
+                <UserPlus size={17} aria-hidden="true" /> Provision member
+              </Button>
+            )}
+          </div>
         }
       />
+
+      {(loadError || errorMsg) && (
+        <div
+          role="alert"
+          className="rounded-2xl border border-status-critical/30 bg-status-critical-subtle p-4 flex items-center justify-between gap-3 text-[12px] text-status-critical font-medium"
+        >
+          <span className="inline-flex items-center gap-2">
+            <AlertTriangle size={16} aria-hidden="true" />
+            {errorMsg || loadError}
+          </span>
+          {loadError && (
+            <Button size="sm" variant="secondary" onClick={loadMembers}>
+              Retry
+            </Button>
+          )}
+        </div>
+      )}
 
       {/* Provisioning Success Notification */}
       {provisionSuccess && (
@@ -231,10 +270,10 @@ export const UserManagementView: React.FC = () => {
           <button
             type="button"
             onClick={() => setProvisionSuccess(null)}
-            className="p-1 rounded-lg text-muted hover:text-strong cursor-pointer"
+            className="p-1 rounded-lg text-muted-foreground hover:text-strong cursor-pointer"
             aria-label="Dismiss provisioning confirmation"
           >
-            ✕
+            <X size={16} aria-hidden="true" />
           </button>
         </div>
       )}
@@ -249,7 +288,7 @@ export const UserManagementView: React.FC = () => {
             cell: (v, m) => (
               <div className="flex flex-col gap-0.5">
                 <span className="font-semibold text-strong break-words">{v}</span>
-                <span className="font-mono text-[12px] text-muted">{m.user_id}</span>
+                <span className="font-mono text-[12px] text-muted-foreground">{m.user_id}</span>
               </div>
             ),
             sortable: true,
@@ -285,7 +324,7 @@ export const UserManagementView: React.FC = () => {
                   <Badge variant="warning">Pending validation</Badge>
                 )
               ) : (
-                <span className="text-[12px] text-muted">Not applicable</span>
+                <span className="text-[12px] text-muted-foreground">Not applicable</span>
               ),
             priority: 2,
             kind: 'status',
@@ -385,13 +424,13 @@ export const UserManagementView: React.FC = () => {
             type="button"
             onClick={() => setShowInviteModal(false)}
             aria-label="Close dialog"
-            className="p-1 rounded-lg text-muted hover:text-strong hover:bg-surface-raised cursor-pointer"
+            className="p-1 rounded-lg text-muted-foreground hover:text-strong hover:bg-surface-raised cursor-pointer"
           >
             <X size={18} />
           </button>
         </div>
 
-        <p className="mt-2 text-[12px] text-muted">
+        <p className="mt-2 text-[12px] text-muted-foreground">
           Available roles are determined by the provisioning grant matrix.
         </p>
 
@@ -408,13 +447,13 @@ export const UserManagementView: React.FC = () => {
             required
             placeholder="doctor@clinic.co.ke"
             value={newEmail}
-            onChange={(e) => setNewEmail(e.target.value)}
+            onChange={(e) => setNewEmail(e.currentTarget.value)}
           />
 
           <Select
             label="Role"
             value={newRole}
-            onChange={(e) => setNewRole(e.target.value as CadRole)}
+            onChange={(e) => setNewRole(e.currentTarget.value as CadRole)}
           >
             {permittedProvisionRoles.includes('writing_clinician') && (
               <option value="writing_clinician">Writing Clinician (Prescribe Targets)</option>
@@ -438,7 +477,7 @@ export const UserManagementView: React.FC = () => {
               label="Tenant"
               required
               value={targetTenantId}
-              onChange={(e) => setTargetTenantId(e.target.value)}
+              onChange={(e) => setTargetTenantId(e.currentTarget.value)}
             >
               <option value="" disabled>
                 Select tenant
@@ -457,7 +496,7 @@ export const UserManagementView: React.FC = () => {
               type="text"
               placeholder="Reg-No/YYYY/NNNNN"
               value={newLicence}
-              onChange={(e) => setNewLicence(e.target.value)}
+              onChange={(e) => setNewLicence(e.currentTarget.value)}
             />
           )}
 
@@ -467,7 +506,7 @@ export const UserManagementView: React.FC = () => {
               type="text"
               required
               value={partnerOrg}
-              onChange={(e) => setPartnerOrg(e.target.value)}
+              onChange={(e) => setPartnerOrg(e.currentTarget.value)}
             />
           )}
 
@@ -476,7 +515,7 @@ export const UserManagementView: React.FC = () => {
               <Select
                 label="Regulator body"
                 value={regulatorBody}
-                onChange={(e) => setRegulatorBody(e.target.value as 'DHA' | 'ODPC')}
+                onChange={(e) => setRegulatorBody(e.currentTarget.value as 'DHA' | 'ODPC')}
               >
                 <option value="DHA">Digital Health Agency (DHA)</option>
                 <option value="ODPC">Office of the Data Protection Commissioner (ODPC)</option>
@@ -486,7 +525,7 @@ export const UserManagementView: React.FC = () => {
                 type="text"
                 required
                 value={mandateRef}
-                onChange={(e) => setMandateRef(e.target.value)}
+                onChange={(e) => setMandateRef(e.currentTarget.value)}
               />
             </>
           )}

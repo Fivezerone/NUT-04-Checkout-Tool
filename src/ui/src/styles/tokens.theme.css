@@ -4,6 +4,8 @@
  * DO NOT EDIT DIRECTLY
  *
  * Exposes semantic colour utilities to Tailwind CSS v4.
+ * Deliberately omits --color-muted so foreground text must use text-muted-foreground (>= 6.05:1)
+ * and muted surfaces must use bg-surface-muted (F-01).
  */
 
 @theme inline {
@@ -17,13 +19,17 @@
   --color-strong: var(--sem-strong);
   --color-text: var(--sem-text);
   --color-muted-foreground: var(--sem-muted-foreground);
+  --color-text-muted: var(--sem-muted-foreground);
   --color-placeholder: var(--sem-placeholder);
+  --color-switch-background: var(--switch-background);
   --color-brand: var(--sem-brand);
   --color-brand-hover: var(--sem-brand-hover);
   --color-brand-subtle: var(--sem-brand-subtle);
   --color-on-brand: var(--sem-on-brand);
   --color-critical: var(--sem-critical);
+  --color-critical-hover: var(--sem-critical-hover);
   --color-critical-subtle: var(--sem-critical-subtle);
+  --color-on-critical: var(--sem-on-critical);
   --color-warning: var(--sem-warning);
   --color-warning-subtle: var(--sem-warning-subtle);
   --color-success: var(--sem-success);
@@ -33,6 +39,9 @@
   --color-pending: var(--sem-pending);
   --color-pending-subtle: var(--sem-pending-subtle);
   --color-focus: var(--sem-focus);
+  --color-chart-1: var(--sem-chart-1);
+  --color-chart-2: var(--sem-chart-2);
+  --color-chart-3: var(--sem-chart-3);
   --color-grade-a: var(--sem-grade-a);
   --color-grade-b: var(--sem-grade-b);
   --color-grade-c: var(--sem-grade-c);
@@ -44,7 +53,7 @@
   --color-on-grade-d: var(--sem-on-grade-d);
   --color-on-grade-e: var(--sem-on-grade-e);
 
-  /* Compatibility utilities matching codebase call sites */
+  /* Semantic aliases */
   --color-brand-mint: var(--sem-brand);
   --color-brand-navy: var(--sem-strong);
   --color-brand-sun: var(--color-sun-400);
@@ -66,10 +75,9 @@
   --color-ns-grade-d: var(--sem-grade-d);
   --color-ns-grade-e: var(--sem-grade-e);
 
-  /* Shadcn / base utility color aliases */
+  /* Base utility color aliases (omitting --color-muted intentionally) */
   --color-background: var(--sem-canvas);
   --color-foreground: var(--sem-text);
-  --color-muted: var(--sem-surface-muted);
   --color-card: var(--sem-surface);
   --color-card-foreground: var(--sem-text);
   --color-popover: var(--sem-surface);
@@ -81,7 +89,7 @@
   --color-accent: var(--sem-brand-subtle);
   --color-accent-foreground: var(--sem-brand);
   --color-destructive: var(--sem-critical);
-  --color-destructive-foreground: #FFFFFF;
+  --color-destructive-foreground: var(--sem-on-critical);
   --color-input: var(--sem-border-control);
   --color-ring: var(--sem-focus);
 }

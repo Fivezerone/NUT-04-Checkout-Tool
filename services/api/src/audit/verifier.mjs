@@ -25,6 +25,71 @@ export function computeRowHash(entry, prevHash = INITIAL_PREV_HASH) {
   return createHash('sha256').update(canonicalData).digest('hex')
 }
 
+export function computeCadAuditRowHash(entry, prevHash = INITIAL_PREV_HASH) {
+  const canonicalData = [
+    String(entry.seq),
+    String(entry.occurred_at),
+    String(entry.tenant_id),
+    String(entry.actor_id),
+    String(entry.actor_role),
+    String(entry.action),
+    String(entry.mutation_type),
+    String(entry.resource_type),
+    String(entry.resource_id ?? ''),
+    String(entry.subject_ref ?? ''),
+    String(entry.reason),
+    String(prevHash || INITIAL_PREV_HASH),
+  ].join('|')
+
+  return createHash('sha256').update(canonicalData).digest('hex')
+}
+
+export function verifyCadAuditLedger(entries) {
+  if (!entries || !Array.isArray(entries) || entries.length === 0) {
+    return {
+      status: 'unavailable',
+      checked: 0,
+      roots_verified: 0,
+      reason: 'No audit records available to verify',
+    }
+  }
+  const sorted = [...entries].sort((a, b) => a.seq - b.seq)
+  let expectedPrevHash = INITIAL_PREV_HASH
+  for (let i = 0; i < sorted.length; i++) {
+    const entry = sorted[i]
+    if (i > 0 && entry.seq !== sorted[i - 1].seq + 1) {
+      return {
+        status: 'failed',
+        checked: i,
+        roots_verified: 0,
+        reason: `Sequence gap at seq ${entry.seq}`,
+      }
+    }
+    if (i === 0 && entry.prev_hash && entry.prev_hash !== INITIAL_PREV_HASH) {
+      expectedPrevHash = entry.prev_hash
+    }
+    if ((entry.prev_hash || INITIAL_PREV_HASH) !== expectedPrevHash) {
+      return {
+        status: 'failed',
+        checked: i,
+        roots_verified: 0,
+        reason: `prev_hash mismatch at seq ${entry.seq}`,
+      }
+    }
+    const recomputed = computeCadAuditRowHash(entry, expectedPrevHash)
+    if (recomputed !== entry.row_hash) {
+      return {
+        status: 'failed',
+        checked: i,
+        roots_verified: 0,
+        reason: `Hash mismatch at seq ${entry.seq}`,
+      }
+    }
+    expectedPrevHash = entry.row_hash
+  }
+  return { status: 'verified', checked: sorted.length, roots_verified: 1 }
+}
+
 /**
  * RFC 6962 / RFC 9162 domain-separated leaf hash: SHA-256(0x00 || leaf)
  */

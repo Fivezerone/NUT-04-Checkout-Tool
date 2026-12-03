@@ -25,3 +25,4 @@ export * from './Card';
 export * from './PermissionGate';
 export * from './DataTable';
 export * from './RecordList';
+export * from './ThemeToggle';

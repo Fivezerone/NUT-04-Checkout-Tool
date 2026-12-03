@@ -177,13 +177,6 @@ class NutriScanner {
     )) return;
   }
 
-  _enqueueRoot(root) {
-    this._pending.add(root);
-    if (this._drainSched) return;
-    this._drainSched = true;
-    _ric(() => { this._drainSched = false; this._drainRoots(); });
-  }
-
   _drainRoots() {
     const start = performance.now();
     const roots = [...this._pending];
@@ -214,6 +207,25 @@ class NutriScanner {
         break;
       }
     }
+  }
+
+  _enqueueRoot(root) {
+    this._pending.add(root);
+    if (!this._leadingEdgeDone) {
+      // Leading-edge trigger: process first mutation immediately, then debounce 120ms (Spec §1.3)
+      this._leadingEdgeDone = true;
+      if (typeof performance !== 'undefined' && typeof performance.mark === 'function') {
+        performance.mark('ns:mutation-start');
+      }
+      this._drainRoots();
+      setTimeout(() => { this._leadingEdgeDone = false; }, 120);
+      return;
+    }
+    if (this._drainSched) return;
+    this._drainSched = true;
+    setTimeout(() => {
+      _ric(() => { this._drainSched = false; this._drainRoots(); });
+    }, 120);
   }
 
   // ── 2. VIEWPORT GATING + MICRO-BATCHING ───────────────────────────────────

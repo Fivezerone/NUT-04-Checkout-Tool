@@ -1,0 +1,6 @@
+@import 'tailwindcss' source(none);
+@source '../cad/';
+@source '../app/components/';
+@source '../../cad.html';
+@import 'tw-animate-css';
+@import './base.css';

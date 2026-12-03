@@ -1,4 +1,4 @@
-import * as React from 'react'
+import * as React from 'preact/compat';
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: 'primary' | 'secondary' | 'destructive' | 'ghost' | 'outline'
@@ -18,7 +18,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
     }[size]
 
     const variantStyles = {
-      primary: 'bg-brand-mint hover:bg-brand-mint/90 text-brand-navy font-semibold shadow-xs active:translate-y-px',
+      primary: 'bg-brand hover:bg-brand-hover text-on-brand font-semibold shadow-xs active:translate-y-px',
       secondary: 'bg-surface hover:bg-surface-raised border border-border-control text-strong active:translate-y-px',
       destructive: 'bg-status-critical hover:bg-status-critical/90 text-white font-medium shadow-xs active:translate-y-px',
       ghost: 'bg-transparent hover:bg-surface-raised text-strong active:bg-surface-raised/80',

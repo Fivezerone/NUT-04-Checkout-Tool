@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { type ReactNode } from 'preact/compat';
 
 interface ChartBoxProps {
   height: number;
@@ -26,7 +27,7 @@ export function ChartBox({ height, children }: ChartBoxProps) {
       {width > 0
         ? children({ width, height })
         // D-25: skeleton while width===0 (display:none tab, first paint) — no blank gap
-        : <div aria-hidden="true" className="animate-pulse rounded bg-muted" style={{ height }} />
+        : <div aria-hidden="true" className="animate-pulse rounded bg-surface-muted" style={{ height }} />
       }
     </div>
   );

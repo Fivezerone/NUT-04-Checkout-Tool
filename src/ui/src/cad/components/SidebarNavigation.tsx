@@ -1,5 +1,5 @@
-import React, { useState } from 'react'
-import type { ComponentType } from 'react'
+import { useState } from 'preact/hooks'
+import { Link } from 'wouter'
 import {
   Activity,
   Building2,
@@ -13,13 +13,14 @@ import {
   ChevronDown,
   ChevronRight,
   X,
+  type LucideIcon,
 } from 'lucide-react'
 import type { CadRole } from '../types'
 import { getCadNavigationIds, type CadNavigationId } from '../navigation'
 import { useCapabilities } from '../hooks/useCapabilities'
 import { isCadFlagEnabled } from '../flags'
 
-type NavIcon = ComponentType<{ className?: string; size?: number }>
+type NavIcon = LucideIcon
 export interface CadNavigationItem {
   id: CadNavigationId
   label: string
@@ -53,12 +54,12 @@ const NAV_GROUPS: NavGroup[] = [
   {
     id: 'admin',
     label: 'Administer',
-    items: ['users', 'billing', 'platform'],
+    items: ['users', 'billing', 'platform', 'settings'],
   },
   {
     id: 'govern',
     label: 'Govern',
-    items: ['audit', 'settings'],
+    items: ['audit'],
   },
 ]
 
@@ -124,7 +125,7 @@ export function SidebarNavigation({
                   <button
                     type="button"
                     onClick={() => toggleGroup(group.id)}
-                    className="flex items-center justify-between px-2 py-1 text-[12px] font-bold uppercase tracking-wider text-muted hover:text-strong transition-colors cursor-pointer"
+                    className="flex items-center justify-between px-2 py-1 text-[12px] font-bold uppercase tracking-wider text-muted-foreground hover:text-strong transition-colors cursor-pointer"
                   >
                     <span>{group.label}</span>
                     {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
@@ -136,25 +137,27 @@ export function SidebarNavigation({
                         const { label, icon: Icon } = ALL_ITEMS[id]
                         // D-09 fix: strictly single active item
                         const active = currentTab === id
+                        const href = id === 'overview' ? '/' : `/${id}`
 
                         return (
-                          <button
+                          <Link
                             key={id}
-                            type="button"
-                            className={`cad-nav-item flex items-center gap-2.5 px-3 py-2 rounded-xl text-[12px] font-medium transition-colors cursor-pointer text-left ${
+                            href={href}
+                            className={`cad-nav-item flex items-center gap-2.5 px-3 py-2 rounded-xl text-[12px] font-medium transition-colors cursor-pointer text-left no-underline ${
                               active
-                                ? 'cad-nav-item-active bg-surface-raised font-bold text-strong border-l-4 border-brand-mint'
-                                : 'text-muted hover:text-strong hover:bg-surface-raised/50'
+                                ? 'cad-nav-item-active bg-surface-raised font-bold text-strong border-l-4 border-brand'
+                                : 'text-muted-foreground hover:text-strong hover:bg-surface-raised/50'
                             }`}
-                            onClick={() => {
+                            onClick={(e) => {
+                              e.preventDefault()
                               setCurrentTab(id)
                               onClose()
                             }}
                             aria-current={active ? 'page' : undefined}
                           >
-                            <Icon size={18} aria-hidden="true" className={active ? 'text-brand-mint' : ''} />
+                            <Icon size={18} aria-hidden="true" className={active ? 'text-brand' : ''} />
                             <span>{label}</span>
-                          </button>
+                          </Link>
                         )
                       })}
                     </div>
@@ -165,7 +168,7 @@ export function SidebarNavigation({
           </nav>
         </div>
 
-        <p className="cad-rail-note text-[12px] text-muted p-2 border-t border-border-control/20">
+        <p className="cad-rail-note text-[12px] text-muted-foreground p-2 border-t border-border-control/20">
           Clinical access is recorded in the immutable audit trail.
         </p>
       </aside>

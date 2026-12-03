@@ -21,6 +21,13 @@
         uri strip_prefix /api
         reverse_proxy api:4000
     }
+    handle /bff/* {
+        reverse_proxy api:4000
+    }
+    handle /api/bff/* {
+        uri strip_prefix /api
+        reverse_proxy api:4000
+    }
 
     # API → PostgREST
     handle /api/* {

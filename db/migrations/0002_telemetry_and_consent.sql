@@ -3,8 +3,6 @@
 -- NUT-04 Checkout Tool — Telemetry Gateway, Bronze Ingest & Consent Register
 -- References: Blueprint §3.3 (N3), §3.9 (N9), §4.2; ADR-005, ADR-008, ADR-012
 
-BEGIN;
-
 -- ---------------------------------------------------------------------------
 -- 1. Consent Register (Blueprint §3.9 N9, §4.2)
 -- Receipts: consent_register rows hold consent_ref, patient_ref, tenant_id,
@@ -210,10 +208,7 @@ GRANT EXECUTE ON FUNCTION public.ingest_telemetry_batch(jsonb, boolean) TO authe
 REVOKE UPDATE, DELETE ON public.telemetry_bronze FROM authenticated, service_role, public;
 REVOKE UPDATE, DELETE ON public.telemetry_bronze_default FROM authenticated, service_role, public;
 
-COMMIT;
-
 -- migrate:down
-BEGIN;
 DROP FUNCTION IF EXISTS public.ingest_telemetry_batch(jsonb, boolean);
 DROP TRIGGER IF EXISTS trg_prevent_telemetry_bronze_default_modification ON public.telemetry_bronze_default;
 DROP TRIGGER IF EXISTS trg_prevent_telemetry_bronze_modification ON public.telemetry_bronze;
@@ -224,4 +219,3 @@ DROP TABLE IF EXISTS public.telemetry_bronze CASCADE;
 DROP TABLE IF EXISTS public.telemetry_batch_idempotency CASCADE;
 DROP TABLE IF EXISTS public.telemetry_event_index CASCADE;
 DROP TABLE IF EXISTS public.consent_register CASCADE;
-COMMIT;

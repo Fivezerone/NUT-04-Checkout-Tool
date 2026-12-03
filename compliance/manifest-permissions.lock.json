@@ -1,0 +1,27 @@
+{
+  "schema": "nutriscore.manifest_permissions_lock/1.0",
+  "approved_by": "Security Lead",
+  "manifest_version": 3,
+  "permissions": ["alarms", "storage", "scripting", "sidePanel"],
+  "optional_permissions": [],
+  "host_permissions": [
+    "https://*.naivas.online/*",
+    "https://*.naivas.co.ke/*",
+    "https://*.carrefour.ke/*",
+    "https://*.carrefourkenya.com/*",
+    "https://*.quickmart.co.ke/*"
+  ],
+  "forbidden_permissions": [
+    "tabs",
+    "history",
+    "webRequest",
+    "cookies",
+    "clipboardRead",
+    "clipboardWrite",
+    "<all_urls>"
+  ],
+  "required_exclude_patterns": ["checkout/payment", "account", "login"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  }
+}

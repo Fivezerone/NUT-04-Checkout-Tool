@@ -1,113 +1,120 @@
-/* @license SPDX-License-Identifier: Apache-2.0 BackgroundServiceWorker ? Component Architecture v2.0 Orchestrates: NutriScoreDB -> DiseaseEngine */
+/* @license SPDX-License-Identifier: Apache-2.0
+ * BackgroundServiceWorker — Extension Service Worker
+ * Orchestrates NutriScoreDB, signed CatalogSync, safe 3-calendar-month retention,
+ * live session basket summaries, and plain-language DPT threshold advisories.
+ */
 
-// STAGE A (A-07): supabase.js removed from importScripts (deleted; decision 7).
-// TODO (Stage C): add oidc-client.js when OidcAuthProvider is implemented.
 importScripts(
   "obs/obs.js",
   "flags.js",
   "config.js",
+  "secure-token-store.js",
   "db.js",
-  "entitlement.js",
   "catalog-sync.js",
   "health-modes.js"
-  // F-12: engine/* removed — NutritionContextEngine / HealthFlags are NOT called by background.js.
-  // publish-catalog.mjs requires them via Node require(); keep the files, just don't parse them
-  // in the Service Worker where they cost ~23 KB (~2.3 MB/user/day at 100 SW wakes).
 );
 
-
-console.log("[NutriScore SW] Component Architecture v2.0 active.");
-
-// CAD Rollback — Extension Update & Storage Cleanup (Phase 6)
-// Clean up legacy consumer payment, entitlement, and profile keys on extension install or update.
-if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onInstalled) {
-  chrome.runtime.onInstalled.addListener(async (details) => {
-    try {
-      const obsoleteKeys = [
-        "nutri_entitlement",
-        "nutriscore_is_premium",
-        "activePaymentRef",
-        "activePaymentMethod",
-        "partial_onboarding",
-        "user_payment",
-        "user_health_profile",
-        "payment_reference",
-        "last_payment_timestamp"
-      ];
-      if (chrome.storage && chrome.storage.local) {
-        await chrome.storage.local.remove(obsoleteKeys);
-        if (DEBUG) console.log("[NutriScore SW] Cleaned obsolete consumer keys onInstalled:", details.reason);
-      }
-    } catch (err) {
-      console.warn("[NutriScore SW] Error cleaning storage onInstalled:", err);
-    }
-  });
-}
-
-// P5 perf fix: gate per-message logging behind a flag.
-// Flip to true in DevTools console (self.NUTRISCORE_DEBUG = true) when diagnosing issues.
-const DEBUG = (typeof self !== "undefined" && self.NUTRISCORE_DEBUG === true);
-
-// F-03: cap batch size to the agreed DTO budget (48-card page + 33% headroom = 64).
-// F-19: reject messages that exceed this to prevent unbounded Promise.all fan-out.
+const DEBUG = typeof self !== "undefined" && self.NUTRISCORE_DEBUG === true;
 const MAX_BATCH_ITEMS = 64;
+const OIDC_SESSION_KEY = "nutri_oidc_session";
 
-// D-05: module-level Supabase singleton — never create more than one client per SW lifetime.
-let _sb;
-let _sbReady; // Fix #5: promise that resolves after auth session rehydration.
-const sb = () => {
-  if (!_sb) {
-    _sb ??= NutriSupabase.create(NUTRI_CONFIG.API_URL, NUTRI_CONFIG.OIDC_ISSUER);
-    // Eagerly rehydrate session so callers never hit a null-session race.
-    _sbReady = _sb.auth.getSession().catch(() => {});
-  }
-  return _sb;
-};
-/** Awaitable initializer — call before any auth-dependent code path. */
-async function ensureSupabaseReady() {
-  sb();
-  await _sbReady;
-  return _sb;
+function computeRetentionCutoff(base = new Date()) {
+  const y = base.getFullYear();
+  const m = base.getMonth() - 3;
+  const d = base.getDate();
+  const target = new Date(y, m, 1, 0, 0, 0, 0);
+  const daysInTargetMonth = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+  target.setDate(Math.min(d, daysInTargetMonth));
+  return target.getTime();
 }
 
-// F-06: per-retailer high-water mark for cart snapshot capturedAt timestamps.
-// SW discards any SYNC_CART_STATE message whose capturedAt <= the last accepted one.
-// Reset on SW restart (cold wake) — intentional: no stale ordering across lifetimes.
-const _lastCartAt = {};
+function getSwApiClient() {
+  const apiRoot = (typeof NUTRI_CONFIG !== "undefined" && NUTRI_CONFIG.API_URL ? NUTRI_CONFIG.API_URL : "")
+    .replace(/\/+$/, "")
+    .replace(/\/rest\/v1$/i, "");
 
-// D-05: 30-second tier memo — one resolveTier call per batch, not per item.
-let _tier, _tierAt = 0;
-async function currentTier() {
-  if (_tier && Date.now() - _tierAt < 30_000) return _tier;
-  try {
-    let userId;
+  async function getSession() {
+    if (typeof chrome === "undefined" || !chrome.storage?.local) {
+      return { data: { session: null } };
+    }
     try {
-      const sessionDataStr = (await chrome.storage.local.get('nutri_oidc_session'))['nutri_oidc_session'];
-      if (sessionDataStr) userId = JSON.parse(sessionDataStr)?.user?.id;
-    } catch(e) {}
-    if (!userId) userId = (await sb().auth.getSession()).data?.session?.user?.id;
-    _tier = (await NutriEntitlement.resolveTier(userId)).tier;
-  } catch {
-    _tier = 'basic';
+      const res = await chrome.storage.local.get(OIDC_SESSION_KEY);
+      const raw = res?.[OIDC_SESSION_KEY];
+      if (!raw) return { data: { session: null } };
+      const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+      return { data: { session: parsed || null } };
+    } catch {
+      return { data: { session: null } };
+    }
   }
-  _tierAt = Date.now();
-  return _tier;
+
+  return {
+    auth: {
+      getSession,
+      setSession: async () => ({ error: null }),
+    },
+    from: (table) => {
+      const params = new URLSearchParams();
+      let wantSingle = false;
+      let signalRef = null;
+      const builder = {
+        select: (cols = "*") => { params.set("select", cols); return builder; },
+        eq: (col, val) => { params.set(col, `eq.${val}`); return builder; },
+        gt: (col, val) => { params.set(col, `gt.${val}`); return builder; },
+        lte: (col, val) => { params.set(col, `lte.${val}`); return builder; },
+        order: (col, opts) => {
+          params.set("order", `${col}.${opts?.ascending === false ? "desc" : "asc"}`);
+          return builder;
+        },
+        range: (fromIdx, toIdx) => {
+          params.set("offset", String(fromIdx));
+          params.set("limit", String(toIdx - fromIdx + 1));
+          return builder;
+        },
+        abortSignal: (sig) => { signalRef = sig; return builder; },
+        single: () => { wantSingle = true; return exec(); },
+        then: (resolve, reject) => exec().then(resolve, reject),
+      };
+
+      async function exec() {
+        try {
+          if (!apiRoot) return { data: wantSingle ? null : [], error: { message: "API_URL unconfigured" } };
+          const { data: { session } } = await getSession();
+          const headers = { Accept: wantSingle ? "application/vnd.pgrst.object+json" : "application/json" };
+          if (session?.access_token) headers.Authorization = `Bearer ${session.access_token}`;
+          const url = `${apiRoot}/${table}?${params.toString()}`;
+          const resp = await fetch(url, { headers, signal: signalRef || undefined });
+          if (resp.status === 404 || resp.status === 406) {
+            return { data: wantSingle ? null : [], error: wantSingle ? { code: "PGRST116", message: "Not found" } : null };
+          }
+          if (resp.status === 401 || resp.status === 403) {
+            return { data: wantSingle ? null : [], error: { code: "42501", message: "Permission denied" } };
+          }
+          if (!resp.ok) return { data: wantSingle ? null : [], error: { message: `HTTP ${resp.status}` } };
+          const data = await resp.json();
+          return { data, error: null };
+        } catch (err) {
+          return { data: wantSingle ? null : [], error: err };
+        }
+      }
+
+      return builder;
+    },
+  };
 }
 
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes['nutri_oidc_session']) {
-    sb().auth.getSession(); // trigger re-read from storage
-    _tierAt = 0; // invalidate tier memo
-  }
-});
-
+const _lastCartAt = {};
 let storageReadyPromise = null;
+
 function ensureStorageReady() {
   if (!storageReadyPromise) {
     storageReadyPromise = (async () => {
       if (typeof NutriScoreDB === "undefined") throw new Error("LOCAL_DB_UNAVAILABLE");
       await NutriScoreDB.ensureReady?.();
-    })().catch(e => { storageReadyPromise = null; throw e; });
+    })().catch((e) => {
+      storageReadyPromise = null;
+      throw e;
+    });
   }
   return storageReadyPromise;
 }
@@ -118,212 +125,303 @@ function ensureCatalogReady() {
     catalogReadyPromise = (async () => {
       await ensureStorageReady();
       try {
-        // F-01: do NOT call NutriEntitlement.refresh() here.
-        // Entitlement is refreshed by the 'entitlement-refresh' alarm (every 12 h).
-        // A plain wake makes 0 network requests unless the catalog or entitlement alarm fires.
-        await NutriCatalogSync?.ensureReady?.();
-        console.log("[NutriScore SW] Catalog synced and ready.");
+        if (typeof NutriCatalogSync !== "undefined" && NutriCatalogSync.ensureReady) {
+          await NutriCatalogSync.ensureReady();
+        }
       } catch (e) {
-        console.warn("[NutriScore SW] catalog unavailable; local DB remains usable:", e);
+        console.warn("[NutriScore SW] catalog sync unavailable; local DB remains usable:", e);
       }
     })();
   }
   return catalogReadyPromise;
 }
 
-// ── M2/L2: Alarm-driven retry & cache eviction ────────────────────────────────
-// Registered synchronously at the top level so the listener is always attached
-// even on a cold SW wake, per MV3's requirement for top-level event registration.
-chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name === "entitlement-refresh") {
-    // F-01/F-16: entitlement network call happens ONLY when this alarm fires (every 12 h),
-    // not on every SW wake. This reduces entitlement POST calls by ~99%.
-    try {
-      if (typeof NutriEntitlement !== "undefined") {
-        _tierAt = 0; // invalidate memo so next currentTier() re-resolves from fresh token
-        await NutriEntitlement.refresh();
-        console.log("[NutriScore SW] Entitlement refreshed via alarm.");
-      }
-    } catch (e) {
-      console.warn("[NutriScore SW] entitlement-refresh alarm failed:", e.message);
+async function runRetentionPurge() {
+  try {
+    await ensureStorageReady();
+    if (typeof NutriScoreDB !== "undefined" && NutriScoreDB.purgeLedgerOlderThan) {
+      await NutriScoreDB.purgeLedgerOlderThan(computeRetentionCutoff());
     }
-    return;
+  } catch (err) {
+    console.warn("[NutriScore SW] Ledger retention purge failed:", err);
   }
-
-  if (alarm.name === "retry-cart-sync") {
-    // Drain any pending cart-sync jobs persisted before the previous SW was killed.
-    try {
-      await ensureStorageReady();
-      if (typeof NutriScoreDB === "undefined" || !NutriScoreDB.getPendingCartSyncs) return;
-      const pending = await NutriScoreDB.getPendingCartSyncs();
-      if (!pending?.length) return;
-      for (const job of pending) {
-        try {
-          await NutriScoreDB.syncCart(job.retailer, job.items);
-          await NutriScoreDB.clearPendingCartSync(job.id);
-          chrome.runtime.sendMessage({ action: "CART_UPDATED" }).catch(() => { });
-          console.log(`[NutriScore SW] Alarm retry succeeded for pending cart-sync job ${job.id}.`);
-        } catch (e) {
-          console.warn("[NutriScore SW] Alarm cart-sync retry failed, will try again on next alarm:", e.message);
-        }
-      }
-    } catch (e) {
-      console.warn("[NutriScore SW] Alarm retry aborted (DB init failed):", e.message);
-    }
-    return;
-  }
-
-  if (alarm.name === "cache-eviction") {
-    // Evict product_cache entries older than 7 days.
-    // Moved from the hot cacheProduct() write path (was a Math.random() < 0.05 coin-flip).
-    try {
-      await ensureStorageReady();
-      if (typeof NutriScoreDB === "undefined" || !NutriScoreDB.evictStaleCacheEntries) return;
-      await NutriScoreDB.evictStaleCacheEntries();
-    } catch (e) {
-      console.warn("[NutriScore SW] Cache eviction alarm failed:", e.message);
-    }
-    return;
-  }
-  if (alarm.name === "ledger-retention") {
-    // ADR-005, Decision 4 & §4.10: 3 calendar months device storage ceiling
-    try {
-      await ensureStorageReady();
-      if (typeof NutriScoreDB === "undefined" || !NutriScoreDB.purgeLedgerOlderThan) return;
-      const now = new Date();
-      now.setHours(0, 0, 0, 0);
-      now.setMonth(now.getMonth() - 3);
-      const threeCalendarMonthsCutoff = now.getTime();
-      await NutriScoreDB.purgeLedgerOlderThan(threeCalendarMonthsCutoff);
-    } catch (e) {
-      console.warn("[NutriScore SW] Ledger retention alarm failed:", e.message);
-    }
-    return;
-  }
-
-  if (alarm.name === "flags-refresh") {
-    // Blueprint §3.8: signed feature flag polling every 5 minutes
-    try {
-      if (typeof NutriFlags !== "undefined") {
-        await NutriFlags.refreshFlags();
-      }
-    } catch (e) {
-      console.warn("[NutriScore SW] Flags refresh alarm failed:", e.message);
-    }
-    return;
-  }
-
-  if (alarm.name === "telemetry-flush") {
-    // Blueprint §2.8: Telemetry queue flush every 15 minutes
-    try {
-      await ensureStorageReady();
-      if (typeof NutriScoreDB !== "undefined" && NutriScoreDB.flushTelemetryQueue) {
-        await NutriScoreDB.flushTelemetryQueue();
-      }
-    } catch (e) {
-      console.warn("[NutriScore SW] Telemetry flush alarm failed:", e.message);
-    }
-    return;
-  }
-});
-
-// F-01/F-16: boot sequence — 0 network calls on a plain wake.
-// - entitlement-refresh alarm runs every 12 h (was: on every wake = ~100 POSTs/day)
-// - catalog-sync only runs when the manifest version changes
-// - ledger-retention purges entries older than 90 days once daily
-// - flags-refresh polls every 5 minutes (fail-static)
-// - telemetry-flush flushes durable telemetry queue every 15 minutes (Blueprint §2.8)
-// chrome.alarms.create is idempotent when the alarm already exists.
-chrome.alarms.create("entitlement-refresh", { periodInMinutes: 12 * 60 }); // 12 h
-chrome.alarms.create("cache-eviction",      { periodInMinutes: 24 * 60 }); // daily
-chrome.alarms.create("ledger-retention",    { periodInMinutes: 24 * 60 }); // daily
-chrome.alarms.create("flags-refresh",       { periodInMinutes: 5 });       // 5 min
-chrome.alarms.create("telemetry-flush",     { periodInMinutes: 15 });      // 15 min
-
-if (typeof NutriFlags !== "undefined") {
-  NutriFlags.loadFlags().catch(() => {});
 }
 
-// F-11: wire the SW singleton into NutriEntitlement and NutriCatalogSync so
-// refresh() and sync() never create their own Supabase clients.
-// Must run before the first alarm fires or ensureCatalogReady() is called.
-if (typeof NutriEntitlement   !== "undefined" && NutriEntitlement.init)   NutriEntitlement.init(sb);
-if (typeof NutriCatalogSync   !== "undefined" && NutriCatalogSync.init)   NutriCatalogSync.init(sb);
+async function cleanObsoleteKeysAndPurge() {
+  try {
+    const obsoleteKeys = [
+      "nutri_entitlement",
+      "nutriscore_is_premium",
+      "activePaymentRef",
+      "activePaymentMethod",
+      "partial_onboarding",
+      "user_payment",
+      "user_health_profile",
+      "payment_reference",
+      "last_payment_timestamp",
+    ];
+    if (chrome?.storage?.local) {
+      await chrome.storage.local.remove(obsoleteKeys);
+    }
+  } catch (err) {
+    console.warn("[NutriScore SW] Error cleaning storage:", err);
+  }
+  await runRetentionPurge();
+}
 
-// Open DB and start catalog sync. No entitlement network call here.
+if (typeof chrome !== "undefined" && chrome.runtime) {
+  chrome.runtime.onInstalled?.addListener(() => {
+    cleanObsoleteKeysAndPurge().catch((e) => console.warn("[NutriScore SW] onInstalled error:", e));
+  });
+  chrome.runtime.onStartup?.addListener(() => {
+    runRetentionPurge().catch((e) => console.warn("[NutriScore SW] onStartup error:", e));
+  });
+}
+
+async function computeDptAdvisories(prof) {
+  const defaultBounds = {
+    sodium_mg_per_100g_max: 600,
+    sugars_g_per_100g_max: 10,
+    sat_fat_g_per_100g_max: 5,
+    potassium_mg_per_100g_max: null,
+  };
+  let bounds = defaultBounds;
+  try {
+    if (chrome?.storage?.local) {
+      const res = await chrome.storage.local.get("active_dpt_bounds");
+      if (res?.active_dpt_bounds && typeof res.active_dpt_bounds === "object") {
+        bounds = { ...defaultBounds, ...res.active_dpt_bounds };
+      }
+    }
+  } catch (err) {
+    console.debug("[NutriScore SW] Failed reading DPT bounds; using baseline:", err);
+  }
+
+  const warnings = [];
+  if (prof?.sodium_mg != null && bounds.sodium_mg_per_100g_max != null && prof.sodium_mg > bounds.sodium_mg_per_100g_max) {
+    warnings.push({
+      nutrient: "sodium",
+      condition: `Sodium (${prof.sodium_mg} mg/100g) exceeds ${bounds.sodium_mg_per_100g_max} mg ceiling`,
+      triggerQuantity: `${prof.sodium_mg} mg`,
+    });
+  }
+  if (prof?.sugars_g != null && bounds.sugars_g_per_100g_max != null && prof.sugars_g > bounds.sugars_g_per_100g_max) {
+    warnings.push({
+      nutrient: "sugars",
+      condition: `Sugars (${prof.sugars_g} g/100g) exceed ${bounds.sugars_g_per_100g_max} g ceiling`,
+      triggerQuantity: `${prof.sugars_g} g`,
+    });
+  }
+  if (prof?.sat_fat_g != null && bounds.sat_fat_g_per_100g_max != null && prof.sat_fat_g > bounds.sat_fat_g_per_100g_max) {
+    warnings.push({
+      nutrient: "saturated fat",
+      condition: `Saturated fat (${prof.sat_fat_g} g/100g) exceeds ${bounds.sat_fat_g_per_100g_max} g ceiling`,
+      triggerQuantity: `${prof.sat_fat_g} g`,
+    });
+  }
+  if (prof?.potassium_mg != null && bounds.potassium_mg_per_100g_max != null && prof.potassium_mg > bounds.potassium_mg_per_100g_max) {
+    warnings.push({
+      nutrient: "potassium",
+      condition: `Potassium (${prof.potassium_mg} mg/100g) exceeds ${bounds.potassium_mg_per_100g_max} mg ceiling`,
+      triggerQuantity: `${prof.potassium_mg} mg`,
+    });
+  }
+  return warnings;
+}
+
+const GRADE_SCORE_WEIGHTS = { A: 1, B: 2, C: 3, D: 4, E: 5 };
+const VALID_LETTER_GRADES = ["A", "B", "C", "D", "E"];
+
+async function syncSessionBasketSummary(scopeRetailer = null) {
+  if (typeof chrome === "undefined" || !chrome.storage?.session) return;
+  try {
+    await ensureStorageReady();
+    if (typeof NutriScoreDB === "undefined" || !NutriScoreDB.getAllEntries) return;
+    const all = await NutriScoreDB.getAllEntries();
+    const active = all.filter(
+      (r) =>
+        r.status === "in_cart" &&
+        (!scopeRetailer || (r.retailer || "").toUpperCase() === scopeRetailer.toUpperCase()),
+    );
+
+    const basketItems = [];
+    let gradeSum = 0;
+    let gradedCount = 0;
+    let alertCount = 0;
+
+    for (const row of active) {
+      const snap = row.nutritionSnapshot || {};
+      const advisories = await computeDptAdvisories({
+        sodium_mg: snap.sodiumMg ?? null,
+        sugars_g: snap.sugarsG ?? null,
+        sat_fat_g: snap.satFatG ?? null,
+        potassium_mg: snap.potassiumMg ?? null,
+      });
+      const flags = advisories.map((a) => a.condition);
+      if (flags.length > 0) alertCount++;
+
+      const rawGrade = (row.gradeSnapshot || "").toUpperCase();
+      const validGrade = VALID_LETTER_GRADES.includes(rawGrade) ? rawGrade : null;
+      if (validGrade) {
+        gradeSum += GRADE_SCORE_WEIGHTS[validGrade];
+        gradedCount++;
+      }
+
+      basketItems.push({
+        id: row.retailerProductId || row.productId || row.id,
+        name: row.name || "Unknown Product",
+        price: Number(row.priceSnapshot || 0) * Number(row.quantity || 1),
+        grade: validGrade || "UNKNOWN",
+        scoringStatus: row.scoringStatus || (validGrade ? "computed" : "not_attempted"),
+        flags,
+        swapCandidate: null,
+      });
+    }
+
+    const avgGrade =
+      gradedCount > 0
+        ? VALID_LETTER_GRADES[Math.min(Math.max(Math.round(gradeSum / gradedCount), 1), 5) - 1]
+        : null;
+
+    await chrome.storage.session.set({
+      current_basket: basketItems,
+      basket_grade: avgGrade,
+      basket_alert_count: alertCount,
+    });
+  } catch (err) {
+    console.warn("[NutriScore SW] syncSessionBasketSummary failed:", err);
+  }
+}
+
+if (typeof chrome !== "undefined" && chrome.alarms) {
+  chrome.alarms.onAlarm?.addListener(async (alarm) => {
+    if (alarm.name === "retry-cart-sync") {
+      try {
+        await ensureStorageReady();
+        const pending = await NutriScoreDB.getPendingCartSyncs?.();
+        if (!pending?.length) return;
+        for (const job of pending) {
+          try {
+            await NutriScoreDB.syncCart(job.retailer, job.items);
+            await NutriScoreDB.clearPendingCartSync(job.id);
+            await syncSessionBasketSummary(job.retailer);
+            chrome.runtime.sendMessage({ action: "CART_UPDATED" }).catch(() => {});
+          } catch (e) {
+            console.warn("[NutriScore SW] Alarm cart-sync retry failed:", e.message);
+          }
+        }
+      } catch (e) {
+        console.warn("[NutriScore SW] Alarm retry aborted:", e.message);
+      }
+      return;
+    }
+
+    if (alarm.name === "cache-eviction") {
+      try {
+        await ensureStorageReady();
+        await NutriScoreDB.evictStaleCacheEntries?.();
+      } catch (e) {
+        console.warn("[NutriScore SW] Cache eviction alarm failed:", e.message);
+      }
+      return;
+    }
+
+    if (alarm.name === "ledger-retention") {
+      await runRetentionPurge();
+      return;
+    }
+
+    if (alarm.name === "flags-refresh") {
+      try {
+        await self.NutriFlags?.refreshFlags?.();
+      } catch (e) {
+        console.warn("[NutriScore SW] Flags refresh alarm failed:", e.message);
+      }
+      return;
+    }
+
+    if (alarm.name === "telemetry-flush") {
+      try {
+        await ensureStorageReady();
+        await NutriScoreDB.flushTelemetryQueue?.();
+      } catch (e) {
+        console.warn("[NutriScore SW] Telemetry flush alarm failed:", e.message);
+      }
+    }
+  });
+
+  chrome.alarms.create?.("cache-eviction", { periodInMinutes: 24 * 60 });
+  chrome.alarms.create?.("ledger-retention", { periodInMinutes: 24 * 60 });
+  chrome.alarms.create?.("flags-refresh", { periodInMinutes: 5 });
+  chrome.alarms.create?.("telemetry-flush", { periodInMinutes: 15 });
+}
+
+if (typeof NutriFlags !== "undefined") {
+  NutriFlags.loadFlags?.().catch(() => {});
+}
+
+if (typeof NutriCatalogSync !== "undefined" && NutriCatalogSync.init) {
+  NutriCatalogSync.init(getSwApiClient);
+}
+
 ensureCatalogReady();
 
-// buildPatientProfile and reevaluateCachedProduct were deleted. Disease fields are no longer cached.
-
-/**
- * SMELL-003: Extracted helper — build the nutritional_profile_display DTO
- * from a raw Nutrition object. Pure data transformation, no side effects.
- *
- * @param {object} nutrition - The Nutrition sub-object from a grocery product.
- * @returns {object} Flat display-ready nutrient object.
- */
 function buildNutritionalProfileDisplay(nutrition) {
   const parseNumeric = (val) => {
     if (val == null) return null;
     const parsed = parseFloat(val);
     return isNaN(parsed) ? null : parsed;
   };
-  // D-19: round kJ to avoid float noise (e.g. EnergyKcal * 4.184 = 1255.2000000000002)
   const round0 = (v) => (v == null ? null : Math.round(v));
   return {
-    energy_kj:    round0(parseNumeric(nutrition.EnergyKJ ?? (nutrition.EnergyKcal != null ? nutrition.EnergyKcal * 4.184 : null))),
-    fat_g:        parseNumeric(nutrition.FatG),
-    sat_fat_g:    parseNumeric(nutrition.SaturatedFatG),
-    carbs_g:      parseNumeric(nutrition.CarbohydratesG),
-    sugars_g:     parseNumeric(nutrition.SugarsG),
-    fibre_g:      parseNumeric(nutrition.FibreG),
-    protein_g:    parseNumeric(nutrition.ProteinG),
-    sodium_mg:    parseNumeric(nutrition.SodiumMG ?? nutrition.Sodium?.ValueMG),
+    energy_kj: round0(parseNumeric(nutrition.EnergyKJ ?? (nutrition.EnergyKcal != null ? nutrition.EnergyKcal * 4.184 : null))),
+    fat_g: parseNumeric(nutrition.FatG),
+    sat_fat_g: parseNumeric(nutrition.SaturatedFatG),
+    carbs_g: parseNumeric(nutrition.CarbohydratesG),
+    sugars_g: parseNumeric(nutrition.SugarsG),
+    fibre_g: parseNumeric(nutrition.FibreG),
+    protein_g: parseNumeric(nutrition.ProteinG),
+    sodium_mg: parseNumeric(nutrition.SodiumMG ?? nutrition.Sodium?.ValueMG),
     potassium_mg: parseNumeric(nutrition.PotassiumMG ?? nutrition.Potassium?.ValueMG),
   };
 }
 
-// F-03: hoist settings + tier resolution to once per batch so N-card batches
-// don't each fire a 9-read getSettings() + JWT verify inside getProductInfo().
 async function getBatchContext() {
   await ensureCatalogReady();
   const settings = await (NutriScoreDB.getSettings
     ? NutriScoreDB.getSettings()
-    : { diabetes: true, hypertension: true, kidney: true, activeTheme: "general" });
-  let tier = "basic";
-  if (typeof NutriEntitlement !== "undefined") tier = await currentTier();
-  settings.isPremium = (tier === "premium");
-  return { settings, tier };
+    : { diabetes: false, hypertension: false, kidney: false, obesity: false, activeTheme: "general" });
+  return { settings };
+}
+
+async function appendThresholdAdvisories(result, activeTheme) {
+  result.activeTheme = activeTheme || "general";
+  result.diseaseAssessment = {};
+  result.diseaseWarnings = await computeDptAdvisories(result.nutritional_profile_display);
+  result.diseaseDisclaimer =
+    result.diseaseWarnings.length > 0
+      ? "Assesses dietary composition against numerical benchmarks. Informational only, not medical advice."
+      : "";
+  return result;
 }
 
 async function getProductInfo(payload, retailerCode, ctx = null) {
-  // F-03: accept pre-resolved ctx (settings + tier) from getBatchContext().
-  // When ctx is null (single-card CHECK_PRODUCT_SCORE path), resolve here as before.
-  let settings, tier;
+  let settings;
   if (ctx) {
-    ({ settings, tier } = ctx);
+    ({ settings } = ctx);
   } else {
-    await ensureCatalogReady();
-    settings = await (NutriScoreDB.getSettings
-      ? NutriScoreDB.getSettings()
-      : { diabetes: true, hypertension: true, kidney: true, activeTheme: "general" });
-    // D-05: use singleton client + memoised tier (eliminates N-parallel-client refresh storm)
-    tier = "basic";
-    if (typeof NutriEntitlement !== "undefined") tier = await currentTier();
-    settings.isPremium = (tier === "premium");
+    ({ settings } = await getBatchContext());
   }
 
   const product_name = payload.product_name || payload.name || "";
   const retailer_product_id = payload.retailer_product_id || payload.id || null;
   const url = payload.url || null;
-  const price = payload.price ?? null;
-  const name_hash = payload.name_hash || null;
   const cacheKey = retailer_product_id || url || product_name;
 
   if (cacheKey && typeof NutriScoreDB !== "undefined" && NutriScoreDB.getCachedProduct) {
     const cached = await NutriScoreDB.getCachedProduct(cacheKey);
     if (cached) {
-      return await appendPremiumAssessment(cached, retailerCode, cached.productId, settings.activeTheme, tier);
+      return await appendThresholdAdvisories(cached, settings.activeTheme);
     }
   }
 
@@ -331,7 +429,7 @@ async function getProductInfo(payload, retailerCode, ctx = null) {
     retailerCode,
     retailer_product_id || null,
     url || null,
-    product_name || null
+    product_name || null,
   );
 
   if (!matchResult.matched) {
@@ -340,11 +438,9 @@ async function getProductInfo(payload, retailerCode, ctx = null) {
 
   const groceryProduct = matchResult.product;
   const interpretation = NutriScoreDB.interpretProduct(groceryProduct);
-
   const nutrition = groceryProduct.Nutrition || {};
   const identity = groceryProduct.Identity || {};
 
-  const productId = identity.ProductID || groceryProduct.GroceryProductID || payload.retailer_product_id;
   const isExcluded = !interpretation.canDisplayGrade;
   let grade = "UNKNOWN";
   let scoringStatus = interpretation.scoringStatus || "not_attempted";
@@ -356,287 +452,172 @@ async function getProductInfo(payload, retailerCode, ctx = null) {
     plausibleFields = gradeResult.plausibleFields || [];
   }
 
+  const catalogMeta = await NutriScoreDB.getCatalogMeta?.().catch(() => null);
+
   const result = {
     productId: identity.ProductID || groceryProduct.GroceryProductID || payload.retailer_product_id,
     product_name: identity.ProductName || product_name,
     retailer: retailerCode,
     nutriscore_grade: grade,
-    scoringStatus: scoringStatus,
-    plausibleFields: plausibleFields,
+    scoringStatus,
+    plausibleFields,
     score: 0,
     score_details: {},
     fsaCategory: interpretation.nutrientAlgorithmVariant || "GENERAL_FOOD",
     displayCategory: interpretation.foodCategory || "Uncategorized",
-    isExcluded: isExcluded,
+    isExcluded,
     algorithmVersion: "FSA-NPS-2023",
+    catalogVersion: catalogMeta?.version || "local",
     nutritional_profile_display: buildNutritionalProfileDisplay(nutrition),
-    confidence:                    interpretation.evidenceTier,
-    canDisplayGrade:               interpretation.canDisplayGrade,
-    validationStatus:              interpretation.validationStatus,
-    evidenceTier:                  interpretation.evidenceTier,
-    // D-19: copy evidenceLevel so flyout shows correct provenance (not always 'Unknown')
-    evidenceLevel:                 interpretation.evidenceLevel,
-    valueSpecificity:              interpretation.valueSpecificity,
+    confidence: interpretation.evidenceTier,
+    canDisplayGrade: interpretation.canDisplayGrade,
+    validationStatus: interpretation.validationStatus,
+    evidenceTier: interpretation.evidenceTier,
+    evidenceLevel: interpretation.evidenceLevel,
+    valueSpecificity: interpretation.valueSpecificity,
     categoryPlausibilityCheck: interpretation.categoryPlausibilityCheck,
     energyConsistencyCheck: interpretation.energyConsistencyCheck,
     saltSodiumConsistencyCheck: interpretation.saltSodiumConsistencyCheck,
     dataQualityFlags: interpretation.dataQualityFlags,
     sourceReference: interpretation.sourceReference,
-    packSizeUnit: groceryProduct.Packaging?.PackSizeUnit || (interpretation.foodCategory === "BEVERAGE" ? "ml" : "g"),
+    packSizeUnit:
+      groceryProduct.Packaging?.PackSizeUnit || (interpretation.foodCategory === "BEVERAGE" ? "ml" : "g"),
     matchInfo: {
       matched: matchResult.matched,
       matchMethod: matchResult.matchMethod,
       confidence: matchResult.confidence,
-    }
+    },
   };
 
   if (cacheKey && typeof NutriScoreDB !== "undefined" && NutriScoreDB.saveProduct) {
-    // D-20: clone before enrichment so tier/isPremium/activeTheme don't race into the cache
     NutriScoreDB.saveProduct(cacheKey, structuredClone(result)).catch(() => {});
   }
 
-  return await appendPremiumAssessment(result, retailerCode, productId, settings.activeTheme, tier);
+  return await appendThresholdAdvisories(result, settings.activeTheme);
 }
 
-async function appendPremiumAssessment(result, retailerCode, productId, activeTheme, tier) {
-  result.activeTheme = activeTheme || "general";
-  result.isPremium = (tier === "premium");
-  result.tier = tier;
-  result.upsell = (tier === "basic" && result.activeTheme !== "general");
+if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (DEBUG) console.log("[NutriScore SW] Action:", message.action);
 
-  // SECURITY INVARIANT: Always zero out these fields first.
-  // If the product was passed from a cache created while the user was premium,
-  // we must not leak the old diseaseWarnings if their tier is now basic.
-  result.diseaseAssessment = {};
-  result.diseaseWarnings = [];
-  result.diseaseDisclaimer = "";
-
-  if (result.activeTheme !== "general") {
-    const mode = self.NutriHealthModes && self.NutriHealthModes[result.activeTheme];
-    if (mode && mode.engineKey) {
-      try {
-        const assessments = await NutriScoreDB.getPremiumAssessment(retailerCode, productId);
-        if (assessments && assessments[mode.engineKey]) {
-          const ass = assessments[mode.engineKey];
-          result.diseaseAssessment = ass.diseaseAssessment || {};
-          result.diseaseWarnings = ass.warnings || [];
-          
-          if (result.diseaseWarnings.length > 0) {
-            const meta = await NutriScoreDB.getCatalogMeta();
-            result.diseaseDisclaimer = meta ? meta.disclaimer : "";
-          }
-        }
-      } catch (e) {
-        console.warn("[NutriScore SW] Error reading premium assessment:", e);
+    if (message.action === "OPEN_SIDE_PANEL_SWAPS") {
+      const tabId = sender.tab?.id;
+      if (chrome.sidePanel?.open && tabId) {
+        chrome.sidePanel.open({ tabId }, () => {
+          chrome.runtime
+            .sendMessage({
+              action: "FOCUS_SWAP_CANDIDATES",
+              payload: message.payload || message,
+            })
+            .catch(() => {});
+        });
       }
-    }
-
-    // Dynamic threshold evaluation fallback:
-    // Ensures health alerts render whenever any condition is active except general wellness.
-    if (!result.diseaseWarnings || result.diseaseWarnings.length === 0) {
-      const prof = result.nutritional_profile_display || {};
-      const warnings = [];
-      const theme = result.activeTheme;
-
-      if (theme === "diabetes") {
-        const sugar = prof.sugars_g;
-        if (sugar !== null && sugar !== undefined && sugar > 22.5) {
-          warnings.push({
-            disease: "Diabetes Risk",
-            condition: "High sugar (>22.5g per 100g)",
-            triggerQuantity: `${sugar}g`
-          });
-        }
-        const carbs = prof.carbs_g;
-        if (carbs !== null && carbs !== undefined && carbs > 60.0) {
-          warnings.push({
-            disease: "Diabetes Risk",
-            condition: "High carbohydrates (>60g per 100g)",
-            triggerQuantity: `${carbs}g`
-          });
-        }
-        const energyKcal = prof.energy_kj ? Math.round(prof.energy_kj / 4.184) : null;
-        if (energyKcal !== null && energyKcal > 400.0) {
-          warnings.push({
-            disease: "Diabetes Risk",
-            condition: "High calories (>400kcal per 100g)",
-            triggerQuantity: `${energyKcal}kcal`
-          });
-        }
-      } else if (theme === "hypertension") {
-        const sodium = prof.sodium_mg;
-        if (sodium !== null && sodium !== undefined && sodium > 600.0) {
-          warnings.push({
-            disease: "Hypertension Risk",
-            condition: "High sodium (>600mg per 100g)",
-            triggerQuantity: `${sodium}mg`
-          });
-        }
-        const satFat = prof.sat_fat_g;
-        if (satFat !== null && satFat !== undefined && satFat > 5.0) {
-          warnings.push({
-            disease: "Hypertension Risk",
-            condition: "High saturated fat (>5g per 100g)",
-            triggerQuantity: `${satFat}g`
-          });
-        }
-      } else if (theme === "kidney") {
-        const sodium = prof.sodium_mg;
-        if (sodium !== null && sodium !== undefined && sodium > 600.0) {
-          warnings.push({
-            disease: "Kidney Risk",
-            condition: "High sodium (>600mg per 100g)",
-            triggerQuantity: `${sodium}mg`
-          });
-        }
-        const potassium = prof.potassium_mg;
-        if (potassium !== null && potassium !== undefined && potassium > 200.0) {
-          warnings.push({
-            disease: "Kidney Risk",
-            condition: "High potassium (>200mg per 100g)",
-            triggerQuantity: `${potassium}mg`
-          });
-        }
-        const protein = prof.protein_g;
-        if (protein !== null && protein !== undefined && protein > 15.0) {
-          warnings.push({
-            disease: "Kidney Risk",
-            condition: "High protein (>15g per 100g)",
-            triggerQuantity: `${protein}g`
-          });
-        }
-      } else if (theme === "obesity") {
-        const energyKcal = prof.energy_kj ? Math.round(prof.energy_kj / 4.184) : null;
-        if (energyKcal !== null && energyKcal > 400.0) {
-          warnings.push({
-            disease: "Obesity Risk",
-            condition: "High calories (>400kcal per 100g)",
-            triggerQuantity: `${energyKcal}kcal`
-          });
-        }
-        const sugar = prof.sugars_g;
-        if (sugar !== null && sugar !== undefined && sugar > 22.5) {
-          warnings.push({
-            disease: "Obesity Risk",
-            condition: "High sugar (>22.5g per 100g)",
-            triggerQuantity: `${sugar}g`
-          });
-        }
-        const satFat = prof.sat_fat_g;
-        if (satFat !== null && satFat !== undefined && satFat > 5.0) {
-          warnings.push({
-            disease: "Obesity Risk",
-            condition: "High saturated fat (>5g per 100g)",
-            triggerQuantity: `${satFat}g`
-          });
-        }
-      }
-
-      result.diseaseWarnings = warnings;
-      if (warnings.length > 0 && !result.diseaseDisclaimer) {
-        result.diseaseDisclaimer = "Assesses dietary composition against nutritional benchmarks for your selected focus. Informational only, not medical advice.";
-      }
-    }
-  }
-
-  return result;
-}
-
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (DEBUG) console.log("[NutriScore SW] Action:", message.action);
-
-  if (message.action === "CHECK_TIER") {
-    (async () => {
-      let tier = "basic";
-      if (typeof NutriEntitlement !== "undefined") {
-        try {
-          let userId = message.userId;
-          if (!userId) {
-            try {
-              const sessionDataStr = (await chrome.storage.local.get('nutri_oidc_session'))['nutri_oidc_session'];
-              if (sessionDataStr) userId = JSON.parse(sessionDataStr)?.user?.id;
-            } catch(e) {}
-          }
-          if (!userId) userId = (await sb().auth.getSession()).data?.session?.user?.id;
-          const res = await NutriEntitlement.resolveTier(userId);
-          tier = res.tier;
-        } catch (err) {
-          console.warn("[NutriScore SW] CHECK_TIER error:", err);
-        }
-      }
-      sendResponse({ tier });
-    })();
-    return true;
-  }
-
-  // D-04: UI calls this right after savePremiumStatus() to trigger immediate
-  // token adoption in the SW, eliminating activation lag.
-  if (message.action === 'REFRESH_ENTITLEMENT') {
-    (async () => {
-      let tier = 'basic';
-      if (typeof NutriEntitlement !== 'undefined') {
-        try {
-          // D-05: invalidate tier memo on refresh so the next currentTier() call re-resolves
-          _tierAt = 0;
-          tier = await NutriEntitlement.refresh();
-        } catch (err) {
-          console.warn('[NutriScore SW] REFRESH_ENTITLEMENT error:', err);
-        }
-      }
-      sendResponse({ tier });
-    })();
-    return true;
-  }
-
-  // D-14 / EXT-14: Open the side panel to view swap candidates from the SW
-  // (content-script calls sendMessage — cannot call sidePanel.open directly)
-  if (message.action === 'OPEN_SIDE_PANEL_SWAPS') {
-    const tabId = sender.tab?.id;
-    if (typeof chrome !== 'undefined' && chrome.sidePanel?.open && tabId) {
-      chrome.sidePanel.open({ tabId }, () => {
-        chrome.runtime.sendMessage({
-          action: 'FOCUS_SWAP_CANDIDATES',
-          payload: message.payload || message,
-        }).catch(() => {});
-      });
-    }
-    return false;
-  }
-
-  if (message.action === "CHECK_PRODUCT_SCORE") {
-    const retailerCode = message.retailer || message.payload?.retailer || "NAIVAS";
-
-    // D-30: guard against malformed messages — payload missing would throw TypeError
-    const payload = message.payload;
-    if (!payload) {
-      sendResponse({ status: "ERROR", error: "Missing payload" });
       return false;
     }
 
-    if (Array.isArray(payload.items)) {
+    if (message.action === "SYNC_CART_NOW") {
+      (async () => {
+        try {
+          await syncSessionBasketSummary();
+          sendResponse?.({ status: "SUCCESS" });
+        } catch (err) {
+          sendResponse?.({ status: "ERROR", error: err.message });
+        }
+      })();
+      return true;
+    }
+
+    if (message.action === "CHECK_PRODUCT_SCORE") {
+      const retailerCode = message.retailer || message.payload?.retailer || "NAIVAS";
+      const payload = message.payload;
+      if (!payload) {
+        sendResponse({ status: "ERROR", error: "Missing payload" });
+        return false;
+      }
+
+      if (Array.isArray(payload.items)) {
+        (async () => {
+          try {
+            const ctx = await getBatchContext();
+            const results = [];
+            for (const item of payload.items) {
+              const p = {
+                product_name: item.product_name || item.name || "",
+                retailer_product_id: item.retailer_product_id || item.id || null,
+                price: item.price ?? null,
+                url: item.url ?? null,
+                name_hash: item.name_hash ?? null,
+              };
+              if (p.retailer_product_id && p.price && NutriScoreDB?.savePrice) {
+                await NutriScoreDB.savePrice(p.retailer_product_id, p.price);
+              }
+              try {
+                const data = await getProductInfo(p, retailerCode, ctx);
+                results.push({ status: "SUCCESS", data });
+              } catch (err) {
+                results.push({
+                  status: "NOT_FOUND",
+                  data: { product_name: p.product_name, nutriscore_grade: "UNKNOWN" },
+                  error: err.message,
+                });
+              }
+            }
+            sendResponse({ status: "SUCCESS", results });
+          } catch (err) {
+            sendResponse({ status: "ERROR", error: err.message });
+          }
+        })();
+        return true;
+      }
+
+      const prodId = payload.retailer_product_id || payload.id;
+      if (prodId && payload.price && NutriScoreDB?.savePrice) {
+        NutriScoreDB.savePrice(prodId, payload.price).catch(() => {});
+      }
+
+      getProductInfo(payload, retailerCode)
+        .then((prod) => sendResponse({ status: "SUCCESS", data: prod }))
+        .catch((err) => {
+          sendResponse({
+            status: "NOT_FOUND",
+            data: { product_name: payload.product_name || payload.name, nutriscore_grade: "UNKNOWN" },
+            error: err.message,
+          });
+        });
+
+      return true;
+    }
+
+    if (message.action === "CHECK_PRODUCT_SCORES_BATCH") {
+      const retailerCode = message.retailer || message.payload?.retailer || "NAIVAS";
+      const payloads = message.payloads || message.payload?.items || message.items || [];
+
+      if (!Array.isArray(payloads) || payloads.length === 0) {
+        sendResponse({ status: "ERROR", error: "payloads must be a non-empty array" });
+        return false;
+      }
+      if (payloads.length > MAX_BATCH_ITEMS) {
+        sendResponse({ status: "ERROR", error: `Batch size ${payloads.length} exceeds MAX_BATCH_ITEMS (${MAX_BATCH_ITEMS})` });
+        return false;
+      }
+
       (async () => {
         try {
           const ctx = await getBatchContext();
           const results = [];
-          for (const item of payload.items) {
-            const p = {
-              product_name: item.product_name || item.name || "",
-              retailer_product_id: item.retailer_product_id || item.id || null,
-              price: item.price ?? null,
-              url: item.url ?? null,
-              name_hash: item.name_hash ?? null,
-            };
-            if (p.retailer_product_id && p.price && typeof NutriScoreDB !== "undefined" && NutriScoreDB.savePrice) {
-              await NutriScoreDB.savePrice(p.retailer_product_id, p.price);
-            }
+          for (const payload of payloads) {
             try {
-              const data = await getProductInfo(p, retailerCode, ctx);
+              const prodId = payload.retailer_product_id || payload.id;
+              if (prodId && payload.price && NutriScoreDB?.savePrice) {
+                await NutriScoreDB.savePrice(prodId, payload.price);
+              }
+              const data = await getProductInfo(payload, retailerCode, ctx);
               results.push({ status: "SUCCESS", data });
             } catch (err) {
               results.push({
                 status: "NOT_FOUND",
-                data: { product_name: p.product_name, nutriscore_grade: "UNKNOWN" },
-                error: err.message
+                data: { product_name: payload.product_name || payload.name, nutriscore_grade: "UNKNOWN" },
+                error: err.message,
               });
             }
           }
@@ -648,264 +629,115 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
     }
 
-    const prodId = payload.retailer_product_id || payload.id;
-    if (prodId && payload.price && typeof NutriScoreDB !== "undefined" && NutriScoreDB.savePrice) {
-      NutriScoreDB.savePrice(prodId, payload.price).catch(()=>{});
-    }
-
-    getProductInfo(payload, retailerCode)
-      .then(prod => {
-        sendResponse({ status: "SUCCESS", data: prod });
-      })
-      .catch(err => {
-        if (!err.message.startsWith("Product not found")) {
-          console.warn(`[NutriScore SW] Processing failed: ${err.message}`);
-        }
-        sendResponse({
-          status: "NOT_FOUND",
-          data: { product_name: payload.product_name || payload.name, nutriscore_grade: "UNKNOWN" },
-          error: err.message
-        });
-      });
-
-    return true;
-  }
-
-  if (message.action === "CHECK_PRODUCT_SCORES_BATCH") {
-    const retailerCode = message.retailer || message.payload?.retailer || "NAIVAS";
-    const payloads = message.payloads || message.payload?.items || message.items || [];
-
-    // F-19: reject oversized batches immediately
-    if (!Array.isArray(payloads) || payloads.length === 0) {
-      sendResponse({ status: "ERROR", error: "payloads must be a non-empty array" });
-      return false;
-    }
-    if (payloads.length > MAX_BATCH_ITEMS) {
-      sendResponse({ status: "ERROR", error: `Batch size ${payloads.length} exceeds MAX_BATCH_ITEMS (${MAX_BATCH_ITEMS})` });
-      return false;
-    }
-
-    (async () => {
-      try {
-        // F-03: hoist settings + tier to once per batch (was: once per card)
-        const ctx = await getBatchContext();
-
-        // F-03: sequential loop — one IDB transaction at a time, bounded lock contention.
-        const results = [];
-        for (const payload of payloads) {
-          try {
-            const prodId = payload.retailer_product_id || payload.id;
-            if (prodId && payload.price && typeof NutriScoreDB !== "undefined" && NutriScoreDB.savePrice) {
-              await NutriScoreDB.savePrice(prodId, payload.price);
-            }
-            const data = await getProductInfo(payload, retailerCode, ctx);
-            results.push({ status: "SUCCESS", data });
-          } catch (err) {
-            results.push({
-              status: "NOT_FOUND",
-              data: { product_name: payload.product_name || payload.name, nutriscore_grade: "UNKNOWN" },
-              error: err.message
-            });
-          }
-        }
-        sendResponse({ status: "SUCCESS", results });
-      } catch (err) {
-        sendResponse({ status: "ERROR", error: err.message });
-      }
-    })();
-
-    return true;
-  }
-
-  if (message.action === "LOG_CART_ADD") {
-    (async () => {
-      try {
-        await ensureStorageReady();
-        const item = message.payload;
-        if (!item || !item.productId) return;
-        const retailerCode = (item.retailer || "NAIVAS").toUpperCase();
-        const now = Date.now();
-
-        if (typeof NutriScoreDB !== "undefined" && typeof NutriScoreDB.applyCartSnapshot === "function") {
-          await NutriScoreDB.applyCartSnapshot(retailerCode, [item]);
-          chrome.runtime.sendMessage({ action: "CART_UPDATED" }).catch(() => { });
-          return;
-        }
-
-        if (typeof NutriScoreDB === "undefined" || !NutriScoreDB.logCartEvent) {
-          throw new Error("DB not initialized");
-        }
-
-        let name = item.product_name || "Unknown Product";
-        let gradeSnapshot = "UNKNOWN";
-        let scoringStatus = "unscored";
-        let category = "General";
-        let nutritionSnapshot = null;
-        let riskFlags = null;
-
-        const matchResult = await NutriScoreDB.resolveProductMatch(
-          retailerCode,
-          item.productId,
-          null,
-          item.product_name
-        );
-
-        if (matchResult && matchResult.matched && matchResult.product) {
-          const p = matchResult.product;
-          name = p.Identity?.ProductName || p.GroceryProductName || p.name || item.product_name || name;
-          category = (typeof NutriScoreDB.resolveDisplayCategory === "function") ? NutriScoreDB.resolveDisplayCategory(p) : "General";
-          nutritionSnapshot = {
-            sodiumMg: p.Nutrition?.SodiumMG ?? p.Nutrition?.Sodium?.ValueMG ?? null,
-            sugarsG: p.Nutrition?.SugarsG ?? null,
-            satFatG: p.Nutrition?.SaturatedFatG ?? null,
-            potassiumMg: p.Nutrition?.PotassiumMG ?? p.Nutrition?.Potassium?.ValueMG ?? null
-          };
-
-          const prodInfo = await getProductInfo(item, retailerCode);
-          gradeSnapshot = prodInfo.nutriscore_grade || "UNKNOWN";
-          scoringStatus = prodInfo.scoringStatus || "unscored";
-
-          if (prodInfo.tier === "premium") {
-            const assessments = await NutriScoreDB.getPremiumAssessment(retailerCode, item.productId);
-            if (assessments) {
-              riskFlags = {
-                diabetes: !!(assessments.diabetes?.warnings?.length),
-                hypertension: !!(assessments.hypertension?.warnings?.length),
-                renal: !!(assessments.renal?.warnings?.length),
-                obesity: !!(assessments.obesity?.warnings?.length)
-              };
-            }
-          }
-        }
-
-        const row = {
-          id: `${retailerCode}-${item.productId}-${now}`,
-          productId: item.productId,
-          name,
-          retailer: retailerCode,
-          addedAt: now,
-          quantity: item.quantity || 1,
-          priceSnapshot: item.priceSnapshot,
-          gradeSnapshot,
-          scoringStatus,
-          category,
-          status: "in_cart",
-          riskFlags,
-          nutritionSnapshot
-        };
-
-        await NutriScoreDB.logCartEvent(row);
-        chrome.runtime.sendMessage({ action: "CART_UPDATED" }).catch(() => { });
-      } catch (err) {
-        console.error("LOG_CART_ADD failed:", err);
-      }
-    })();
-    return true;
-  }
-
-  if (message.action === "SYNC_CART_STATE") {
-    (async () => {
-      try {
-        await ensureStorageReady();
-        if (typeof NutriScoreDB === "undefined" || !NutriScoreDB.syncCart) {
-          throw new Error("DB not initialized or syncCart missing");
-        }
-
-        // F-06: reject stale snapshots from hidden/background tabs.
-        // capturedAt is the timestamp at which the content script captured the cart.
-        // If a newer snapshot already arrived, this one is a race loser — discard it.
-        const retailer = message.payload.retailer;
-        const capturedAt = message.payload.capturedAt ?? 0;
-        if (capturedAt <= (_lastCartAt[retailer] ?? 0)) {
-          if (sendResponse) sendResponse({ status: "STALE" });
-          return;
-        }
-        _lastCartAt[retailer] = capturedAt;
-
-        // M2: Persist the payload to IDB before attempting the sync.
-        // If the SW is killed mid-flight, the "retry-cart-sync" alarm (registered
-        // at the top of this file) will drain this store on the next SW wake.
-        const jobId = await NutriScoreDB.savePendingCartSync(message.payload);
-
-        // Schedule the safety-net alarm. If the sync below completes synchronously
-        // and we call chrome.alarms.clear(), this alarm will never fire. If the SW
-        // is killed before we clear it, the alarm fires ~30s later and retries.
-        chrome.alarms.create("retry-cart-sync", { delayInMinutes: 0.5 });
-
+    if (message.action === "LOG_CART_ADD") {
+      (async () => {
         try {
-          await NutriScoreDB.syncCart(message.payload.retailer, message.payload.items);
-          await NutriScoreDB.clearPendingCartSync(jobId);
-          // Cancel the safety-net alarm — sync completed successfully.
-          chrome.alarms.clear("retry-cart-sync");
-          chrome.runtime.sendMessage({ action: "CART_UPDATED" }).catch(() => { });
-          if (sendResponse) sendResponse({ status: "SUCCESS" });
+          await ensureStorageReady();
+          const item = message.payload;
+          if (!item || !item.productId) return;
+          const retailerCode = (item.retailer || "NAIVAS").toUpperCase();
+          await NutriScoreDB.applyCartSnapshot?.(retailerCode, [item]);
+          await syncSessionBasketSummary(retailerCode);
+          chrome.runtime.sendMessage({ action: "CART_UPDATED" }).catch(() => {});
         } catch (err) {
-          console.error("Cart sync failed:", err);
-          // Leave jobId in pending_cart_syncs and the alarm standing — retry on next wake.
-          if (sendResponse) sendResponse({ status: "ERROR", error: err.message });
+          console.error("LOG_CART_ADD failed:", err);
         }
-      } catch (err) {
-        console.error("Cart sync setup failed:", err);
-        if (sendResponse) sendResponse({ status: "ERROR", error: err.message });
-      }
-    })();
-    return true;
-  }
+      })();
+      return true;
+    }
 
-  if (message.action === "REMOVE_CART_ITEM") {
-    (async () => {
-      try {
-        await ensureStorageReady();
-        const { retailer, productId } = message.payload;
-        console.log(`[NutriScore SW] Removing cart item ${productId} for ${retailer}`);
-        if (NutriScoreDB.removeCartItem) {
-          await NutriScoreDB.removeCartItem(retailer, productId);
+    if (message.action === "SYNC_CART_STATE") {
+      (async () => {
+        try {
+          await ensureStorageReady();
+          const retailer = message.payload.retailer;
+          const capturedAt = message.payload.capturedAt ?? 0;
+          if (capturedAt <= (_lastCartAt[retailer] ?? 0)) {
+            sendResponse?.({ status: "STALE" });
+            return;
+          }
+          _lastCartAt[retailer] = capturedAt;
+
+          const jobId = await NutriScoreDB.savePendingCartSync(message.payload);
+          chrome.alarms.create("retry-cart-sync", { delayInMinutes: 0.5 });
+
+          try {
+            await NutriScoreDB.syncCart(message.payload.retailer, message.payload.items);
+            await NutriScoreDB.clearPendingCartSync(jobId);
+            chrome.alarms.clear("retry-cart-sync");
+            await syncSessionBasketSummary(retailer);
+            chrome.runtime.sendMessage({ action: "CART_UPDATED" }).catch(() => {});
+            sendResponse?.({ status: "SUCCESS" });
+          } catch (err) {
+            console.error("Cart sync failed:", err);
+            sendResponse?.({ status: "ERROR", error: err.message });
+          }
+        } catch (err) {
+          console.error("Cart sync setup failed:", err);
+          sendResponse?.({ status: "ERROR", error: err.message });
         }
-        chrome.runtime.sendMessage({ action: "CART_UPDATED" }).catch(() => { });
-      } catch (err) {
-        console.error("REMOVE_CART_ITEM failed:", err);
-      }
-    })();
-    return true;
-  }
+      })();
+      return true;
+    }
 
-  if (message.action === "CART_CLEARED") {
-    (async () => {
-      try {
-        await ensureStorageReady();
-        const retailer = message.retailer;
-        console.log(`[NutriScore SW] Cart cleared for ${retailer}`);
-        if (NutriScoreDB.clearCartItems) {
-          await NutriScoreDB.clearCartItems(retailer);
+    if (message.action === "REMOVE_CART_ITEM") {
+      (async () => {
+        try {
+          await ensureStorageReady();
+          const { retailer, productId } = message.payload;
+          await NutriScoreDB.removeCartItem?.(retailer, productId);
+          await syncSessionBasketSummary(retailer);
+          chrome.runtime.sendMessage({ action: "CART_UPDATED" }).catch(() => {});
+        } catch (err) {
+          console.error("REMOVE_CART_ITEM failed:", err);
         }
-        chrome.runtime.sendMessage({ action: "CART_UPDATED" }).catch(() => { });
-      } catch (err) {
-        console.error("CART_CLEARED failed:", err);
-      }
-    })();
-    return true;
-  }
+      })();
+      return true;
+    }
 
-  if (message.action === "ORDER_PLACED") {
-    (async () => {
-      try {
-        await ensureStorageReady();
-        const retailer = message.retailer;
-        console.log(`[NutriScore SW] Order placed for ${retailer} -- marking items purchased`);
-        if (NutriScoreDB.markCartPurchased) {
-          await NutriScoreDB.markCartPurchased(retailer);
+    if (message.action === "CART_CLEARED") {
+      (async () => {
+        try {
+          await ensureStorageReady();
+          const retailer = message.retailer;
+          await NutriScoreDB.clearCartItems?.(retailer);
+          await syncSessionBasketSummary(retailer);
+          chrome.runtime.sendMessage({ action: "CART_UPDATED" }).catch(() => {});
+        } catch (err) {
+          console.error("CART_CLEARED failed:", err);
         }
-        chrome.runtime.sendMessage({ action: "CART_UPDATED" }).catch(() => { });
-      } catch (err) {
-        console.error("ORDER_PLACED failed:", err);
-      }
-    })();
-    return true;
-  }
+      })();
+      return true;
+    }
 
-
-
-  // D-21: oauth_login handler REMOVED.
-  // It had zero callers, returned raw access/refresh tokens to any extension sender,
-  // and logged the full auth URL. Re-implement with sender origin validation if needed.
-});
+    if (message.action === "ORDER_PLACED") {
+      (async () => {
+        try {
+          await ensureStorageReady();
+          const retailer = message.retailer;
+          await NutriScoreDB.markCartPurchased?.(retailer);
+          await syncSessionBasketSummary(retailer);
+          await NutriScoreDB.flushTelemetryQueue?.();
+          chrome.runtime.sendMessage({ action: "CART_UPDATED" }).catch(() => {});
+        } catch (err) {
+          console.error("ORDER_PLACED failed:", err);
+        }
+      })();
+      return true;
+    }
+    if (message.action === "C2_REVOKED" || message.type === "token_revoked") {
+      (async () => {
+        try {
+          await ensureStorageReady();
+          await NutriScoreDB.purgeTelemetryQueue?.();
+          await self.NutriSecureTokenStore?.wipeTokenAndKeys?.();
+          await chrome.storage.local.set({ telemetry_consent_c2_active: false });
+        } catch (err) {
+          console.error("Revocation purge failed:", err);
+        }
+      })();
+      return true;
+    }
+    return false;
+  });
+}

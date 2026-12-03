@@ -8,6 +8,21 @@ if (typeof NutriSharedUI === "undefined") {
   throw new Error("[NutriScore] content.js: NutriSharedUI not available");
 }
 
+const EXCLUDED_ROUTE_PREFIXES = [
+  '/login',
+  '/signin',
+  '/register',
+  '/auth',
+  '/account',
+  '/customer/account',
+  '/checkout/payment',
+  '/payment',
+  '/mpesa',
+  '/card',
+  '/wallet',
+  '/oauth',
+];
+
 class NutriScoreContentEngine {
   constructor() {
     this.adapter          = window.RetailerAdapter || null;
@@ -21,6 +36,23 @@ class NutriScoreContentEngine {
     this.lastCartHadItems = false;
     this.orderDetected    = false;
     this.lastHref         = location.href;
+  }
+
+  _isExcludedRoute(href = typeof location !== "undefined" ? location.href : "") {
+    if (!href) return true;
+    try {
+      const u = new URL(href);
+      const path = (u.pathname || "/").toLowerCase();
+      if (EXCLUDED_ROUTE_PREFIXES.some((prefix) => path === prefix || path.startsWith(prefix + "/"))) {
+        return true;
+      }
+      if (this.adapter && typeof this.adapter.matchesUrl === "function" && !this.adapter.matchesUrl(href)) {
+        return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
   }
 
   _safeSend(message, callback) {
@@ -38,6 +70,11 @@ class NutriScoreContentEngine {
     }
     if (!this.adapter) {
       console.warn("[NutriScore] No RetailerAdapter found on window.RetailerAdapter. Aborting.");
+      return;
+    }
+    if (this._isExcludedRoute()) {
+      console.log("[NutriScore] Excluded path detected; failing open cleanly.");
+      this._startNavMonitor();
       return;
     }
     console.log(`[NutriScore] Adapter loaded: ${this.adapter.getRetailerCode()}`);
@@ -83,10 +120,20 @@ class NutriScoreContentEngine {
     const retailerCode = this.adapter ? this.adapter.getRetailerCode() : "";
     const pauseKey = `paused_${retailerCode.toLowerCase()}`;
 
-    const checkPauseState = () => {
+    const isPauseValueActive = (val) => {
+      if (val === true) return true;
+      if (typeof val === "number") {
+        if (val > Date.now()) return true;
+        chrome.storage.local.remove([pauseKey]).catch(() => {});
+      }
+      return false;
+    };
+
+    const checkPauseState = (triggerRescanOnUnpause = false) => {
       if (typeof chrome === "undefined" || !chrome.storage?.local) return;
       chrome.storage.local.get([pauseKey, 'paused_all'], (res) => {
-        const isPaused = !!(res?.[pauseKey] || res?.paused_all);
+        const wasPaused = this.isPaused === true;
+        const isPaused = isPauseValueActive(res?.[pauseKey]) || res?.paused_all === true;
         this.isPaused = isPaused;
         if (isPaused) {
           document.querySelectorAll(".nutriscore-isolated-root").forEach((n) => n.remove());
@@ -96,17 +143,20 @@ class NutriScoreContentEngine {
               this.rescan();
             });
           });
+        } else if (wasPaused || triggerRescanOnUnpause) {
+          const existingPill = window._nutriscoreGlobalPortal?.querySelector?.("#nutriscore-store-paused-pill");
+          if (existingPill) existingPill.remove();
+          this.rescan();
         }
       });
     };
-    checkPauseState();
+    checkPauseState(false);
 
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName === 'local') {
         if (changes[pauseKey] || changes.paused_all) {
-          checkPauseState();
-          if (!this.isPaused) this.rescan();
-        } else if (changes.uiTheme || changes.settings_live || changes.user_preferences) {
+          checkPauseState(true);
+        } else if (changes.uiTheme || changes.theme_mode || changes.settings_live || changes.user_preferences) {
           this.rescan();
         }
       }
@@ -216,6 +266,11 @@ class NutriScoreContentEngine {
     this.orderDetected = false;
     this.checkoutCalloutShown = false;
 
+    if (this._isExcludedRoute()) {
+      document.querySelectorAll(".nutriscore-isolated-root").forEach((n) => n.remove());
+      return;
+    }
+
     // On SPA navigation, the old observe root (e.g. <main>) is frequently replaced by the
     // framework with a fresh DOM node. Re-bind both MutationObservers to the new root
     // before triggering rescans, so mutations on the new page are captured.
@@ -303,7 +358,7 @@ class NutriScoreContentEngine {
   }
 
   async syncCart(fetchApi = false) {
-    if (!this.adapter) return;
+    if (!this.adapter || this._isExcludedRoute()) return;
 
     // F-06: only a visible tab should capture and send cart snapshots.
     // Hidden tabs (preloaded pages, background tabs) see stale DOM / incomplete API responses.
@@ -370,6 +425,7 @@ class NutriScoreContentEngine {
     }
     document.querySelectorAll(".nutriscore-isolated-root").forEach((n) => n.remove());
     document.querySelectorAll("[data-nutriscore-scanned]").forEach((n) => n.removeAttribute("data-nutriscore-scanned"));
+    if (this._isExcludedRoute()) return;
 
     if (this._scanner) {
       // F-05: NutriScanner.rescan() resets seen/attempt state and re-enqueues the whole root
@@ -384,7 +440,7 @@ class NutriScoreContentEngine {
 
 
   scanAndInject() {
-    if (!this.adapter) return;
+    if (!this.adapter || this._isExcludedRoute()) return;
 
     const products = this.adapter.detectProducts();
     const batch = [];

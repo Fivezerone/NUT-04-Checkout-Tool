@@ -18,7 +18,7 @@ case "$verb" in
     docker compose --profile dev down "$@"
     ;;
   ci)
-    docker compose --profile ci run --rm ci "$@"
+    docker compose --profile ci build ci && docker compose --profile ci run --rm ci "$@"
     ;;
   extension)
     docker buildx build \

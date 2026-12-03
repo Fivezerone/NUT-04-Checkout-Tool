@@ -99,14 +99,11 @@ describe('D-13 — disease warnings: NutriHealthModes shape', () => {
   });
 });
 
-describe('D-13 — disease warnings: shared-ui guard', () => {
-  test('shared-ui.js contains the NutriHealthModes missing sentinel log', () => {
+describe('D-13 — disease warnings: condition neutrality in shared-ui', () => {
+  test('shared-ui.js renders plain-language Nutritional Advisory without disease condition text', () => {
     const src = readFileSync(join(EXT_DIR, 'adapters', 'shared-ui.js'), 'utf8');
-    expect(src).toContain('[NutriScore] NutriHealthModes missing in content world');
-  });
-
-  test('shared-ui.js references self.NutriHealthModes (not undefined after health-modes.js loaded)', () => {
-    const src = readFileSync(join(EXT_DIR, 'adapters', 'shared-ui.js'), 'utf8');
-    expect(src).toContain('self.NutriHealthModes');
+    expect(src).toContain('const title = "Nutritional Advisory"');
+    expect(src).not.toContain('[NutriScore] NutriHealthModes missing');
+    expect(src).not.toMatch(/NutriHealthModes\[/);
   });
 });

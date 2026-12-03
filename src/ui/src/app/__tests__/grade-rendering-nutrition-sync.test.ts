@@ -63,7 +63,7 @@ describe("Background Service Worker Catalog Readiness & IPC Resilience", () => {
     const fnStart = bgSrc.indexOf("function ensureCatalogReady()");
     const fnBody = bgSrc.slice(fnStart, fnStart + 500);
     expect(fnBody).toContain("if (!catalogReadyPromise)");
-    expect(fnBody).toContain("NutriCatalogSync?.ensureReady?.()");
+    expect(fnBody).toContain("NutriCatalogSync.ensureReady()");
   });
 
   it("getBatchContext awaits ensureCatalogReady to prevent race conditions on empty IDB", () => {
@@ -72,10 +72,10 @@ describe("Background Service Worker Catalog Readiness & IPC Resilience", () => {
     expect(ctxBody).toContain("await ensureCatalogReady()");
   });
 
-  it("getProductInfo awaits ensureCatalogReady on standalone single-product calls", () => {
+  it("getProductInfo delegates readiness via getBatchContext when ctx is absent", () => {
     const infoStart = bgSrc.indexOf("async function getProductInfo(");
     const infoBody = bgSrc.slice(infoStart, infoStart + 1200);
-    expect(infoBody).toContain("await ensureCatalogReady()");
+    expect(infoBody).toContain("await getBatchContext()");
   });
 
   it("getProductInfo normalizes both product_name and name, and retailer_product_id and id", () => {
@@ -99,15 +99,15 @@ describe("Background Service Worker Catalog Readiness & IPC Resilience", () => {
   });
 });
 
-// ── 3. SUPABASE NUTRITION SYNC & RLS RESILIENCE ────────────────────────────────
-describe("Supabase Nutrition Sync & Local Fallback Resilience", () => {
+// ── 3. CATALOG NUTRITION SYNC & RLS RESILIENCE ────────────────────────────────
+describe("Catalog Nutrition Sync & Local Fallback Resilience", () => {
   it("catalog-sync.js skips remote network sync gracefully when unauthenticated", () => {
     const syncStart = catalogSrc.indexOf("async function sync()");
     const syncBody = catalogSrc.slice(syncStart, syncStart + 1500);
 
     expect(syncBody).toContain("const isAuth = !!session;");
     expect(syncBody).toContain("if (!isAuth)");
-    expect(syncBody).toContain("User is unauthenticated. Skipping remote Supabase catalog sync");
+    expect(syncBody).toContain("User is unauthenticated. Skipping remote catalog sync; using local catalog.");
   });
 
   it("catalog-sync.js handles RLS permission denied (42501) without throwing unhandled error", () => {
@@ -115,7 +115,7 @@ describe("Supabase Nutrition Sync & Local Fallback Resilience", () => {
     const syncBody = catalogSrc.slice(syncStart, syncStart + 2500);
 
     expect(syncBody).toContain("releaseErr.code === '42501'");
-    expect(syncBody).toContain("Permission denied for catalog_releases in Supabase");
+    expect(syncBody).toContain("Permission denied for catalog_releases. Skipping remote sync.");
   });
 
   it("seedFallbackIfEmpty covers all 3 retailers and seeds default metadata", () => {
@@ -167,11 +167,11 @@ describe("Retailer Adapters Single-Root Scoping & Badge Injection", () => {
     expect(qmInject).toContain("injectBadge(el, product");
   });
 
-  it("shared-ui.js and grade-colors.js handle grade mapping and missing data fallback", () => {
+  it("shared-ui.js and grade-colors.js handle fail-closed grade mapping without falling back to C", () => {
     expect(gradeColorsSrc).toContain('A: { bg: "#037b3e"');
     expect(gradeColorsSrc).toContain('E: { bg: "#e63e11"');
     expect(gradeColorsSrc).toContain('NutriScoreGradeColors');
-    expect(sharedUiSrc).toContain('let grade = (productResult.nutriscore_grade || "UNKNOWN").toUpperCase();');
-    expect(sharedUiSrc).toContain('grade = "—";');
+    expect(sharedUiSrc).toContain('const rawGrade = String(productResult.nutriscore_grade || "UNKNOWN").toUpperCase();');
+    expect(sharedUiSrc).toContain('const grade = isScored ? rawGrade : "—";');
   });
 });

@@ -158,11 +158,17 @@ export function lintProfileToken(claims: ProfileTokenClaims | Record<string, any
   function scanForForbiddenPatterns(value: unknown, path: string): void {
     if (value === null || value === undefined) return
     if (typeof value === 'string') {
-      for (const pat of CONDITION_NAMED_PATTERNS) {
-        if (pat.test(value)) {
-          errors.push(
-            `Condition-named tag or value forbidden in profile token at ${path}: '${value}'`,
-          )
+      const isAllowedNutrientId =
+        ((path.startsWith('claims.ctr.per_day') && path.endsWith('.n')) ||
+          (path.startsWith('claims.ctr.per_100g_flags') && path.endsWith('.n'))) &&
+        (value === 'potassium_mg' || value === 'potassium_mg_100g_max')
+      if (!isAllowedNutrientId) {
+        for (const pat of CONDITION_NAMED_PATTERNS) {
+          if (pat.test(value)) {
+            errors.push(
+              `Condition-named tag or value forbidden in profile token at ${path}: '${value}'`,
+            )
+          }
         }
       }
     } else if (Array.isArray(value)) {

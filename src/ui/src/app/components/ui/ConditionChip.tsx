@@ -2,8 +2,8 @@
 // NUT-04 Condition Indicator (§0 / §4.3)
 // Expresses active patient/shopper condition with an icon and chip without recoloring the whole interface.
 
-import React from 'react';
-import { HeartPulse, Droplet, Activity, Flame, ShieldCheck } from 'lucide-react';
+import * as React from 'preact/compat';
+import { HeartPulse, Droplet, Activity, Flame, ShieldCheck, type LucideIcon } from 'lucide-react';
 import { ThemeType } from '../../context/ThemeContext';
 
 interface ConditionChipProps {
@@ -14,7 +14,7 @@ interface ConditionChipProps {
 
 const CONDITION_CONFIG: Record<
   string,
-  { label: string; icon: React.FC<{ className?: string }> }
+  { label: string; icon: LucideIcon }
 > = {
   general: {
     label: 'General Wellness',

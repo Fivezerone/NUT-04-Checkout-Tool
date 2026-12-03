@@ -29,15 +29,15 @@ describe('D-14 — Swaps CTA (shared-ui.js + background.js)', () => {
 
   test('shared-ui.js wires swaps CTA click listener in content world', () => {
     const src = read('src/extension/adapters/shared-ui.js');
-    expect(src).toContain("querySelector('[data-ns-open-sidepanel]')");
-    expect(src).toContain("action: 'OPEN_SIDE_PANEL_SWAPS'");
+    expect(src).toContain('querySelector("[data-ns-open-sidepanel]")');
+    expect(src).toContain('action: "OPEN_SIDE_PANEL_SWAPS"');
   });
 
   test('background.js has OPEN_SIDE_PANEL_SWAPS handler', () => {
     const src = read('src/extension/background.js');
-    expect(src).toContain("message.action === 'OPEN_SIDE_PANEL_SWAPS'");
-    expect(src).toContain("chrome.sidePanel.open");
-    expect(src).toContain("FOCUS_SWAP_CANDIDATES");
+    expect(src).toContain('message.action === "OPEN_SIDE_PANEL_SWAPS"');
+    expect(src).toContain('chrome.sidePanel?.open');
+    expect(src).toContain('FOCUS_SWAP_CANDIDATES');
   });
 });
 
@@ -45,9 +45,9 @@ describe('D-15 — Flyout toggle, listener leak, portal stale, rescan', () => {
   const sharedUi = read('src/extension/adapters/shared-ui.js');
   const contentJs = read('src/extension/content.js');
 
-  test('D-15a: flyout toggle — wasOpen check present', () => {
-    expect(sharedUi).toContain('wasOpen');
-    expect(sharedUi).toContain('if (wasOpen) return');
+  test('D-15a: flyout toggle checks _nutriscoreActiveFlyout and _nutriscoreActiveTrigger', () => {
+    expect(sharedUi).toContain('if (window._nutriscoreActiveFlyout && window._nutriscoreActiveTrigger === trigger)');
+    expect(sharedUi).toContain('NutriSharedUI._closeActiveFlyout({ restoreFocus: true })');
     expect(sharedUi).toContain('_nutriscoreActiveTrigger');
   });
 

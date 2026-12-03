@@ -8,6 +8,29 @@ export const ALLOWED_TELEMETRY_SCHEMAS = new Set<string>([
   'nutriscore.telemetry/1.0',
 ])
 
+export const CANONICAL_TELEMETRY_EVENTS = new Set<string>([
+  'session_start',
+  'session_end',
+  'product_impression',
+  'warning_shown',
+  'add_to_cart_blocked',
+  'add_to_cart_overridden',
+  'substitution_offered',
+  'substitution_accepted',
+  'cart_snapshot',
+  'checkout_completed',
+  'consent_changed',
+])
+
+export const ALLOWED_REASON_CLASSES = new Set<string>([
+  'safety_hard',
+  'clinical_soft',
+  'confidence_low',
+])
+
+const FORBIDDEN_TELEMETRY_PATTERN =
+  /^(?:sodium|sugars|free_sugars|sat_?fat|potassium|phosphorus|diagnosis|diagnoses|condition|icd10|hba1c|patient_uuid)$/i
+
 export const MAX_BATCH_EVENTS = 100
 export const MAX_BATCH_BYTES = 256 * 1024 // 256 KB
 export const MAX_DEVICE_RATE_PER_SEC = 20
@@ -96,6 +119,24 @@ export function validateTelemetryEventSchema(event: unknown): {
 
   if (!ev.payload || typeof ev.payload !== 'object' || Array.isArray(ev.payload)) {
     return { valid: false, code: 'SCHEMA', reason: 'payload must be a JSON object' }
+  }
+
+  const p = ev.payload as Record<string, unknown>
+  if (p.reason_class !== undefined && !ALLOWED_REASON_CLASSES.has(String(p.reason_class))) {
+    return {
+      valid: false,
+      code: 'SCHEMA',
+      reason: `Invalid reason_class: ${String(p.reason_class)} (must be safety_hard | clinical_soft | confidence_low)`,
+    }
+  }
+  for (const k of Object.keys(p)) {
+    if (FORBIDDEN_TELEMETRY_PATTERN.test(k)) {
+      return {
+        valid: false,
+        code: 'SCHEMA',
+        reason: `Forbidden nutrient or clinical field "${k}" in telemetry payload`,
+      }
+    }
   }
 
   return { valid: true }

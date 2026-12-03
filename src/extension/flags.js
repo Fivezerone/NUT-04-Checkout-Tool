@@ -37,7 +37,7 @@
     'ns.ledger.v2': false,
     'ns.scanner.v2': false,
     'ns.catalog.verify_v2': false,
-    'ns.ui.closed_shadow': false,
+    'ns.ui.closed_shadow': true,
     'ns.telemetry.v2': false,
     'ns.token.v2': false,
     'ns.bff.enforce': false,

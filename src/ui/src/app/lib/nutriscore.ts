@@ -171,17 +171,18 @@ export interface DashboardViewModel {
     cvd: number;
     kidney: number;
     obesity: number;
+    flaggedItems?: number;
   };
 }
 
 export const GRADE_ORDER: Grade[] = ["A", "B", "C", "D", "E"];
 
 export const gradeColorVar = (g: Grade | "UNKNOWN"): string => {
-  if (!g || g === "UNKNOWN") return "var(--ns-grade-unknown, #94a3b8)"; // neutral slate-400 for unknown
+  if (!g || g === "UNKNOWN") return "var(--sem-surface-muted)";
   return `var(--ns-grade-${g.toLowerCase()})`;
 };
 export const gradeOnColorVar = (g: Grade | "UNKNOWN"): string => {
-  if (!g || g === "UNKNOWN") return "var(--ns-on-grade-unknown, #ffffff)";
+  if (!g || g === "UNKNOWN") return "var(--sem-muted-foreground)";
   return `var(--ns-on-grade-${g.toLowerCase()})`;
 };
 

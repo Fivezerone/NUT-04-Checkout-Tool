@@ -40,7 +40,7 @@ body {
   .cad-brand { align-items: center; display: flex; gap: var(--space-1); min-width: 0; }
   .cad-brand-mark { align-items: center; background: var(--color-brand); border-radius: var(--ui-radius-md); color: var(--color-on-brand); display: inline-flex; font-size: 1rem; font-weight: 800; height: 2rem; justify-content: center; width: 2rem; }
   .cad-brand-product { background: var(--color-surface-muted); border: 1px solid var(--color-border); border-radius: var(--ui-radius-sm); color: var(--color-text-muted); font-size: var(--text-caption); font-weight: 700; padding: var(--space-0-5) var(--space-1); text-transform: uppercase; }
-  .cad-tenant-select { background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--ui-radius-md); color: var(--color-text-strong); font-size: var(--text-body); font-weight: 600; max-width: 23rem; min-height: 2.5rem; padding: var(--space-1) var(--space-2); }
+  .cad-tenant-select { background: var(--color-surface); border: 1px solid var(--sem-border-control); border-radius: var(--ui-radius-md); color: var(--color-text-strong); font-size: var(--text-body); font-weight: 600; max-width: 23rem; min-height: 2.5rem; padding: var(--space-1) var(--space-2); }
   .cad-workspace { margin-left: var(--rail-width); min-height: calc(100vh - var(--header-height)); }
   .cad-main { margin: 0 auto; max-width: var(--content-max); padding: var(--space-4); }
   .cad-footer { border-top: 1px solid var(--color-border-subtle); color: var(--color-text-muted); font-size: var(--text-caption); margin-top: var(--space-6); padding: var(--space-3); text-align: center; }
@@ -118,7 +118,7 @@ body {
 
   .ui-button-secondary {
     background: var(--color-surface);
-    border: 1px solid var(--color-border);
+    border: 1px solid var(--sem-border-control);
     color: var(--color-text-strong);
   }
 
@@ -126,7 +126,7 @@ body {
 
   .ui-button-critical {
     background: var(--color-critical);
-    color: var(--color-on-brand);
+    color: var(--color-on-critical);
   }
 
   .ui-button-critical:hover:not(:disabled) { background: var(--color-critical-hover); }
@@ -145,7 +145,7 @@ body {
 
   .ui-input, .ui-select, .ui-textarea {
     background: var(--color-surface);
-    border: 1px solid var(--color-border);
+    border: 1px solid var(--sem-border-control);
     border-radius: var(--ui-radius-md);
     color: var(--color-text-strong);
     font-size: var(--text-body);
@@ -157,7 +157,7 @@ body {
 
   .ui-textarea { min-height: 6rem; resize: vertical; }
   .ui-input:focus, .ui-select:focus, .ui-textarea:focus { border-color: var(--focus-ring); outline: none; }
-  .ui-input::placeholder, .ui-textarea::placeholder { color: var(--color-text-disabled); }
+  .ui-input::placeholder, .ui-textarea::placeholder { color: var(--color-placeholder); }
   .ui-field-label { color: var(--color-text-strong); display: block; font-size: var(--text-body); font-weight: 700; line-height: var(--leading-body); }
   .ui-helper-text { color: var(--color-text-muted); font-size: var(--text-caption); line-height: var(--leading-caption); margin-top: var(--space-0-5); }
 

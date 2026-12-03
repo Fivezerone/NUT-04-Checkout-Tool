@@ -1,16 +1,47 @@
 // src/ui/src/cad/views/DieticianInsightsView.tsx
-import { BarChart3, CalendarDays, LineChart, Users } from 'lucide-react'
+import { useEffect, useState, useCallback } from 'preact/hooks'
+import { BarChart3, CalendarDays, LineChart, RefreshCw, Users } from 'lucide-react'
 import { ChartBox } from '../../app/components/ChartBox'
 import { LineTrend, type TrendPoint } from '../../app/components/charts/Charts'
 import { MetricCard, PageHeader, StatusBadge } from '../components/Primitives'
+import { cadApi } from '../api/cad-api'
 
 interface DieticianInsightsProps {
   onNavigate: (tab: string) => void
   cohortTrend?: TrendPoint[]
 }
 
-export function DieticianInsightsView({ onNavigate, cohortTrend = [] }: DieticianInsightsProps) {
-  const hasData = cohortTrend.length > 0
+export function DieticianInsightsView({ onNavigate, cohortTrend }: DieticianInsightsProps) {
+  const [liveTrend, setLiveTrend] = useState<TrendPoint[]>(cohortTrend || [])
+  const [loading, setLoading] = useState<boolean>(!cohortTrend)
+  const [loadError, setLoadError] = useState<string | null>(null)
+
+  const loadInsights = useCallback(async () => {
+    if (cohortTrend) return
+    setLoading(true)
+    setLoadError(null)
+    try {
+      const res = await cadApi.getDieticianInsights()
+      setLiveTrend(res.cohortTrend || [])
+    } catch (err: any) {
+      setLiveTrend([])
+      setLoadError(err?.message || 'Unable to load dietetic cohort insights.')
+    } finally {
+      setLoading(false)
+    }
+  }, [cohortTrend])
+
+  useEffect(() => {
+    if (cohortTrend) {
+      setLiveTrend(cohortTrend)
+      setLoading(false)
+    } else {
+      loadInsights()
+    }
+  }, [cohortTrend, loadInsights])
+
+  const points = cohortTrend ?? liveTrend
+  const hasData = points.length > 0
 
   return (
     <div className="space-y-6">
@@ -19,15 +50,31 @@ export function DieticianInsightsView({ onNavigate, cohortTrend = [] }: Dieticia
         title="See dietary change over time"
         description="Longitudinal trends are paired with plain-language summaries and remain read-only for dietetic review."
         actions={
-          <button className="ui-button ui-button-secondary" onClick={() => onNavigate('consent')}>
-            Review data scope
-          </button>
+          <div className="flex items-center gap-2">
+            {!cohortTrend && (
+              <button type="button" className="ui-button ui-button-secondary" onClick={loadInsights}>
+                <RefreshCw size={15} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
+                Refresh
+              </button>
+            )}
+            <button type="button" className="ui-button ui-button-secondary" onClick={() => onNavigate('consent')}>
+              Review data scope
+            </button>
+          </div>
         }
       />
+      {loadError && (
+        <div role="alert" className="rounded-xl border border-status-critical/30 bg-status-critical-subtle p-4 flex items-center justify-between text-xs text-status-critical">
+          <span>{loadError}</span>
+          <button type="button" onClick={loadInsights} className="px-3 py-1 rounded-lg border border-status-critical/40 bg-surface text-strong cursor-pointer font-semibold">
+            Retry
+          </button>
+        </div>
+      )}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <MetricCard
-          label="Tracked cohorts"
-          value={hasData ? String(cohortTrend.length) : '—'}
+          label="Tracked buckets"
+          value={hasData ? String(points.length) : '—'}
           detail={hasData ? 'Within authorized scope' : 'No cohort data connected'}
           icon={Users}
           tone="info"
@@ -51,10 +98,10 @@ export function DieticianInsightsView({ onNavigate, cohortTrend = [] }: Dieticia
         <article className="ui-card p-4 xl:col-span-2">
           <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-start">
             <div>
-              <h2 className="font-bold text-[color:var(--color-text-strong)]">
+              <h2 className="font-bold text-strong">
                 Nutrient trajectory
               </h2>
-              <p className="mt-1 text-sm text-[color:var(--color-text-muted)]">
+              <p className="mt-1 text-sm text-muted-foreground">
                 Sodium is the focal line; sugar is shown as supporting context.
               </p>
             </div>
@@ -65,7 +112,7 @@ export function DieticianInsightsView({ onNavigate, cohortTrend = [] }: Dieticia
               <ChartBox height={280}>
                 {(size) => (
                   <LineTrend
-                    data={cohortTrend}
+                    data={points}
                     size={size}
                     showSodium
                     showSugar
@@ -74,9 +121,9 @@ export function DieticianInsightsView({ onNavigate, cohortTrend = [] }: Dieticia
                 )}
               </ChartBox>
             ) : (
-              <div className="flex h-64 flex-col items-center justify-center rounded-xl border border-dashed border-[color:var(--color-border-subtle)] p-8 text-center text-sm text-[color:var(--color-text-muted)]">
-                <BarChart3 className="mb-2 h-8 w-8 text-[color:var(--color-text-muted)]" />
-                <p className="font-semibold text-[color:var(--color-text-strong)]">
+              <div className="flex h-64 flex-col items-center justify-center rounded-xl border border-dashed border-border-subtle p-8 text-center text-sm text-muted-foreground">
+                <BarChart3 className="mb-2 h-8 w-8 text-muted-foreground" aria-hidden="true" />
+                <p className="font-semibold text-strong">
                   No cohort trend data available
                 </p>
                 <p className="mt-1 max-w-sm text-xs">

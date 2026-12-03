@@ -1,7 +1,7 @@
 // src/ui/src/app/components/ui/TargetMeter.tsx
 // NUT-04 Nutrient Adherence Meter (§4.3 / §4.10)
 
-import React from 'react';
+import * as React from 'preact/compat';
 
 export interface TargetMeterProps {
   label: string;
@@ -32,7 +32,7 @@ export const TargetMeter: React.FC<TargetMeterProps> = ({
   const isExceeded = percentage > 100;
   const isWarning = percentage >= warningThresholdPercent && !isExceeded;
 
-  let barColor = 'bg-brand-mint';
+  let barColor = 'bg-brand';
   let badgeColor = 'bg-status-success-subtle text-status-success border-status-success/30';
   let statusText = 'On Target';
 

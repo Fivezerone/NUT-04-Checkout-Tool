@@ -1,339 +1,260 @@
 # NUT-04 — Nutri-Score Checkout Tool
-## API Reference — Internal Extension Message Contract
+## API Reference — Extension, Microservices & Mobile Contracts
 
-> **Document Owner:** Kibet — Project Lead, NUT-04
-> **Status:** In Review — Consolidated against evidence-linked requirements
-> **Related Docs:** [PRD](./01_PRD_NUT-04.md) · [System Architecture](./02_System_Architecture_NUT-04.md) · [Engineering Runbook](./04_Engineering_Runbook_NUT-04.md)
-
----
-
-## Change Log
-
-| Version | Date | Author | Summary of Changes |
-|---|---|---|---|
-| 0.1 | — | — | Initial OpenAPI skeleton created |
-| 1.0 | 2026-08-08 | Claude (doc pass) | Rewritten to document the real internal message-passing contract |
-| 1.1 | 2026-08-10 | Claude (consolidation pass) | Replaced illustrative `DiseaseWarning` threshold examples with the actual verified DR-001–DR-006 values from `engine/disease-engine.js`; documented the confirmed FR-011/FR-012 divergence (independent single-nutrient warnings vs. the spec's combined AND-condition warnings); replaced the placeholder AI-003 disclaimer text with the verbatim shipped string; noted the FR-002 architectural pivot (no Open Food Facts call — see Architecture doc ADR-005) |
-| 2.0 | 2026-10-29 | Kibet & Antigravity | CAD-Only Identity Rollback: decommissioned Google OAuth and public self-registration; established CAD Edge Function admin-provision-user, custom access-token hook, and check_patient_consent RPC |
+> **Document Owner:** Technical Lead & API Working Group, NUT-04  
+> **Status:** Approved — Authoritative API Reference (v2.0)  
+> **Standards:** Diátaxis Reference, OpenAPI 3.1 / JSON Schema Draft-07  
+> **Related Docs:** [System Architecture](./02_System_Architecture_NUT-04.md) · [PRD](./01_PRD_NUT-04.md) · [Release API Reference](../../NUT-04_Release_Documentation/API_REFERENCE.md)
 
 ---
 
-## A note on scope
+## 1. Protocol Architecture & Ingress Map
 
-This system has no HTTP backend. Every "endpoint" is a `chrome.runtime.sendMessage` / `chrome.runtime.onMessage` action between a content script and the background service worker (plus one `onMessageExternal` action reserved for a future companion website). It is documented in OpenAPI shape for structural clarity only — `servers` and `securitySchemes` are intentionally empty, since neither concept has a real analogue here.
+The platform exposes four distinct interface boundaries coordinated through the **Caddy 2.9.1 Reverse Proxy** on ports `8080` (HTTP) and `8443` (TLS):
 
-**Also note:** the requirements specification (`NutriScore_Requirements_v2_Evidence_Linked.md`, FR-002) describes an architecture where the background worker calls the Open Food Facts REST API and falls back to a local database. The shipped build contains no such call anywhere — every lookup below resolves entirely against the bundled local dataset. See the System Architecture document, ADR-005, for the reasoning and status of this divergence. No OFacts-related message action is documented below because none exists in the source.
+```mermaid
+flowchart LR
+    BrowserExt["Chrome Extension (MV3)"]
+    AndroidApp["Android Mobile App"]
+    CadPortal["Clinic Admin Dashboard"]
+
+    Gateway["Caddy Gateway (:8080 / :8443)"]
+
+    NodeService["Node.js API Service (:4000)"]
+    PostgrestSvc["PostgREST Engine (:3000)"]
+    KeycloakSvc["Keycloak OIDC (:8080)"]
+
+    BrowserExt --> Gateway
+    AndroidApp --> Gateway
+    CadPortal --> Gateway
+
+    Gateway -->|"/v1/*"| NodeService
+    Gateway -->|"/api/*"| PostgrestSvc
+    Gateway -->|"/auth/*"| KeycloakSvc
+```
+
+| Ingress Route | Destination Service | Protocol & Auth Model |
+| :--- | :--- | :--- |
+| `POST /v1/telemetry/batch` | `api:4000` | HTTP POST; Anonymous privacy envelope with batch idempotency index. |
+| `POST /v1/consent` | `api:4000` | HTTP POST; Bearer JWT authenticated. |
+| `GET /v1/stream/events` | `api:4000` | Server-Sent Events (SSE); continuous administrative/price stream. |
+| `GET /api/catalog_products` | `postgrest:3000` | HTTP GET; PostgREST RLS filtered by JWT claims. |
+| `GET /api/clinical_records` | `postgrest:3000` | HTTP GET; RLS enforced by `app_private.claims()->>'tenant_id'`. |
+| `POST /auth/realms/nutriscore/...`| `keycloak:8080` | OIDC Authorization Code Flow with PKCE. |
 
 ---
 
-```yaml
-openapi: 3.1.0
+## 2. Chrome Extension Internal Message Contract
 
-info:
-  title: NUT-04 NutriScore Internal Extension Message API
-  description: >
-    Documents the chrome.runtime.sendMessage / onMessage contract between
-    NUT-04's content scripts and its background service worker. There is no
-    network transport and no live third-party nutrition API call (see the
-    System Architecture document's ADR-005).
-  version: "1.1.0"
-  contact:
-    name: Kibet — Project Lead, NUT-04
+Communication between Content Scripts, UI surfaces, and `src/extension/background.js` uses `chrome.runtime.sendMessage`.
 
-servers: []
-# No servers exist. All "calls" execute in-process via chrome.runtime.sendMessage.
+### 2.1 Action Registry & Message Signatures
 
-tags:
-  - name: Scoring
-    description: Product scoring / classification / disease-flag / alternatives lookup
-  - name: Cart
-    description: Shopping-ledger cart lifecycle events
-  - name: Sync
-    description: Cross-device sync was originally planned via Firestore. That integration has since been fully removed from the codebase (no SDK, no sync module) — AUTH_SYNC below is documented as a dormant/reserved action, not a working feature.
+| Action Identifier | Sender Context | Parameters | Response Payload | Description & Side Effects |
+| :--- | :--- | :--- | :--- | :--- |
+| `CHECK_PRODUCT_SCORE` | Content Script | `{ retailer: string, payload: ProductPayload }` | `{ status: "SUCCESS", data: ScoredProduct }` | Scores product, resolves disease flags, caches price in IndexedDB. |
+| `CHECK_PRODUCT_SCORES_BATCH`| Content Script | `{ retailer: string, payloads: ProductPayload[] }`| `{ status: "SUCCESS", results: BatchResult[] }` | Scores up to 64 items (`MAX_BATCH_ITEMS = 64`) sequentially. |
+| `LOG_CART_ADD` | Content Script | `{ payload: CartItemPayload }` | None (Async) | Logs cart addition to `NutriScoreDB.logCartEvent`; broadcasts `CART_UPDATED`. |
+| `SYNC_CART_STATE` | Content Script | `{ payload: { retailer, capturedAt, items } }` | `{ status: "SUCCESS" \| "STALE" \| "ERROR" }` | Updates active cart snapshot; discards out-of-order snapshots. |
+| `REMOVE_CART_ITEM` | Content Script | `{ payload: { retailer, productId } }` | None (Async) | Deletes item from cart store; broadcasts `CART_UPDATED`. |
+| `CART_CLEARED` | Content Script | `{ retailer: string }` | None (Async) | Clears all cart items for retailer; broadcasts `CART_UPDATED`. |
+| `ORDER_PLACED` | Content Script | `{ retailer: string }` | None (Async) | Marks cart items as purchased in local ledger; broadcasts `CART_UPDATED`. |
+| `OPEN_SIDE_PANEL_SWAPS` | Content Script | `{ payload: object }` | None | Opens side panel on tab and broadcasts `FOCUS_SWAP_CANDIDATES`. |
+| `CHECK_TIER` | UI / Content | `{ userId?: string }` | `{ tier: "basic" \| "premium" }` | Resolves tier from cached OIDC session or memoized entitlement. |
+| `REFRESH_ENTITLEMENT` | UI | None | `{ tier: "basic" \| "premium" }` | Clears memo and refreshes entitlement from `NutriEntitlement`. |
 
-components:
-  securitySchemes: {}
-  # Chrome scopes chrome.runtime messages to the extension's own origin
-  # automatically. AUTH_SYNC was originally intended to be gated by Firebase
-  # Authentication, but Firebase has since been fully removed from the
-  # codebase — there is no SDK, no auth gate, and manifest.json does not
-  # declare externally_connectable, so no external caller can reach it.
+### 2.2 Product Evaluation DTO Schema
 
-  schemas:
+```typescript
+interface ProductPayload {
+  product_name: string;
+  retailer_product_id: string | null;
+  price: number | null;
+  url: string | null;
+  name_hash: string | null;
+}
 
-    ProductScorePayload:
-      type: object
-      required: [product_name]
-      properties:
-        product_name: { type: string }
-        name_hash: { type: [string, "null"] }
-        retailer_product_id: { type: [string, "null"] }
-        url: { type: [string, "null"] }
-        price: { type: [number, "null"], description: "Sent by content.js as prodInfo.price, extracted from the DOM at scan time. Cached into IndexedDB's price_cache store and later read back by AlternativesEngine for price-proximity filtering." }
-
-    CartActionPayload:
-      type: object
-      required: [retailer, productId, product_name]
-      properties:
-        retailer: { type: string, enum: [NAIVAS, CARREFOUR] }
-        productId: { type: string }
-        product_name: { type: string }
-        priceSnapshot: { type: number }
-        quantity: { type: integer, default: 1 }
-        url: { type: [string, "null"] }
-
-    CartSyncPayload:
-      type: object
-      required: [retailer, items]
-      properties:
-        retailer: { type: string, enum: [NAIVAS, CARREFOUR] }
-        items:
-          type: array
-          items: { $ref: "#/components/schemas/CartActionPayload" }
-
-    RemoveCartItemPayload:
-      type: object
-      required: [retailer, productId]
-      properties:
-        retailer: { type: string, enum: [NAIVAS, CARREFOUR] }
-        productId: { type: string }
-
-    NutrientBreakdown:
-      type: object
-      properties:
-        energy_kj: { type: number }
-        fat_g: { type: number }
-        sat_fat_g: { type: number }
-        carbs_g: { type: number }
-        sugars_g: { type: number }
-        fibre_g: { type: number }
-        protein_g: { type: number }
-        sodium_mg: { type: number }
-        # ⚠ No potassium field exists on the wire — DR-005 (kidney/potassium)
-        # can never fire; the source object also has no PotassiumMG field
-        # (see System Architecture §6.1). Cross-reference: PRD §4, FR-012.
-
-    DiseaseWarning:
-      type: object
-      description: >
-        One entry per DR-00x rule that fired, sourced from engine/disease-engine.js.
-        Verified directly against source — these are the actual shipped values,
-        not illustrative placeholders.
-      properties:
-        disease: { type: string, enum: [Diabetes, Hypertension, "Heart Disease (CVD)", "Kidney Disease"] }
-        condition: { type: string }
-        triggerQuantity: { type: string }
-      x-verified-rules:
-        DR-001 (Diabetes):      "settings.diabetes && sugars > 22.5"   # condition: "High sugar linked to glucose spikes"; triggerQuantity: ">22.5g"
-        DR-002 (Hypertension):  "settings.hypertension && sodium > 600" # condition: "High sodium linked to high BP"; triggerQuantity: ">600mg"
-        DR-003 (CVD):           "settings.cardiovascular && sat_fat > 5" # condition: "High sat fat increases LDL"; triggerQuantity: ">5g"
-        DR-004 (CVD):           "settings.cardiovascular && sodium > 400 && sodium <= 600" # condition: "Moderate-high sodium impacts heart"; triggerQuantity: ">400mg"
-        DR-005 (Kidney):        "settings.kidney && potassium > 200"   # condition: "High potassium needs monitoring"; triggerQuantity: ">200mg" — NEVER FIRES: background.js reads potassium via `nutrition.PotassiumMG ?? nutrition.Potassium?.ValueMG`, but no PotassiumMG field exists anywhere in the source schema, so the value always resolves to `null` (not a hardcoded 0). `null > 200` is always false in JavaScript, so the rule can never fire either way
-        DR-006 (Kidney):        "settings.kidney && sodium > 600"      # condition: "High sodium strains compromised kidneys"; triggerQuantity: ">600mg"
-      x-requirement-divergence: >
-        FR-011 specifies ONE combined cardiovascular warning firing only when
-        sat_fat > 5g AND sodium > 400mg are BOTH true. The shipped engine
-        instead fires DR-003 and DR-004 as two independent single-nutrient
-        warnings, neither requiring the other's condition. FR-012 has the
-        same divergence for the two kidney rules (DR-005/DR-006).
-
-    AlternativeProduct:
-      type: object
-      properties:
-        AlternativeGroceryProductID: { type: string }
-        LetterGrade: { type: string, enum: [A, B, C, D, E] }
-        FSAProductCategoryMatch: { type: boolean }
-        RelevanceScore: { type: string, description: "0.60*GradeRank + 0.30*CategoryMatch + 0.10*PriceProximity, formatted to 2dp — AI-001's multi-factor ranking, as designed" }
-        ExplanationText: { type: string, description: "AI-002's explanation requirement" }
-        PriceKES: { type: number }
-      x-status: "Populated end-to-end in the shipped build — NutriScoreDB.getAllProducts() exists in db.js and background.js passes its result into AlternativesEngine.getAlternatives(). PriceKES is sourced from a live price_cache populated at scan time, not from the dataset's own (still all-zero) Price.CurrentPriceKES field, so this array is empty only for a product that hasn't been scanned/cached at least once. See PRD §4, FR-013."
-
-    ScoredProduct:
-      type: object
-      properties:
-        productId: { type: string }
-        product_name: { type: string }
-        retailer: { type: string, enum: [NAIVAS, CARREFOUR] }
-        nutriscore_grade: { type: string, enum: [A, B, C, D, E, UNKNOWN] }
-        score: { type: number }
-        score_details: { type: object, properties: { N_Points: { type: number }, P_Points: { type: number } } }
-        fsaCategory: { type: string, enum: [GENERAL_FOOD, RED_MEAT, CHEESE, ADDED_FAT, BEVERAGE] }
-        # ⚠ No KNPM 25-category code field — EV-KE-001 requires one alongside
-        # fsaCategory; not present in the shipped schema (see PRD §5.2).
-        displayCategory: { type: string }
-        isExcluded: { type: boolean, description: "SPF/DATA-005 exclusion gate result, computed at request time by FoodClassifier rather than read from a pre-tagged dataset field" }
-        algorithmVersion: { type: string, example: "FSA-NPS-2023" }
-        diseaseWarnings:
-          type: array
-          items: { $ref: "#/components/schemas/DiseaseWarning" }
-        diseaseDisclaimer:
-          type: string
-          example: "This information is based on standard thresholds and is not medical advice. Consult a healthcare provider."
-          description: >
-            Verbatim shipped text (engine/disease-engine.js DISCLAIMER constant).
-            AI-003's spec-suggested text is: "General nutritional information
-            only — not medical advice. Consult a qualified nutritionist or
-            physician for personalised dietary guidance." Functionally
-            equivalent, not verbatim; not independently Flesch-Kincaid scored.
-        alternatives:
-          type: array
-          items: { $ref: "#/components/schemas/AlternativeProduct" }
-          description: "Populated whenever the product isn't SPF-excluded and at least one qualifying same-category, same-retailer alternative exists — see the AlternativeProduct x-status note above for the price-cache caveat"
-        nutritional_profile_display: { $ref: "#/components/schemas/NutrientBreakdown" }
-        confidence: { type: string, description: "See System Architecture §6.3 for the gap between this value's actual vocabulary and the spec's official 7-tier hierarchy" }
-        canDisplayGrade: { type: boolean }
-        validationStatus: { type: string }
-        evidenceTier: { type: string }
-        matchInfo:
-          type: object
-          properties:
-            matched: { type: boolean }
-            matchMethod: { type: string, enum: [product_id, url_path_fragment, url, exact_name, case_insensitive_name, normalized_name, none] }
-            confidence: { type: string, enum: [high, medium, low, none] }
-
-    ErrorResponse:
-      type: object
-      properties:
-        status: { type: string, enum: [NOT_FOUND, ERROR] }
-        data: { type: object }
-        error: { type: string }
-
-paths:
-
-  /CHECK_PRODUCT_SCORE:
-    post:
-      tags: [Scoring]
-      operationId: checkProductScore
-      summary: Score a single product detected on a listing page
-      description: >
-        Sent by content.js for every newly detected, unscanned product card.
-        Resolves the product via NutriScoreDB.resolveProductMatch against the
-        LOCAL dataset only (see ADR-005 — no live API call), then runs
-        FoodClassifier -> ScoreEngine -> DiseaseEngine -> AlternativesEngine.
-      x-dispatch: "chrome.runtime.sendMessage({ action: 'CHECK_PRODUCT_SCORE', retailer, payload })"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/ProductScorePayload" }
-      responses:
-        "200":
-          description: Callback-delivered response (sendResponse), status SUCCESS or NOT_FOUND
-          content:
-            application/json:
-              schema:
-                oneOf:
-                  - type: object
-                    properties: { status: { const: SUCCESS }, data: { $ref: "#/components/schemas/ScoredProduct" } }
-                  - $ref: "#/components/schemas/ErrorResponse"
-
-  /LOG_CART_ADD:
-    post:
-      tags: [Cart]
-      operationId: logCartAdd
-      summary: Log a single add-to-cart event to the local shopping ledger
-      x-dispatch: "chrome.runtime.sendMessage({ action: 'LOG_CART_ADD', payload })"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/CartActionPayload" }
-      responses:
-        "204":
-          description: No response is sent (fire-and-forget)
-
-  /SYNC_CART_STATE:
-    post:
-      tags: [Cart]
-      operationId: syncCartState
-      summary: Reconcile the full observed cart against the local ledger
-      x-dispatch: "chrome.runtime.sendMessage({ action: 'SYNC_CART_STATE', payload })"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/CartSyncPayload" }
-      responses:
-        "200":
-          description: "{ status: SUCCESS } or { status: ERROR, error }"
-
-  /REMOVE_CART_ITEM:
-    post:
-      tags: [Cart]
-      operationId: removeCartItem
-      x-dispatch: "chrome.runtime.sendMessage({ action: 'REMOVE_CART_ITEM', payload })"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/RemoveCartItemPayload" }
-      responses:
-        "204":
-          description: No response is sent
-
-  /CART_CLEARED:
-    post:
-      tags: [Cart]
-      operationId: cartCleared
-      x-dispatch: "chrome.runtime.sendMessage({ action: 'CART_CLEARED', retailer })"
-      responses:
-        "204":
-          description: No response is sent
-
-  /ORDER_PLACED:
-    post:
-      tags: [Cart]
-      operationId: orderPlaced
-      x-dispatch: "chrome.runtime.sendMessage({ action: 'ORDER_PLACED', retailer })"
-      responses:
-        "204":
-          description: No response is sent
-
-  /GET_PAGE_STATS:
-    post:
-      tags: [Scoring]
-      operationId: getPageStats
-      x-dispatch: "chrome.runtime.sendMessage({ action: 'GET_PAGE_STATS' })"
-      responses:
-        "200":
-          description: "{ count: number, retailer: string | null }"
-
-  /AUTH_SYNC:
-    post:
-      tags: [Sync]
-      operationId: authSync
-      summary: "Reserved action name — authenticate the current user for cross-device ledger sync"
-      description: >
-        Documented for completeness only. No handler for `AUTH_SYNC` exists
-        anywhere in the current source (searched `background.js`,
-        `content.js`, and every content/popup/dashboard script) — this is not
-        a "blocked" or "unreachable" endpoint so much as one that was never
-        implemented. The Firestore-backed sync it was originally scoped for
-        has since been fully removed from the codebase (System Architecture
-        doc, ADR-004), and `manifest.json` still declares no
-        `externally_connectable` entry, so even a future companion website
-        could not reach it without further work.
-      x-dispatch: "chrome.runtime.sendMessage(EXTENSION_ID, { type: 'AUTH_SYNC', user })"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                type: { const: AUTH_SYNC }
-                user: { type: object, properties: { id: { type: string }, email: { type: string } } }
-      responses:
-        "200":
-          description: "{ status: 'OK' } — hypothetical; no handler exists to produce this response today"
+interface ScoredProduct {
+  productId: string;
+  product_name: string;
+  retailer: "NAIVAS" | "CARREFOUR" | "QUICKMART";
+  nutriscore_grade: "A" | "B" | "C" | "D" | "E" | "UNKNOWN";
+  scoringStatus: "computed" | "insufficient_data" | "not_attempted";
+  score: number;
+  fsaCategory: "GENERAL_FOOD" | "BEVERAGE" | "ADDED_FAT" | "CHEESE" | "RED_MEAT";
+  isExcluded: boolean;
+  algorithmVersion: "FSA-NPS-2023";
+  nutritional_profile_display: {
+    energy_kj: number | null;
+    fat_g: number | null;
+    sat_fat_g: number | null;
+    carbs_g: number | null;
+    sugars_g: number | null;
+    fibre_g: number | null;
+    protein_g: number | null;
+    sodium_mg: number | null;
+    potassium_mg: number | null;
+  };
+  diseaseWarnings: Array<{
+    disease: string;
+    condition: string;
+    triggerQuantity: string;
+  }>;
+  diseaseDisclaimer: string;
+  matchInfo: {
+    matched: boolean;
+    matchMethod: "product_id" | "exact_name" | "normalized_name" | "url";
+    confidence: "high" | "medium" | "low";
+  };
+}
 ```
 
 ---
 
-## Appendix — Fields Deliberately Left Out
+## 3. Node.js API Microservice Endpoints
 
-- **`servers`** — omitted: there is no network transport.
-- **`securitySchemes`** — omitted: Chrome enforces message-origin isolation natively.
-- **Any OFacts-related action** — omitted: FR-002 as written describes calling this API; the shipped build does not (System Architecture, ADR-005).
-- **Any Firestore-backed sync action beyond the reserved `AUTH_SYNC` name** — omitted: Firebase/Firestore has been fully removed from the codebase (System Architecture, ADR-004); no other sync-related message action was ever built.
-- **Admin scoring-rule endpoints** — removed: there is no configurable scoring-rule service; FSA-NPS thresholds are hardcoded constants.
+Implemented in `services/api/src/server.mjs`.
+
+### 3.1 Telemetry Batch Ingestion (`POST /v1/telemetry/batch`)
+- **Headers:** `Content-Type: application/json`
+- **Request Body:**
+  ```json
+  {
+    "batch_id": "01JDJ5K6M7N8P9Q0R1S2T3U4V5",
+    "sent_at": "2026-11-20T10:00:00.000Z",
+    "events": [
+      {
+        "event_id": "01JDJ5K6M7N8P9Q0R1S2T3U4V6",
+        "event_type": "product_graded",
+        "occurred_at": "2026-11-20T09:59:30.000Z",
+        "category_hash": "b2c3d4e5",
+        "grade": "A",
+        "retailer": "CARREFOUR"
+      }
+    ]
+  }
+  ```
+- **Response:** `200 OK`: `{"status": "accepted", "processed_count": 1, "errors": []}`.
+
+### 3.2 Consent Ledger Management (`POST /v1/consent`)
+- **Headers:** `Content-Type: application/json`, `Authorization: Bearer <JWT>`
+- **Request Body:**
+  ```json
+  {
+    "subject_id": "usr-test-subject-01",
+    "consent_type": "research_cohort",
+    "granted": true,
+    "version": "2026-11-v1"
+  }
+  ```
+- **Response:** `201 Created`: `{"status": "recorded", "consent_id": "cns-01JDJ5"}`.
+
+### 3.3 Server-Sent Events (`GET /v1/stream/events`)
+- **Headers:** `Accept: text/event-stream`
+- **Stream Output:** Real-time event notifications for administrative sessions and live catalog price changes.
+
+---
+
+## 4. PostgREST Database API Endpoints
+
+PostgREST exposes database tables under `/api/*` with PostgreSQL Row Level Security (RLS) enforcement.
+
+| Route | Method | Required Scope / Role | Description |
+| :--- | :--- | :--- | :--- |
+| `/api/catalog_products` | `GET` | `anon` / `authenticated` | Filter products by retailer and grade. |
+| `/api/catalog_releases` | `GET` | `anon` / `authenticated` | Retrieve signed release manifests for catalog synchronization. |
+| `/api/clinical_records` | `GET`, `POST`| `svc_clinical` | Multi-tenant clinical baseline records (tenant isolated). |
+| `/api/tenants` | `GET` | `svc_provisioning` | Tenant administrative definitions. |
+
+---
+
+## 5. Keycloak OIDC Authentication Contract
+
+Identity management is handled by **Keycloak 26.2.5** under realm `nutriscore`.
+
+- **Discovery Endpoint:** `GET /auth/realms/nutriscore/.well-known/openid-configuration`
+- **Token Grant Endpoint:** `POST /auth/realms/nutriscore/protocol/openid-connect/token`
+  - Grant Types: `authorization_code` (with PKCE `code_verifier`), `refresh_token`.
+- **Token Validation:** Verified via public JSON Web Key Set (JWKS) published at `/auth/realms/nutriscore/protocol/openid-connect/certs`.
+
+---
+
+## 6. Android Mobile Network Service Contract
+
+Defined in `:core:network` (`ke.co.nutriscore.core.network.api.NutriScoreApiService`).
+
+### 6.1 Multi-Retailer Search (`GET /api/v1/products/search`)
+- **Parameters:** `query` (string), `retailer` (optional string), `category` (optional string), `limit` (int, default 50).
+- **Response:** Array of `NetworkProduct`:
+  ```json
+  [
+    {
+      "product_id": "quickmart-milk-001",
+      "product_name": "Bio Whole Milk 500ml",
+      "retailer": "QUICKMART",
+      "normalized_name": "bio whole milk",
+      "current_price_kes": 75.00,
+      "nutriscore_grade": "B",
+      "energy_kcal": 65.0,
+      "sugars_g": 4.8,
+      "sodium_mg": 44.0
+    }
+  ]
+  ```
+
+### 6.2 Real-Time Price Resolution (`GET /api/v1/products/{id}/price`)
+- **Parameters:** `id` (path string), `retailer` (query string).
+- **Response:** `LivePriceResponse`:
+  ```json
+  {
+    "product_id": "quickmart-milk-001",
+    "price_kes": 75.00,
+    "verified_at": "2026-11-20T10:00:00Z"
+  }
+  ```
+
+---
+
+## 7. Dietary Profile Token (DPT) Cryptographic Schema
+
+Implemented in `src/shared/dpt.ts` and `src/shared/commercial-catalogue.ts` (`ADR-010`).
+
+### 7.1 DPT Payload Structure
+```typescript
+interface DptPayload {
+  iss: string;                // Issuer URI (e.g., "https://cad.nutriscore.ke")
+  aud: string;                // Audience ("nutriscore-commercial")
+  jti: string;                // Token identifier
+  iat: number;                // Issued timestamp
+  exp: number;                // Expiration timestamp
+  tnt: string;                // Tenant UUID
+  shp: string;                // Ephemeral shopper alias
+  cs: Record<string, number>; // Allowlisted coarse constraints
+  pol: number;                // Policy version integer
+  cnf: { jkt: string };       // DPoP thumbprint binding
+}
+```
+
+### 7.2 Dimension Allowlist & Discrete Banding
+- **Permitted Network Keys (`ALLOWLISTED_KEYS`):**
+  * `sugars_g_100g_max`
+  * `carbs_g_100g_max`
+  * `sodium_mg_100g_max`
+  * `satfat_g_100g_max`
+  * `energy_kcal_100g_max`
+  * `fibre_g_100g_min`
+- **Device-Only Keys (`DEVICE_ONLY_KEYS`):** `protein_g_100g_max`, `potassium_mg_100g_max`, `phosphorus_mg_100g_max`.
+- **Discrete Step-Up Bands (`BANDS`):**
+  * `sugars_g_100g_max`: `[5, 10, 15, 22.5, 30]`
+  * `sodium_mg_100g_max`: `[120, 300, 600, 900, 1500]`
+  * `satfat_g_100g_max`: `[1.5, 5, 10, 15]`
+
+---
+
+## 8. Decommissioned Legacy Interfaces
+
+Under **ADR-001**, all Supabase-hosted endpoints have been decommissioned:
+- `https://*.supabase.co/functions/v1/entitlement` (Removed)
+- `https://*.supabase.co/functions/v1/payment-status` (Removed)
+- `https://*.supabase.co/functions/v1/mpesa-*` (Removed)
+- Direct client-side OAuth bypass (Removed)

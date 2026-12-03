@@ -1,7 +1,7 @@
-import React from 'react'
 import { Building2, Lock, LogOut, Menu, Search } from 'lucide-react'
 import { useCadAuth } from '../context/AuthContext'
 import { Combobox } from '../../app/components/ui/Combobox'
+import { ThemeToggle } from '../../app/components/ui/ThemeToggle'
 import type { CadRole } from '../types'
 
 const ROLE_LABELS: Record<CadRole, string> = {
@@ -45,11 +45,11 @@ export function Navigation({
             className="cad-brand flex items-center gap-2"
             aria-label="NutriScore Clinical Administration Dashboard"
           >
-            <span className="cad-brand-mark px-2 py-0.5 rounded-lg bg-brand-mint text-brand-navy font-bold text-sm">
+            <span className="cad-brand-mark px-2 py-0.5 rounded-lg bg-brand text-on-brand font-bold text-sm">
               N
             </span>
             <span className="hidden font-bold text-strong sm:inline">NutriScore</span>
-            <span className="cad-brand-product text-[12px] font-semibold text-muted bg-surface-raised px-2 py-0.5 rounded-md">
+            <span className="cad-brand-product text-[12px] font-semibold text-muted-foreground bg-surface-raised px-2 py-0.5 rounded-md">
               Clinical
             </span>
           </div>
@@ -60,7 +60,7 @@ export function Navigation({
           <div className="hidden min-w-0 items-center gap-2 md:flex">
             <Building2
               size={17}
-              className="shrink-0 text-muted"
+              className="shrink-0 text-muted-foreground"
               aria-hidden="true"
             />
             {claims.role === 'super_admin' ? (
@@ -87,7 +87,7 @@ export function Navigation({
             <button
               type="button"
               onClick={onOpenCommandPalette}
-              className="hidden sm:inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-border-control/40 bg-surface-raised text-muted hover:text-strong text-[12px] transition-colors cursor-pointer"
+              className="hidden sm:inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-border-control/40 bg-surface-raised text-muted-foreground hover:text-strong text-[12px] transition-colors cursor-pointer"
               title="Command Palette (Ctrl+K)"
             >
               <Search size={14} />
@@ -108,12 +108,15 @@ export function Navigation({
             </span>
           )}
 
-          <span className="hidden text-[12px] text-muted lg:inline">
+          <span className="hidden text-[12px] text-muted-foreground lg:inline">
             {claims.email || user?.email}
           </span>
 
+          <ThemeToggle compact={true} />
+
           <button
-            className="ui-icon-button p-2 rounded-xl text-muted hover:text-strong hover:bg-surface-raised transition-colors cursor-pointer"
+            type="button"
+            className="ui-icon-button min-h-[36px] min-w-[36px] p-2 rounded-xl text-muted-foreground hover:text-strong hover:bg-surface-raised transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-focus"
             onClick={() => signOut()}
             title="Sign out"
             aria-label="Sign out"
