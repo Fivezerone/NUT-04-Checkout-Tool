@@ -113,8 +113,15 @@ export function resolveRouteGroup(path = '', resource = '') {
   ) {
     return 'CLINICAL'
   }
-  if (p.startsWith('/bff/enclave/') || p.startsWith('/v1/insights/')) return 'ENCLAVE'
   if (
+    p.startsWith('/bff/enclave/') ||
+    p.startsWith('/bff/catalogue/') ||
+    p.startsWith('/bff/sponsorship/') ||
+    p.startsWith('/v1/insights/')
+  )
+    return 'ENCLAVE'
+  if (
+    p.startsWith('/bff/admin/') ||
     p.startsWith('/v1/tenants') ||
     p.startsWith('/v1/tenant') ||
     p.startsWith('/v1/staff') ||

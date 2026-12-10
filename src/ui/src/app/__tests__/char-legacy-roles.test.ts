@@ -266,6 +266,9 @@ describe('Characterization Suite: Legacy 7 Roles Golden Masters (Baseline)', () 
         body: JSON.stringify({
           patient_uuid: 'patient-test-01',
           note_type: 'dietary_review',
+          channel: 'in_person',
+          duration_minutes: 20,
+          realtime_ts: new Date().toISOString(),
           summary: 'Reviewed sodium intake guidance',
         }),
       })
@@ -354,6 +357,16 @@ describe('Characterization Suite: Legacy 7 Roles Golden Masters (Baseline)', () 
   it('commercial_stakeholder: reads k>=20 T5 retail enclave report', async () => {
     const h = await createMultiActorHarness()
     try {
+      h.store.seedEnclaveT5CategoryStats('naivas', '2026Q4', [
+        {
+          category: 'beverages',
+          shopper_count: 20,
+          order_count: 15,
+          impression_count: 120,
+          swap_acceptance_rate: 0.25,
+          bhi_mean: 75,
+        },
+      ])
       const m = await h.signInAs('commercial1')
       const enclaveRes = await fetch(`${h.baseUrl}/bff/enclave/t5/retail-insights`, {
         method: 'POST',
@@ -366,16 +379,6 @@ describe('Characterization Suite: Legacy 7 Roles Golden Masters (Baseline)', () 
         body: JSON.stringify({
           retailer_id: 'naivas',
           window: '2026Q4',
-          category_stats: [
-            {
-              category: 'beverages',
-              shopper_count: 20,
-              order_count: 15,
-              impression_count: 120,
-              swap_acceptance_rate: 0.25,
-              bhi_mean: 75,
-            },
-          ],
         }),
       })
       expect(enclaveRes.status).toBe(200)

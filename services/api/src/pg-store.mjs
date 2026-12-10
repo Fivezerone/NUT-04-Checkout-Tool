@@ -795,12 +795,22 @@ export class PostgresTelemetryStore {
     jti,
     { subjectRef = null, consentRef = null, reason = 'manual_revoke' } = {},
   ) {
+    const normReason = ['c1_consent_revoked', 'device_signout', 'key_rotation'].includes(reason)
+      ? reason
+      : 'c1_consent_revoked'
     await this.pool.query(
       `INSERT INTO exchange.token_revocations (jti, subject_ref, consent_ref, reason)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (jti) DO NOTHING`,
       [jti, subjectRef, consentRef, reason],
     )
+    await this.pool.query(
+      `INSERT INTO exchange.revoked_jtis (jti, patient_ref, consent_ref, reason)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (jti) DO NOTHING`,
+      [String(jti), String(subjectRef || 'unknown'), consentRef || null, normReason],
+    )
+    return { jti, subject_ref: subjectRef, consent_ref: consentRef, reason: normReason }
   }
 
   async saveSession(session) {
@@ -998,5 +1008,188 @@ export class PostgresTelemetryStore {
       [ch.challenge_id],
     )
     return true
+  }
+
+  // --- Wave 4 Postgres Persistence (`RB-13`, `RB-07`, `RB-09`, `DD-3/4/8`) ---
+
+  async listRevokedJtis() {
+    const res = await this.pool.query(
+      `SELECT jti FROM (
+         SELECT jti, revoked_at FROM exchange.revoked_jtis
+         UNION
+         SELECT jti, revoked_at FROM exchange.token_revocations
+       ) combined
+       ORDER BY revoked_at DESC`,
+    )
+    return res.rows.map((r) => r.jti)
+  }
+
+  async addCareLog(tenantId, patientUuid, entry) {
+    const logId = entry.log_id || randomUUID()
+    await this.pool.query(
+      `INSERT INTO clinical.care_logs (
+         log_id, tenant_id, patient_uuid, staff_id, channel, duration_minutes, notes, logged_at, source, realtime_ts, note_type
+       ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::timestamptz, $9, $10::timestamptz, $11)`,
+      [
+        logId,
+        tenantId,
+        patientUuid,
+        String(entry.staff_id || entry.author_id),
+        String(entry.channel),
+        Number(entry.duration_minutes),
+        String(entry.summary || ''),
+        entry.created_at || new Date().toISOString(),
+        String(entry.source || 'cad_clinician'),
+        entry.realtime_ts || entry.created_at || new Date().toISOString(),
+        String(entry.note_type || 'consultation'),
+      ],
+    )
+    return { ...entry, log_id: logId }
+  }
+
+  async listCareLogs(patientUuid, { cursor = 0, limit = 20 } = {}) {
+    const res = await this.pool.query(
+      `SELECT log_id, tenant_id, patient_uuid, staff_id, channel, duration_minutes, notes AS summary, logged_at AS created_at, source, realtime_ts, note_type
+       FROM clinical.care_logs
+       WHERE patient_uuid = $1::uuid
+       ORDER BY logged_at DESC
+       OFFSET $2 LIMIT $3`,
+      [patientUuid, cursor, limit + 1],
+    )
+    const hasMore = res.rows.length > limit
+    const items = res.rows.slice(0, limit)
+    return { items, next_cursor: hasMore ? String(cursor + items.length) : null }
+  }
+
+  async upsertCatalogueEntry(entry) {
+    const res = await this.pool.query(
+      `INSERT INTO commercial.catalogue_entries (
+         sku_id, retailer_id, product_name, nutrition_fields, review_state, submitted_by, reviewed_by_first, reviewed_by_second
+       ) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8)
+       ON CONFLICT (sku_id) DO UPDATE SET
+         retailer_id = EXCLUDED.retailer_id,
+         product_name = EXCLUDED.product_name,
+         nutrition_fields = EXCLUDED.nutrition_fields,
+         review_state = EXCLUDED.review_state,
+         reviewed_by_first = EXCLUDED.reviewed_by_first,
+         reviewed_by_second = EXCLUDED.reviewed_by_second,
+         updated_at = now()
+       RETURNING *`,
+      [
+        entry.sku_id,
+        entry.retailer_id,
+        entry.product_name,
+        JSON.stringify(entry.nutrition_fields || {}),
+        entry.review_state,
+        entry.submitted_by,
+        entry.reviewed_by_first || null,
+        entry.reviewed_by_second || null,
+      ],
+    )
+    return res.rows[0]
+  }
+
+  async getCatalogueEntry(skuId) {
+    const res = await this.pool.query(
+      'SELECT * FROM commercial.catalogue_entries WHERE sku_id = $1',
+      [skuId],
+    )
+    return res.rows[0] || null
+  }
+
+  async createSponsorshipSlot(slot) {
+    const slotId = slot.slot_id || randomUUID()
+    const res = await this.pool.query(
+      `INSERT INTO commercial.sponsorship_slots (
+         slot_id, sku_id, sponsor_id, retailer_id, placement_type, status
+       ) VALUES ($1::uuid, $2, $3, $4, $5, $6)
+       RETURNING *`,
+      [
+        slotId,
+        slot.sku_id,
+        slot.sponsor_id,
+        slot.retailer_id,
+        slot.placement_type,
+        slot.status || 'active',
+      ],
+    )
+    return res.rows[0]
+  }
+
+  async getSponsorshipSlot(slotId) {
+    const res = await this.pool.query(
+      'SELECT * FROM commercial.sponsorship_slots WHERE slot_id = $1::uuid',
+      [slotId],
+    )
+    return res.rows[0] || null
+  }
+
+  async vetoSponsorshipSlot(slotId, { vetoedBy, reason }) {
+    const res = await this.pool.query(
+      `UPDATE commercial.sponsorship_slots
+       SET status = 'vetoed', vetoed_by = $2, veto_reason = $3, vetoed_at = now()
+       WHERE slot_id = $1::uuid
+       RETURNING *`,
+      [slotId, String(vetoedBy), String(reason)],
+    )
+    return res.rows[0] || null
+  }
+
+  async seedEnclaveT4Cohorts(payerOrgId, periodQuarter, cohortRecords, meta = {}) {
+    await this.pool.query(
+      `INSERT INTO gold.enclave_t4_cohort_inputs (payer_org_id, period_quarter, records, prepared_by, approved_by)
+       VALUES ($1, $2, $3::jsonb, $4, $5)
+       ON CONFLICT (payer_org_id, period_quarter) DO UPDATE SET
+         records = EXCLUDED.records,
+         prepared_by = EXCLUDED.prepared_by,
+         approved_by = EXCLUDED.approved_by`,
+      [
+        String(payerOrgId),
+        String(periodQuarter),
+        JSON.stringify(cohortRecords),
+        meta.preparedBy || 'svc:enclave_payer',
+        meta.approvedBy || null,
+      ],
+    )
+  }
+
+  async getEnclaveT4Cohorts(payerOrgId, periodQuarter) {
+    const res = await this.pool.query(
+      `SELECT payer_org_id, period_quarter, records, prepared_by, approved_by
+       FROM gold.enclave_t4_cohort_inputs
+       WHERE lower(payer_org_id) = lower($1) AND period_quarter = $2`,
+      [String(payerOrgId || ''), String(periodQuarter || '')],
+    )
+    return res.rows[0] || null
+  }
+
+  async seedEnclaveT5CategoryStats(retailerId, windowKey, categoryStats, meta = {}) {
+    const wKey = typeof windowKey === 'object' ? JSON.stringify(windowKey) : String(windowKey || '')
+    await this.pool.query(
+      `INSERT INTO gold.enclave_t5_category_inputs (retailer_id, window_key, category_stats, prepared_by, approved_by)
+       VALUES ($1, $2, $3::jsonb, $4, $5)
+       ON CONFLICT (retailer_id, window_key) DO UPDATE SET
+         category_stats = EXCLUDED.category_stats,
+         prepared_by = EXCLUDED.prepared_by,
+         approved_by = EXCLUDED.approved_by`,
+      [
+        String(retailerId),
+        wKey,
+        JSON.stringify(categoryStats),
+        meta.preparedBy || 'svc:enclave_retail',
+        meta.approvedBy || null,
+      ],
+    )
+  }
+
+  async getEnclaveT5CategoryStats(retailerId, windowKey) {
+    const wKey = typeof windowKey === 'object' ? JSON.stringify(windowKey) : String(windowKey || '')
+    const res = await this.pool.query(
+      `SELECT retailer_id, window_key AS window, category_stats, prepared_by, approved_by
+       FROM gold.enclave_t5_category_inputs
+       WHERE lower(retailer_id) = lower($1) AND window_key = $2`,
+      [String(retailerId || ''), wKey],
+    )
+    return res.rows[0] || null
   }
 }

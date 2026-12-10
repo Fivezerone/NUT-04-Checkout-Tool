@@ -3,7 +3,7 @@
 PEP status legend: `none | legacy | shadow | enforced | public-reviewed`
 Audit status legend: `none | allow-only | real-decision`
 
-> **Wave 2 `T-2.2` / `T-2.3` Verification (`npm run check:routes`):** Scanned **89 route branches** across `server.mjs`, `bff/router.mjs`, and `routes/cad-routes.mjs` — **58 PEP-guarded** (`enforce()` / `enforcePdpWithAudit()`), **32 Public/Self-session reviewed** (`@public-route` / `REVIEWED_PUBLIC_ROUTES`), **0 Unguarded** (`--enforce --pep-only` green in CI).
+> **Wave 4 Verification (`npm run check:routes`):** Scanned **101 route branches** across `server.mjs`, `bff/router.mjs`, and `routes/cad-routes.mjs` — **70 PEP-guarded**, **32 Public/Self-session reviewed**, **0 Unguarded** (`--enforce --pep-only` green in CI; 14 legacy inline guards inside dual-guarded BFF/route handlers scheduled for Wave 5 shim removal).
 > Note: `server.mjs`, `router.mjs`, and `cad-routes.mjs` all invoke unified `enforce()` / `enforcePdpWithAudit()` in `SHIM-02` `shadow -> enforce` mode backed by `openpolicyagent/opa:1.4.2`.
 
 ## 1. `services/api/src/server.mjs`
@@ -51,8 +51,18 @@ Audit status legend: `none | allow-only | real-decision`
 | `POST /bff/consent/revoke` | 645 | `pdp.evaluate('consent','revoke')` + owner/tenant check (RB-02) | `consent_registry:revoke` | 2 | meta | — | `legacy` | `allow-only` |
 | `GET /bff/consent/telemetry` | 708 | `pdp.evaluate('telemetry_viewer','read')` + derived pseudonyms (RB-02) | `telemetry_event:read` | 3 | T1 | — | `legacy` | `none` |
 | `POST/GET /bff/consent/dsr` | 750, 792 | `pdp.evaluate('dsr','write'/'read')` + session subject binding (RB-02) | `consent_registry:create` / `:read` | 2 | meta | — | `legacy` | `none` |
-| `POST /bff/enclave/t4/outcomes` | 543 | `pdp.evaluate('enclave_payer','read')` (caller cohorts RB-07) | `payer_report:read` | 4 | T4 | C3/C4 | `legacy` | `none` |
-| `POST /bff/enclave/t5/retail-insights` | 573 | `pdp.evaluate('enclave_retail','read')` (caller stats RB-07) | `retail_report:read` | 4 | T5 | C4 | `legacy` | `none` |
+| `POST /bff/enclave/t4/outcomes` | 1070 | `enforceRoute('enclave_payer','read')` + server cohort inputs only (RB-07) | `payer_report:read` | 4 | T4 | C3/C4 | `enforced` | `real-decision` |
+| `POST /bff/enclave/t5/retail-insights` | 1155 | `enforceRoute('enclave_retail','read')` + server stats only (RB-07) | `retail_report:read` | 4 | T5 | C4 | `enforced` | `real-decision` |
+| `POST /bff/catalogue/products` | 1245 | `enforceRoute('nutrition_catalogue','create')` + `P12_WALL` (`UNVERIFIED`) | `nutrition_catalogue:create` | 3 | catalog | — | `enforced` | `real-decision` |
+| `POST /bff/catalogue/products/:skuId/review` | 1290 | `enforceRoute('nutrition_catalogue','approve')` + DD-8 dual reviewer | `nutrition_catalogue:approve` | 3 | catalog | — | `enforced` | `real-decision` |
+| `POST /bff/sponsorship/slots` | 1353 | `enforceRoute('sponsorship_slot','create')` + S10 fail-closed verified check | `sponsorship_slot:create` | 3 | commercial | — | `enforced` | `real-decision` |
+| `POST /bff/sponsorship/slots/:slotId/veto` | 1395 | `enforceRoute('sponsorship_slot','veto')` (`role:clinical_lead` DD-3) | `sponsorship_slot:veto` | 3 | commercial | — | `enforced` | `real-decision` |
+| `POST /bff/admin/break-glass/request` | 1450 | `enforceRoute('org_admin','read')` + `<=4h` TTL + DPO/Compliance alert | `org_admin:read` (break-glass) | admin | meta | — | `enforced` | `real-decision` |
+| `POST /bff/admin/break-glass/:grantId/approve` | 1530 | `enforceRoute('org_admin','read')` + `FOUR_EYES_VIOLATION` guard | `org_admin:approve` | admin | meta | — | `enforced` | `real-decision` |
+| `POST /bff/admin/break-glass/:grantId/review` | 1575 | `enforceRoute('audit_log','read')` (DD-4 post-review) | `audit_log:read` | 2 | meta | — | `enforced` | `real-decision` |
+| `POST /bff/admin/key-ceremonies` | 1600 | `enforceRoute('hsm_key','rotate')` (`role:platform_operator`) | `hsm_key:rotate` | admin | meta | — | `enforced` | `real-decision` |
+| `POST /bff/admin/key-ceremonies/:id/approve` | 1632 | `enforceRoute('hsm_key','approve')` (`role:key_custodian` seats) | `hsm_key:approve` | admin | meta | — | `enforced` | `real-decision` |
+| `POST /bff/admin/key-ceremonies/:id/complete` | 1684 | `enforceRoute('hsm_key','rotate')` + 2-of-3 quorum partition rotation | `hsm_key:rotate` | admin | meta | — | `enforced` | `real-decision` |
 
 ## 3. `services/api/src/routes/cad-routes.mjs`
 

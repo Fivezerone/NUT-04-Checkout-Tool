@@ -1,15 +1,15 @@
 # L0 `CONTEXT.md` — RBAC Zero-Trust Migration Handoff
 
-> **Last updated:** 2026-12-10 · **Phase:** Wave 3 Exit (`T-3.1`–`T-3.3` complete: `RB-08, RB-11, DD-1, DD-2, DD-7` enforced) / Wave 4 Entry · **Branch:** `rbac/zero-trust-roles`
+> **Last updated:** 2026-12-10 · **Phase:** Wave 4 Exit (`T-4.1`–`T-4.3` complete: `RB-07, RB-09, RB-13, DD-3, DD-4, DD-8, P-16, P-18` enforced) / Wave 5 Entry · **Branch:** `rbac/zero-trust-roles`
 
 ---
 
-## State of the World (Wave 3 Exit Summary)
+## State of the World (Wave 4 Exit Summary)
 
-- **Waves 0–3 Complete:**
-  - **SSOT Registry & Zero Drift (`T-3.1`):** Authoritative `config/rbac/registry.json` (`18` human `role:*` + `11` `svc:*` + `18` SoD pairs + `7` `org_kind` values) generates `policy/data.json`, `services/api/src/bff/rbac-generated.mjs`, `src/shared/rbac-generated.ts`, `db/seeds/001_rbac_roles_generated.sql`, and `src/shared/claims.schema.json` via `scripts/generate-rbac-artifacts.mjs`. CI enforces parity via `npm run check:rbac` (including `policy/sod.rego` & `infra/keycloak-realm.json`).
-  - **DB & Keycloak Identity Cutover (`T-3.2`):** Applied & rollback-tested `db/migrations/0010_zero_trust_roles.sql` and `0011_rls_rewrite_and_quarantine.sql` in Postgres 16 (removing `super_admin` RLS bypass across all 17 wall tables, suspending quarantined `super_admin`/`tenant_admin` rows, rewriting all RLS policies to `role:*` + DD-7 split). Updated `infra/keycloak-realm.json` (`18` human roles + `org_kind`/`org_id` mappers + `svc-*` clients + `@example.test` dev users) and active `SHIM-01` in `oidc.mjs`/`claims.ts` rejecting un-shimmed `super_admin`/`tenant_admin`.
-  - **CAD UI, Capabilities, Masks & W7 Onboarding (`T-3.3`):** Migrated `capabilities.mjs`, `masks.mjs`, `cad-routes.mjs`, `src/ui/src/cad/*`, implemented W7 (`compliance_admin` invite -> `clinical_lead` KMPDC attestation -> `platform_operator` dual-control activation, blocking admin self-attestation `RB-11`), and verified `S5` across all 18 human roles in `wave3-ssot-identity-w7.test.ts`.
+- **Waves 0–4 Complete:**
+  - **Enclaves, Catalogue & Clinical Lead Veto (`T-4.1`):** Enclave T4/T5 endpoints (`router.mjs`) strictly reject caller-supplied `cohort_records`/`category_stats`/`report` and compute from server-persisted enclave snapshots (`k>=20`, `orders>=10`, `linkage_risk<=0.09`). Non-reviewers fail `P12_WALL` (`403`), `HIGH_CONFIDENCE` requires dual distinct `role:catalogue_reviewer` (`DD-8`), unverified SKUs cannot receive sponsorship slots (`S10`), and `role:clinical_lead` exercises veto authority (`DD-3`).
+  - **Postgres Persistence & Care Timelog Integrity (`T-4.2`):** Applied & rollback-verified `db/migrations/0012_enclave_breakglass_quorum_persistence.sql` (`up`/`rollback`/`up` on Postgres 16); `revoked_jtis`, `dsr_requests`, `care_logs` (P-16 `channel`, `duration_minutes`, `realtime_ts`, passive-telemetry block), `break_glass_grants`, and `key_ceremonies` persist via `store.mjs`/`pg-store.mjs`.
+  - **2-of-3 Quorum Key Custody & Break-Glass (`T-4.3`):** `HsmSigner` enforces `KEY_PARTITION_COLLISION` separation between `K_ret`/`K_pay` and 2-of-3 distinct custodian-seat rotation via `/bff/admin/key-ceremonies/*` (`iam.enforce_quorum()`). Break-glass routes enforce `<=4h` TTL, immediate DPO/Compliance audit alert, four-eyes approval (`FOUR_EYES_VIOLATION`), `P18_BREAK_GLASS_READ_ONLY`, and post-review (`Docs/adr/017-break-glass-and-quorum-custody.md`, `Docs/operations/BREAK_GLASS_AND_KEY_CEREMONY_RUNBOOK.md`).
 - **Working tree note:** Uncommitted pre-existing `Docs/` reorganization + `src/extension.rar` on `rbac/zero-trust-roles` — kept untouched.
 - **Deployment context (confirmed):** Local dev/CI only (no live pilot DB, no production Keycloak users or consent rows yet).
 
@@ -17,9 +17,9 @@
 
 ## Next Three Actions
 
-1. **Wave 4 `T-4.1` (Enclaves & Commercial Veto — `RB-07`, `DD-3`, `DD-8`):** Move T4/T5 enclave analytics computation strictly server-side (reject caller-supplied `cohort_records`, separate `role:retailer_enclave_consumer`, `role:insurer_enclave_consumer`, `role:cpg_brand_sponsor`, add `role:clinical_lead` veto & dual-reviewer `HIGH_CONFIDENCE` catalogue flow).
-2. **Wave 4 `T-4.2` (Postgres Persistence, Care Timelogs & Safety Events — `RB-13`, `P-16`):** Add `dbmate` migration `0012_enclave_breakglass_quorum_persistence.sql`, persist `revoked_jtis`, `dsr_requests`, `care_timelog` (staff/realtime_ts/channel/minutes), break-glass grants, and key ceremonies into Postgres.
-3. **Wave 4 `T-4.3` (Break-Glass, 2-of-3 Quorum `K_ret`/`K_pay` Split & ADR-017 — `RB-09`, `DD-4`):** Split HMAC/Ed25519 partitions, enforce 2-of-3 custodian quorum (`iam.enforce_quorum()`), implement `/bff/admin/break-glass` (<= 4h read-only + 2nd approver + post-review), write `Docs/adr/017-break-glass-and-quorum-custody.md`.
+1. **Wave 5 `T-5.1` (Contraction — Shims & Dead Authz Modules):** Remove `SHIM-01` (`LEGACY_1TO1_ROLE_MAP` & fallback branches), delete `src/shared/authz.ts` + `src/shared/rbac.ts` (`SHIM-06`) & `LegacyCadRole`, and migrate legacy role test imports (`cad-blueprint-phase4`, `cad-phase2-multitenant`, `wp05-server-trust`).
+2. **Wave 5 `T-5.2` (DB `0013` Zone Roles, RLS Checker & Premium Drop — `RB-14, RB-16, RB-19`):** Add & `db-reset`-test `0013_contract_harden_zones_and_retire_premium.sql`, repair `scripts/check-rls-policies.mjs` and wire it + `verify-audit-chain` into CI.
+3. **Wave 5 `T-5.3`–`T-5.4` (Manifest Lock, Network Policies, Final Census & Docs — `RB-14, RB-16, RB-20`):** Align `manifest.json` + `manifest-permissions.lock.json` (`ADR-018`), update `infra/network-policies.yaml`, remove `/functions/v1/entitlement` & `is_premium`, add legacy-slug census CI check (`L2`), update `AGENTS.md`/`CLAUDE.md`/`README.md`/`CHANGELOG.md`/`ROLLBACK_RUNBOOK.md`, run final `.\bin\nut.ps1 ci`.
 
 ---
 

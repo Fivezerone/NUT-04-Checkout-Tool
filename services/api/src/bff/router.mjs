@@ -8,6 +8,7 @@
 import { randomUUID, createHash } from 'node:crypto'
 import { sendProblem } from './errors.mjs'
 import { DEFAULT_POLICY_VER, enforcePdpWithAudit, recordPolicyAudit } from './audit-pep.mjs'
+import { LEGACY_1TO1_ROLE_MAP } from './rbac-generated.mjs'
 import { BoundedReplayCache, verifyDpopProof } from '../crypto/dpop-verifier.mjs'
 import { current90DayEpoch, deriveShopperId } from '../crypto/hsm-signer.mjs'
 import { ingestCanonicalClinicalData } from '../cia/fhir-mapper.mjs'
@@ -63,6 +64,13 @@ function sendJson(res, status, data) {
 
 function isPatientActor(actor) {
   return actor?.app_role === 'patient' || actor?.app_role === 'role:patient'
+}
+
+function canonicalRoleOf(actor) {
+  const raw = actor?.app_role || ''
+  return Object.prototype.hasOwnProperty.call(LEGACY_1TO1_ROLE_MAP, raw)
+    ? LEGACY_1TO1_ROLE_MAP[raw]
+    : raw
 }
 
 function resolveConsentSubject(actor, requestedRef) {
@@ -136,10 +144,13 @@ export async function handleBffRoutes({
   // -------------------------------------------------------------------------
   if (path === '/bff/edge/keys' && method === 'GET') {
     const keyManifest = await signer.getSignedKeyManifest()
+    const persistedRevoked =
+      typeof store.listRevokedJtis === 'function' ? await store.listRevokedJtis() : []
+    const revokedMerged = Array.from(new Set([...state.revokedJtis, ...persistedRevoked]))
     sendJson(res, 200, {
       schema: 'nutriscore.edge_keys/1.0',
       key_manifest: keyManifest,
-      revoked_jtis: Array.from(state.revokedJtis),
+      revoked_jtis: revokedMerged,
     })
     return true
   }
@@ -294,7 +305,12 @@ export async function handleBffRoutes({
         token: issued.token,
         claims: issued.claims,
         keyManifest,
-        revocations: Array.from(state.revokedJtis),
+        revocations: Array.from(
+          new Set([
+            ...state.revokedJtis,
+            ...(typeof store.listRevokedJtis === 'function' ? await store.listRevokedJtis() : []),
+          ]),
+        ),
       })
 
       const list = state.revocationsByPatient.get(patientUuid) || []
@@ -504,7 +520,10 @@ export async function handleBffRoutes({
           contribution_cik: c.contribution_cik,
           share_of_overshoot: c.share_of_overshoot,
         })),
-        recent_care_logs: state.careLogs.get(patientUuid) || [],
+        recent_care_logs:
+          typeof store.listCareLogs === 'function'
+            ? (await store.listCareLogs(patientUuid, { cursor: 0, limit: 20 })).items
+            : state.careLogs.get(patientUuid) || [],
       })
       state.digests.set(patientUuid, digest)
 
@@ -542,17 +561,65 @@ export async function handleBffRoutes({
     if (!dec) return true
     const body = await readJsonBody(req)
     const patientUuid = body.patient_uuid
+    // P-16 Billing Integrity (RB-13): require staff identity, channel, positive duration, real-time timestamp; reject patient telemetry source.
+    if (body.source === 'patient_app_telemetry') {
+      sendProblem(res, {
+        status: 403,
+        code: 'BILLING_INTEGRITY_VIOLATION',
+        detail: 'patient_app_telemetry cannot be recorded as billable clinical care contact (P-16)',
+      })
+      return true
+    }
+    const allowedChannels = new Set(['in_person', 'phone', 'video', 'async_review'])
+    const durationMin = Number(body.duration_minutes)
+    const realtimeTs = body.realtime_ts || body.logged_at
+    if (
+      !patientUuid ||
+      !allowedChannels.has(body.channel) ||
+      !Number.isFinite(durationMin) ||
+      durationMin <= 0 ||
+      durationMin > 480 ||
+      !realtimeTs ||
+      Number.isNaN(Date.parse(String(realtimeTs)))
+    ) {
+      sendProblem(res, {
+        status: 400,
+        code: 'INVALID_CARE_TIMELOG',
+        detail:
+          'P-16 care timelog requires patient_uuid, valid channel (in_person|phone|video|async_review), duration_minutes (1..480), and valid ISO realtime_ts',
+      })
+      return true
+    }
+    const staffId = actor.user_id || actor.sub
+    if (!staffId) {
+      sendProblem(res, {
+        status: 403,
+        code: 'STAFF_ID_REQUIRED',
+        detail: 'Authenticated staff identity required for care timelog',
+      })
+      return true
+    }
     const entry = {
       log_id: randomUUID(),
+      patient_uuid: patientUuid,
       note_type: body.note_type || 'consultation',
       summary: String(body.summary || '').slice(0, 2000),
       profile_version: Number(body.profile_version || 1),
-      author_id: actor.user_id || actor.sub || 'clinician',
+      staff_id: staffId,
+      author_id: staffId,
+      channel: body.channel,
+      duration_minutes: durationMin,
+      source: 'cad_clinician',
+      realtime_ts: new Date(realtimeTs).toISOString(),
       created_at: new Date().toISOString(),
     }
-    const logs = state.careLogs.get(patientUuid) || []
-    logs.unshift(entry)
-    state.careLogs.set(patientUuid, logs)
+    if (typeof store.addCareLog === 'function') {
+      await store.addCareLog(actor.tenant_id, patientUuid, entry)
+    } else {
+      const logs = state.careLogs.get(patientUuid) || []
+      logs.unshift(entry)
+      state.careLogs.set(patientUuid, logs)
+    }
     sendJson(res, 201, { schema: 'nutriscore.care_log/1.0', entry })
     return true
   }
@@ -573,6 +640,11 @@ export async function handleBffRoutes({
     if (!dec) return true
     const cursor = Number(url.searchParams.get('cursor') || 0)
     const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit') || 20)))
+    if (typeof store.listCareLogs === 'function') {
+      const page = await store.listCareLogs(patientUuid, { cursor, limit })
+      sendJson(res, 200, page)
+      return true
+    }
     const logs = state.careLogs.get(patientUuid) || []
     const items = logs.slice(cursor, cursor + limit)
     sendJson(res, 200, {
@@ -950,7 +1022,11 @@ export async function handleBffRoutes({
       sla_due_at: dueAt,
       created_at: new Date().toISOString(),
     }
-    state.dsrRequests.set(dsrId, rec)
+    if (typeof store.saveDsrRequest === 'function') {
+      await store.saveDsrRequest(rec)
+    } else {
+      state.dsrRequests.set(dsrId, rec)
+    }
     sendJson(res, 201, rec)
     return true
   }
@@ -973,20 +1049,23 @@ export async function handleBffRoutes({
       sendProblem(res, error)
       return true
     }
-    const items = Array.from(state.dsrRequests.values()).filter(
+    const sourceList =
+      typeof store.listDsrRequestsBySubject === 'function'
+        ? await store.listDsrRequestsBySubject(subjectRef)
+        : Array.from(state.dsrRequests.values()).filter((d) => d.patient_uuid === subjectRef)
+    const items = sourceList.filter(
       (d) =>
-        d.patient_uuid === subjectRef &&
-        (isPatientActor(actor) ||
-          !d.tenant_id ||
-          !actor.tenant_id ||
-          d.tenant_id === actor.tenant_id),
+        isPatientActor(actor) ||
+        !d.tenant_id ||
+        !actor.tenant_id ||
+        d.tenant_id === actor.tenant_id,
     )
     sendJson(res, 200, { items })
     return true
   }
 
   // -------------------------------------------------------------------------
-  // 4. /bff/enclave/* — Purpose-Isolated Zone 4 Enclave Gateway
+  // 4. /bff/enclave/* — Purpose-Isolated Zone 4 Enclave Gateway (Server-Only Inputs — RB-07)
   // -------------------------------------------------------------------------
   if (path === '/bff/enclave/t4/outcomes' && method === 'POST') {
     const body = await readJsonBody(req)
@@ -1002,16 +1081,57 @@ export async function handleBffRoutes({
       purpose: 'payer_outcome',
     })
     if (!dec) return true
+    const norm = canonicalRoleOf(actor)
+    if (
+      ![
+        'role:insurer_enclave_consumer',
+        'role:lead_data_scientist',
+        'role:security_privacy_lead',
+        'role:independent_evaluator',
+      ].includes(norm)
+    ) {
+      sendProblem(res, {
+        status: 403,
+        code: 'FORBIDDEN_ENCLAVE_PRINCIPAL',
+        detail: `Role ${actor.app_role} is prohibited from T4 payer enclave (RB-07)`,
+      })
+      return true
+    }
+    if (
+      body.cohort_records !== undefined ||
+      body.report !== undefined ||
+      body.ad_hoc_sql !== undefined
+    ) {
+      sendProblem(res, {
+        status: 403,
+        code: 'CALLER_ENCLAVE_INPUT_FORBIDDEN',
+        detail:
+          'T4 payer reports are strictly server-computed from approved enclave cohorts; caller-supplied cohort_records/report payloads are rejected (RB-07)',
+      })
+      return true
+    }
     try {
-      const payload = Array.isArray(body.cohort_records)
-        ? buildEnclaveT4PayerReport({
-            payerOrgId: body.payer_org_id,
-            periodQuarter: body.period_quarter,
-            cohortRecords: body.cohort_records,
-            expertCertRef: body.expert_cert_ref,
-            epsilon: body.epsilon,
-          })
-        : body.report || body
+      const payerOrgId = String(body.payer_org_id || actor.org_id || '').trim()
+      const periodQuarter = String(body.period_quarter || '').trim()
+      const serverInput =
+        typeof store.getEnclaveT4Cohorts === 'function'
+          ? await store.getEnclaveT4Cohorts(payerOrgId, periodQuarter)
+          : null
+      if (!serverInput || !Array.isArray(serverInput.records)) {
+        sendProblem(res, {
+          status: 404,
+          code: 'ENCLAVE_DATA_NOT_READY',
+          detail: 'No verified server-side T4 cohort snapshot exists for requested payer/quarter',
+        })
+        return true
+      }
+      const payload = buildEnclaveT4PayerReport({
+        payerOrgId: serverInput.payer_org_id,
+        periodQuarter: serverInput.period_quarter,
+        cohortRecords: serverInput.records,
+        expertCertRef: body.expert_cert_ref || 'ED-2026-KE-01',
+        epsilon: body.epsilon,
+      })
       const dto = projectEnclaveT4Report(payload)
       sendJson(res, 200, dto)
     } catch (err) {
@@ -1033,20 +1153,583 @@ export async function handleBffRoutes({
       purpose: 'retail_insight',
     })
     if (!dec) return true
+    const norm = canonicalRoleOf(actor)
+    if (
+      ![
+        'role:retailer_enclave_consumer',
+        'role:lead_data_scientist',
+        'role:security_privacy_lead',
+        'role:independent_evaluator',
+      ].includes(norm)
+    ) {
+      sendProblem(res, {
+        status: 403,
+        code: 'FORBIDDEN_ENCLAVE_PRINCIPAL',
+        detail: `Role ${actor.app_role} is prohibited from T5 retail enclave (RB-07)`,
+      })
+      return true
+    }
+    if (
+      body.category_stats !== undefined ||
+      body.categories !== undefined ||
+      body.cohort_records !== undefined ||
+      body.report !== undefined
+    ) {
+      sendProblem(res, {
+        status: 403,
+        code: 'CALLER_ENCLAVE_INPUT_FORBIDDEN',
+        detail:
+          'T5 retail reports are strictly server-computed from approved enclave aggregates; caller-supplied category_stats/report payloads are rejected (RB-07)',
+      })
+      return true
+    }
     try {
-      const payload = Array.isArray(body.category_stats)
-        ? buildEnclaveT5RetailReport({
-            retailerId: body.retailer_id,
-            window: body.window,
-            categoryStats: body.category_stats,
-            epsilon: body.epsilon,
-          })
-        : body.report || body
+      const retailerId = String(body.retailer_id || actor.org_id || '').trim()
+      const windowKey = body.window
+      const serverInput =
+        typeof store.getEnclaveT5CategoryStats === 'function'
+          ? await store.getEnclaveT5CategoryStats(retailerId, windowKey)
+          : null
+      if (!serverInput || !Array.isArray(serverInput.category_stats)) {
+        sendProblem(res, {
+          status: 404,
+          code: 'ENCLAVE_DATA_NOT_READY',
+          detail:
+            'No verified server-side T5 category aggregate snapshot exists for requested retailer/window',
+        })
+        return true
+      }
+      const payload = buildEnclaveT5RetailReport({
+        retailerId: serverInput.retailer_id,
+        window: serverInput.window,
+        categoryStats: serverInput.category_stats,
+        epsilon: body.epsilon,
+      })
       const dto = projectEnclaveT5Insight(payload)
       sendJson(res, 200, dto)
     } catch (err) {
       sendProblem(res, { status: 403, code: 'ENCLAVE_T5_GATE_BLOCKED', detail: err.message })
     }
+    return true
+  }
+
+  // -------------------------------------------------------------------------
+  // 5. /bff/catalogue/* & /bff/sponsorship/* — Dual Reviewer (DD-8) & Clinical Veto (DD-3)
+  // -------------------------------------------------------------------------
+  if (path === '/bff/catalogue/products' && method === 'POST') {
+    const dec = await enforceRoute({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'nutrition_catalogue',
+      action: 'create',
+      tenantId: actor.tenant_id,
+      purpose: 'catalogue',
+    })
+    if (!dec) return true
+    const body = await readJsonBody(req)
+    const norm = canonicalRoleOf(actor)
+    if (
+      ![
+        'role:cpg_brand_sponsor',
+        'role:retailer_enclave_consumer',
+        'role:catalogue_reviewer',
+      ].includes(norm)
+    ) {
+      sendProblem(res, {
+        status: 403,
+        code: 'FORBIDDEN_ROLE',
+        detail: 'Cannot submit catalogue SKU',
+      })
+      return true
+    }
+    if (!body.sku_id || !body.retailer_id || !body.product_name) {
+      sendProblem(res, {
+        status: 400,
+        code: 'INVALID_CATALOGUE_SKU',
+        detail: 'sku_id, retailer_id, product_name required',
+      })
+      return true
+    }
+    // P-12 / DD-8: Non-reviewers ALWAYS land in UNVERIFIED regardless of body.review_state
+    if (
+      norm !== 'role:catalogue_reviewer' &&
+      body.review_state &&
+      body.review_state !== 'UNVERIFIED'
+    ) {
+      sendProblem(res, {
+        status: 403,
+        code: 'P12_WALL',
+        detail: 'Only role:catalogue_reviewer may set review_state above UNVERIFIED',
+      })
+      return true
+    }
+    const created = await store.upsertCatalogueEntry({
+      sku_id: String(body.sku_id),
+      retailer_id: String(body.retailer_id),
+      product_name: String(body.product_name),
+      nutrition_fields: body.nutrition_fields || {},
+      review_state: 'UNVERIFIED',
+      submitted_by: actor.user_id,
+      reviewed_by_first: null,
+      reviewed_by_second: null,
+    })
+    sendJson(res, 201, { ok: true, entry: created })
+    return true
+  }
+
+  if (
+    path.startsWith('/bff/catalogue/products/') &&
+    path.endsWith('/review') &&
+    method === 'POST'
+  ) {
+    const dec = await enforceRoute({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'nutrition_catalogue',
+      action: 'approve',
+      tenantId: actor.tenant_id,
+      purpose: 'catalogue',
+    })
+    if (!dec) return true
+    const norm = canonicalRoleOf(actor)
+    if (norm !== 'role:catalogue_reviewer') {
+      sendProblem(res, {
+        status: 403,
+        code: 'P12_WALL',
+        detail: 'Only independent role:catalogue_reviewer may promote catalogue review_state',
+      })
+      return true
+    }
+    const skuId = decodeURIComponent(
+      path.slice('/bff/catalogue/products/'.length, -'/review'.length),
+    )
+    const existing = await store.getCatalogueEntry(skuId)
+    if (!existing) {
+      sendProblem(res, { status: 404, code: 'SKU_NOT_FOUND', detail: 'Catalogue entry not found' })
+      return true
+    }
+    const body = await readJsonBody(req)
+    const targetState = body.target_state || 'ESTIMATED'
+    if (targetState === 'HIGH_CONFIDENCE') {
+      if (!existing.reviewed_by_first) {
+        const staged = await store.upsertCatalogueEntry({
+          ...existing,
+          review_state: 'PENDING_SECOND_REVIEW',
+          reviewed_by_first: actor.user_id,
+        })
+        sendJson(res, 202, { ok: true, status: 'PENDING_SECOND_REVIEW', entry: staged })
+        return true
+      }
+      if (existing.reviewed_by_first === actor.user_id) {
+        sendProblem(res, {
+          status: 403,
+          code: 'DUAL_REVIEW_REQUIRED',
+          detail:
+            'DD-8 requires a distinct second role:catalogue_reviewer to approve HIGH_CONFIDENCE',
+        })
+        return true
+      }
+      const verified = await store.upsertCatalogueEntry({
+        ...existing,
+        review_state: 'HIGH_CONFIDENCE',
+        reviewed_by_second: actor.user_id,
+      })
+      sendJson(res, 200, { ok: true, entry: verified })
+      return true
+    }
+    const updated = await store.upsertCatalogueEntry({
+      ...existing,
+      review_state: 'ESTIMATED',
+      reviewed_by_first: existing.reviewed_by_first || actor.user_id,
+    })
+    sendJson(res, 200, { ok: true, entry: updated })
+    return true
+  }
+
+  if (path === '/bff/sponsorship/slots' && method === 'POST') {
+    const dec = await enforceRoute({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'sponsorship_slot',
+      action: 'create',
+      tenantId: actor.tenant_id,
+      purpose: 'commercial',
+    })
+    if (!dec) return true
+    if (canonicalRoleOf(actor) !== 'role:cpg_brand_sponsor') {
+      sendProblem(res, {
+        status: 403,
+        code: 'FORBIDDEN_ROLE',
+        detail: 'Only role:cpg_brand_sponsor may create sponsorship slots',
+      })
+      return true
+    }
+    const body = await readJsonBody(req)
+    const entry = body.sku_id ? await store.getCatalogueEntry(String(body.sku_id)) : null
+    if (!entry || !['ESTIMATED', 'HIGH_CONFIDENCE'].includes(entry.review_state)) {
+      sendProblem(res, {
+        status: 403,
+        code: 'FAIL_CLOSED_UNVERIFIED_SKU',
+        detail: 'Sponsorship cannot target unverified catalogue items (S10 / ADR-010 fail-closed)',
+      })
+      return true
+    }
+    const slot = await store.createSponsorshipSlot({
+      slot_id: randomUUID(),
+      sku_id: entry.sku_id,
+      sponsor_id: actor.user_id,
+      retailer_id: entry.retailer_id,
+      placement_type: String(body.placement_type || 'swap_carousel'),
+      status: 'active',
+    })
+    sendJson(res, 201, { ok: true, slot })
+    return true
+  }
+
+  if (path.startsWith('/bff/sponsorship/slots/') && path.endsWith('/veto') && method === 'POST') {
+    const dec = await enforceRoute({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'sponsorship_slot',
+      action: 'veto',
+      tenantId: actor.tenant_id,
+      purpose: 'clinical_oversight',
+    })
+    if (!dec) return true
+    if (canonicalRoleOf(actor) !== 'role:clinical_lead') {
+      sendProblem(res, {
+        status: 403,
+        code: 'FORBIDDEN_ROLE',
+        detail: 'Only role:clinical_lead may veto sponsorship slots (DD-3)',
+      })
+      return true
+    }
+    const slotId = decodeURIComponent(path.slice('/bff/sponsorship/slots/'.length, -'/veto'.length))
+    const body = await readJsonBody(req)
+    const vetoed = await store.vetoSponsorshipSlot(slotId, {
+      vetoedBy: actor.user_id,
+      reason: body.reason || 'Clinical safety veto (DD-3)',
+    })
+    if (!vetoed) {
+      sendProblem(res, {
+        status: 404,
+        code: 'SLOT_NOT_FOUND',
+        detail: 'Sponsorship slot not found',
+      })
+      return true
+    }
+    await recordPolicyAudit(store, actor.tenant_id, {
+      actor_id: actor.user_id,
+      actor_role: actor.app_role,
+      session_id: actor.sid,
+      action: 'CLINICAL_VETO_SPONSORSHIP',
+      mutation_type: 'update',
+      resource_type: 'sponsorship_slots',
+      resource_id: slotId,
+      reason: vetoed.veto_reason,
+      purpose: 'clinical_oversight',
+      policy_ver: dec.policy_ver,
+      policy_rule: dec.rule,
+      policy_decision: 'allow',
+    })
+    sendJson(res, 200, { ok: true, slot: vetoed })
+    return true
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. /bff/admin/break-glass/* & /bff/admin/key-ceremonies/* (DD-4, RB-09, P-11)
+  // -------------------------------------------------------------------------
+  if (path === '/bff/admin/break-glass/request' && method === 'POST') {
+    const dec = await enforceRoute({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'org_admin',
+      action: 'read',
+      tenantId: actor.tenant_id,
+      purpose: 'emergency_access',
+    })
+    if (!dec) return true
+    const norm = canonicalRoleOf(actor)
+    if (!['role:platform_operator', 'role:security_privacy_lead', 'role:cto'].includes(norm)) {
+      sendProblem(res, {
+        status: 403,
+        code: 'FORBIDDEN_ROLE',
+        detail: 'Role cannot request break-glass grant',
+      })
+      return true
+    }
+    const body = await readJsonBody(req)
+    const reason = String(body.reason || '').trim()
+    const ttlSeconds = Number(body.ttl_seconds || 3600)
+    if (
+      reason.length < 10 ||
+      !Number.isFinite(ttlSeconds) ||
+      ttlSeconds <= 0 ||
+      ttlSeconds > 14400
+    ) {
+      sendProblem(res, {
+        status: 400,
+        code: 'INVALID_BREAK_GLASS_REQUEST',
+        detail: 'DD-4 requires reason >= 10 chars and ttl_seconds <= 14400 (4h max)',
+      })
+      return true
+    }
+    const grant = await store.createBreakGlassGrant({
+      grant_id: randomUUID(),
+      tenant_id: body.tenant_id || actor.tenant_id || null,
+      requester_id: actor.user_id,
+      approver_id: null,
+      patient_ref: body.patient_ref || null,
+      scope: body.scope === 'zone2_read' ? 'zone2_read' : 'zone1_read',
+      reason,
+      ttl_seconds: ttlSeconds,
+      status: 'pending_approval',
+      alerted_at: new Date().toISOString(),
+    })
+    await recordPolicyAudit(store, grant.tenant_id || actor.tenant_id, {
+      actor_id: actor.user_id,
+      actor_role: actor.app_role,
+      session_id: actor.sid,
+      action: 'ALERT_DPO_AND_COMPLIANCE_ADMIN:BREAK_GLASS_REQUESTED',
+      mutation_type: 'break_glass',
+      resource_type: 'break_glass_grants',
+      resource_id: grant.grant_id,
+      subject_ref: grant.patient_ref,
+      reason,
+      purpose: 'emergency_access',
+      policy_ver: dec.policy_ver,
+      policy_rule: 'p18_break_glass_requested',
+      policy_decision: 'allow',
+    })
+    sendJson(res, 201, { ok: true, grant })
+    return true
+  }
+
+  if (
+    path.startsWith('/bff/admin/break-glass/') &&
+    path.endsWith('/approve') &&
+    method === 'POST'
+  ) {
+    const dec = await enforceRoute({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'org_admin',
+      action: 'read',
+      tenantId: actor.tenant_id,
+      purpose: 'emergency_access',
+    })
+    if (!dec) return true
+    const grantId = decodeURIComponent(
+      path.slice('/bff/admin/break-glass/'.length, -'/approve'.length),
+    )
+    const grant = await store.getBreakGlassGrant(grantId)
+    if (!grant) {
+      sendProblem(res, {
+        status: 404,
+        code: 'GRANT_NOT_FOUND',
+        detail: 'Break-glass grant not found',
+      })
+      return true
+    }
+    if (grant.requester_id === actor.user_id) {
+      sendProblem(res, {
+        status: 403,
+        code: 'FOUR_EYES_VIOLATION',
+        detail: 'DD-4 requires second approver distinct from break-glass requester',
+      })
+      return true
+    }
+    const grantedAt = new Date()
+    const expiresAt = new Date(grantedAt.getTime() + grant.ttl_seconds * 1000)
+    const updated = await store.updateBreakGlassGrant(grantId, {
+      status: 'active',
+      approver_id: actor.user_id,
+      granted_at: grantedAt.toISOString(),
+      expires_at: expiresAt.toISOString(),
+    })
+    sendJson(res, 200, { ok: true, grant: updated })
+    return true
+  }
+
+  if (path.startsWith('/bff/admin/break-glass/') && path.endsWith('/review') && method === 'POST') {
+    const dec = await enforceRoute({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'audit',
+      action: 'read',
+      tenantId: actor.tenant_id,
+      purpose: 'audit',
+    })
+    if (!dec) return true
+    const grantId = decodeURIComponent(
+      path.slice('/bff/admin/break-glass/'.length, -'/review'.length),
+    )
+    const body = await readJsonBody(req)
+    const updated = await store.updateBreakGlassGrant(grantId, {
+      status: 'reviewed',
+      reviewed_by: actor.user_id,
+      reviewed_at: new Date().toISOString(),
+      review_outcome: body.outcome || 'justified',
+    })
+    if (!updated) {
+      sendProblem(res, {
+        status: 404,
+        code: 'GRANT_NOT_FOUND',
+        detail: 'Break-glass grant not found',
+      })
+      return true
+    }
+    sendJson(res, 200, { ok: true, grant: updated })
+    return true
+  }
+
+  if (path === '/bff/admin/key-ceremonies' && method === 'POST') {
+    const dec = await enforceRoute({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'hsm_key',
+      action: 'rotate',
+      tenantId: actor.tenant_id,
+      purpose: 'key_ceremony',
+    })
+    if (!dec) return true
+    if (canonicalRoleOf(actor) !== 'role:platform_operator') {
+      sendProblem(res, {
+        status: 403,
+        code: 'FORBIDDEN_ROLE',
+        detail: 'Only role:platform_operator opens key ceremonies',
+      })
+      return true
+    }
+    const body = await readJsonBody(req)
+    const ceremony = await store.openKeyCeremony({
+      ceremony_id: randomUUID(),
+      key_partition: body.partition === 'K_pay' ? 'K_pay' : 'K_ret',
+      epoch: String(body.epoch || current90DayEpoch()),
+      next_kid: String(body.next_kid || `ks-${Date.now()}`),
+      opened_by: actor.user_id,
+    })
+    sendJson(res, 201, { ok: true, ceremony })
+    return true
+  }
+
+  if (
+    path.startsWith('/bff/admin/key-ceremonies/') &&
+    path.endsWith('/approve') &&
+    method === 'POST'
+  ) {
+    const dec = await enforceRoute({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'hsm_key',
+      action: 'approve',
+      tenantId: actor.tenant_id,
+      purpose: 'key_ceremony',
+    })
+    if (!dec) return true
+    if (canonicalRoleOf(actor) !== 'role:key_custodian') {
+      sendProblem(res, {
+        status: 403,
+        code: 'FORBIDDEN_ROLE',
+        detail: 'Only role:key_custodian may approve key ceremony shares',
+      })
+      return true
+    }
+    const ceremonyId = decodeURIComponent(
+      path.slice('/bff/admin/key-ceremonies/'.length, -'/approve'.length),
+    )
+    const body = await readJsonBody(req)
+    if (!['hospital_dpo', 'platform_security', 'independent'].includes(body.seat)) {
+      sendProblem(res, {
+        status: 400,
+        code: 'INVALID_CUSTODIAN_SEAT',
+        detail: 'seat must be hospital_dpo|platform_security|independent',
+      })
+      return true
+    }
+    const resApproval = await store.addKeyCeremonyApproval(ceremonyId, {
+      custodianId: actor.user_id,
+      seat: body.seat,
+    })
+    if (resApproval.error) {
+      sendProblem(res, {
+        status: 403,
+        code: resApproval.error,
+        detail: `Custodian approval rejected: ${resApproval.error}`,
+      })
+      return true
+    }
+    sendJson(res, 200, { ok: true, ceremony: resApproval.ceremony })
+    return true
+  }
+
+  if (
+    path.startsWith('/bff/admin/key-ceremonies/') &&
+    path.endsWith('/complete') &&
+    method === 'POST'
+  ) {
+    const dec = await enforceRoute({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'hsm_key',
+      action: 'rotate',
+      tenantId: actor.tenant_id,
+      purpose: 'key_ceremony',
+    })
+    if (!dec) return true
+    const ceremonyId = decodeURIComponent(
+      path.slice('/bff/admin/key-ceremonies/'.length, -'/complete'.length),
+    )
+    const completed = await store.completeKeyCeremony(ceremonyId)
+    if (completed.error) {
+      sendProblem(res, {
+        status: completed.error === 'NOT_FOUND' ? 404 : 403,
+        code: completed.error,
+        detail:
+          '2-of-3 quorum across distinct custodian seats required to rotate HSM partition key',
+      })
+      return true
+    }
+    const rotated = signer.rotatePartitionedKey(
+      completed.ceremony.key_partition,
+      completed.ceremony.next_kid,
+      completed.ceremony.approvals,
+    )
+    await recordPolicyAudit(store, actor.tenant_id, {
+      actor_id: actor.user_id,
+      actor_role: actor.app_role,
+      session_id: actor.sid,
+      action: 'ROTATE_HSM_KEY_QUORUM',
+      mutation_type: 'update',
+      resource_type: 'hsm_keys',
+      resource_id: rotated.kid,
+      reason: `Rotated ${rotated.partition} with 2-of-3 quorum`,
+      purpose: 'key_ceremony',
+      policy_ver: dec.policy_ver,
+      policy_rule: 'p11_quorum_ok',
+      policy_decision: 'allow',
+    })
+    sendJson(res, 200, { ok: true, rotated, ceremony: completed.ceremony })
     return true
   }
 

@@ -64,8 +64,38 @@ const ROLE_ACTION_ALLOW_MATRIX = {
     clinical_profile: new Set(['read']),
     stage1_policy: new Set(['read', 'write', 'approve', 'sign']),
     health_mode: new Set(['read', 'write', 'approve']),
+    sponsorship_slot: new Set(['read', 'veto']),
+    nutrition_catalogue: new Set(['read']),
     audit: new Set(['read']),
     staff: new Set(['read', 'approve']),
+  },
+  'role:catalogue_reviewer': {
+    nutrition_catalogue: new Set(['create', 'read', 'update', 'approve']),
+    audit: new Set(['read']),
+  },
+  'role:cpg_brand_sponsor': {
+    nutrition_catalogue: new Set(['create', 'read']),
+    sponsorship_slot: new Set(['create', 'read', 'update']),
+  },
+  'role:key_custodian': {
+    hsm_key: new Set(['approve']),
+    audit: new Set(['read']),
+  },
+  'role:safety_ethics_board_member': {
+    stage1_policy: new Set(['read']),
+    safety_event: new Set(['read', 'approve']),
+    audit: new Set(['read']),
+  },
+  'role:independent_evaluator': {
+    enclave_retail: new Set(['read']),
+    enclave_payer: new Set(['read']),
+    nutrition_catalogue: new Set(['read']),
+    audit: new Set(['read']),
+  },
+  'role:general_counsel': {
+    consent: new Set(['read']),
+    audit: new Set(['read']),
+    enclave_payer: new Set(['read']),
   },
   tenant_admin: {
     tenant: new Set(['read', 'write', 'update']),

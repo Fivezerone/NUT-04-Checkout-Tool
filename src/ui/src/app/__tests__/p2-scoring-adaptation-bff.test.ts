@@ -294,10 +294,24 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
     )
     expect(blockedI4.status).toBe(403)
 
+    await store.seedEnclaveT5CategoryStats(
+      'naivas',
+      { start: '2026-11-01', end: '2026-11-07' },
+      [
+        {
+          category: 'beverages',
+          shopper_count: 22,
+          order_count: 15,
+          impression_count: 100,
+          swap_acceptance_rate: 0.2,
+          bhi_mean: 64,
+        },
+      ],
+    )
     const validT5 = await call(
       '/api/bff/enclave/t5/retail-insights',
       'POST',
-      { retailer_id: 'naivas', window: { start: '2026-11-01', end: '2026-11-07' }, cohort_size_k: 22, total_orders: 15, epsilon: 1.0, categories: [{ category: 'beverages', impression_count: 100, swap_acceptance_rate: 0.2, noised_bhi_mean: 64 }] },
+      { retailer_id: 'naivas', window: { start: '2026-11-01', end: '2026-11-07' }, epsilon: 1.0 },
       commercialSession,
     )
     expect(validT5.status).toBe(200)

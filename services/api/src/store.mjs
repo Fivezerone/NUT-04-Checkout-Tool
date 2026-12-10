@@ -41,6 +41,13 @@ export class TelemetryStore {
     this.clinicalProfiles = new Map()
     this.outcomeRecords = new Map()
     this.dsrRequests = new Map()
+    this.careLogs = new Map()
+    this.catalogueEntries = new Map()
+    this.sponsorshipSlots = new Map()
+    this.enclaveT4Inputs = new Map()
+    this.enclaveT5Inputs = new Map()
+    this.breakGlassGrants = new Map()
+    this.keyCeremonies = new Map()
     // Simulates database connection health (true = healthy, false = down)
     this.healthy = true
     // Simulated current queue depth for backpressure testing
@@ -771,6 +778,188 @@ export class TelemetryStore {
     }
     this.tokenRevocations.set(jti, rec)
     return rec
+  }
+
+  listRevokedJtis() {
+    return Array.from(this.tokenRevocations.keys())
+  }
+
+  saveDsrRequest(rec) {
+    this.dsrRequests.set(rec.dsr_id, { ...rec })
+    return { ...rec }
+  }
+
+  listDsrRequestsBySubject(subjectRef) {
+    return Array.from(this.dsrRequests.values())
+      .filter((d) => String(d.patient_uuid) === String(subjectRef))
+      .map((d) => ({ ...d }))
+  }
+
+  addCareLog(tenantIdOrPatientUuid, patientUuidOrEntry, maybeEntry) {
+    const patientUuid = maybeEntry !== undefined ? patientUuidOrEntry : tenantIdOrPatientUuid
+    const entry = maybeEntry !== undefined ? maybeEntry : patientUuidOrEntry
+    const logs = this.careLogs.get(patientUuid) || []
+    logs.unshift({ ...entry })
+    this.careLogs.set(patientUuid, logs)
+    return { ...entry }
+  }
+
+  listCareLogs(patientUuid, { cursor = 0, limit = 20 } = {}) {
+    const logs = this.careLogs.get(patientUuid) || []
+    const slice = logs.slice(cursor, cursor + limit).map((l) => ({ ...l }))
+    return {
+      items: slice,
+      next_cursor: cursor + slice.length < logs.length ? String(cursor + slice.length) : null,
+    }
+  }
+
+  // --- Server-side Enclave Cohort Stores (RB-07) ---
+  seedEnclaveT4Cohorts(payerOrgId, periodQuarter, cohortRecords, meta = {}) {
+    const key = `${String(payerOrgId || '').toLowerCase()}:${String(periodQuarter || '')}`
+    this.enclaveT4Inputs.set(key, {
+      payer_org_id: payerOrgId,
+      period_quarter: periodQuarter,
+      records: cohortRecords.map((r) => ({ ...r })),
+      prepared_by: meta.preparedBy || 'svc:enclave_payer',
+      approved_by: meta.approvedBy || null,
+      created_at: new Date().toISOString(),
+    })
+  }
+
+  getEnclaveT4Cohorts(payerOrgId, periodQuarter) {
+    const key = `${String(payerOrgId || '').toLowerCase()}:${String(periodQuarter || '')}`
+    return this.enclaveT4Inputs.get(key) || null
+  }
+
+  seedEnclaveT5CategoryStats(retailerId, windowKey, categoryStats, meta = {}) {
+    const wKey = typeof windowKey === 'object' ? JSON.stringify(windowKey) : String(windowKey || '')
+    const key = `${String(retailerId || '').toLowerCase()}:${wKey}`
+    this.enclaveT5Inputs.set(key, {
+      retailer_id: retailerId,
+      window: windowKey,
+      category_stats: categoryStats.map((s) => ({ ...s })),
+      prepared_by: meta.preparedBy || 'svc:enclave_retail',
+      approved_by: meta.approvedBy || null,
+      created_at: new Date().toISOString(),
+    })
+  }
+
+  getEnclaveT5CategoryStats(retailerId, windowKey) {
+    const wKey = typeof windowKey === 'object' ? JSON.stringify(windowKey) : String(windowKey || '')
+    const key = `${String(retailerId || '').toLowerCase()}:${wKey}`
+    return this.enclaveT5Inputs.get(key) || null
+  }
+
+  // --- Commercial Catalogue & Sponsorships (DD-3, DD-8, I3) ---
+  upsertCatalogueEntry(entry) {
+    const rec = { ...entry, updated_at: new Date().toISOString() }
+    this.catalogueEntries.set(entry.sku_id, rec)
+    return { ...rec }
+  }
+
+  getCatalogueEntry(skuId) {
+    const e = this.catalogueEntries.get(skuId)
+    return e ? { ...e } : null
+  }
+
+  createSponsorshipSlot(slot) {
+    const rec = { ...slot, created_at: new Date().toISOString() }
+    this.sponsorshipSlots.set(slot.slot_id, rec)
+    return { ...rec }
+  }
+
+  getSponsorshipSlot(slotId) {
+    const s = this.sponsorshipSlots.get(slotId)
+    return s ? { ...s } : null
+  }
+
+  vetoSponsorshipSlot(slotId, { vetoedBy, reason }) {
+    const s = this.sponsorshipSlots.get(slotId)
+    if (!s) return null
+    const updated = {
+      ...s,
+      status: 'vetoed',
+      vetoed_by: vetoedBy,
+      veto_reason: reason,
+      vetoed_at: new Date().toISOString(),
+    }
+    this.sponsorshipSlots.set(slotId, updated)
+    return { ...updated }
+  }
+
+  // --- Break-Glass Grants (DD-4, P-18, RB-09) ---
+  createBreakGlassGrant(grant) {
+    const rec = { ...grant, created_at: new Date().toISOString() }
+    this.breakGlassGrants.set(grant.grant_id, rec)
+    return { ...rec }
+  }
+
+  getBreakGlassGrant(grantId) {
+    const g = this.breakGlassGrants.get(grantId)
+    return g ? { ...g } : null
+  }
+
+  updateBreakGlassGrant(grantId, patch) {
+    const g = this.breakGlassGrants.get(grantId)
+    if (!g) return null
+    const updated = { ...g, ...patch }
+    this.breakGlassGrants.set(grantId, updated)
+    return { ...updated }
+  }
+
+  getActiveBreakGlassForActor(actorId, patientRef = null, nowMs = Date.now()) {
+    for (const g of this.breakGlassGrants.values()) {
+      if (g.requester_id !== actorId || g.status !== 'active') continue
+      if (g.expires_at && new Date(g.expires_at).getTime() <= nowMs) continue
+      if (g.patient_ref && patientRef && g.patient_ref !== patientRef) continue
+      return {
+        reason: g.reason,
+        ttl_s: g.ttl_seconds,
+        grant_id: g.grant_id,
+        approver_id: g.approver_id,
+      }
+    }
+    return null
+  }
+
+  // --- 2-of-3 Quorum Key Ceremonies (RB-09, P-11) ---
+  openKeyCeremony(ceremony) {
+    const rec = {
+      ...ceremony,
+      approvals: [],
+      opened_at: new Date().toISOString(),
+      completed_at: null,
+    }
+    this.keyCeremonies.set(ceremony.ceremony_id, rec)
+    return { ...rec }
+  }
+
+  getKeyCeremony(ceremonyId) {
+    const c = this.keyCeremonies.get(ceremonyId)
+    return c ? { ...c, approvals: c.approvals.map((a) => ({ ...a })) } : null
+  }
+
+  addKeyCeremonyApproval(ceremonyId, { custodianId, seat }) {
+    const c = this.keyCeremonies.get(ceremonyId)
+    if (!c) return { error: 'NOT_FOUND' }
+    if (c.opened_by === custodianId) return { error: 'REQUESTER_IS_CUSTODIAN' }
+    if (c.approvals.some((a) => a.seat === seat)) return { error: 'SEAT_ALREADY_APPROVED' }
+    if (c.approvals.some((a) => a.custodian_id === custodianId))
+      return { error: 'DUPLICATE_CUSTODIAN' }
+    c.approvals.push({ custodian_id: custodianId, seat, approved_at: new Date().toISOString() })
+    return { ceremony: this.getKeyCeremony(ceremonyId) }
+  }
+
+  completeKeyCeremony(ceremonyId) {
+    const c = this.keyCeremonies.get(ceremonyId)
+    if (!c) return { error: 'NOT_FOUND' }
+    const distinctSeats = new Set(c.approvals.map((a) => a.seat))
+    const distinctUsers = new Set(c.approvals.map((a) => a.custodian_id))
+    if (distinctSeats.size < 2 || distinctUsers.size < 2) {
+      return { error: 'QUORUM_NOT_MET' }
+    }
+    c.completed_at = new Date().toISOString()
+    return { ceremony: this.getKeyCeremony(ceremonyId) }
   }
 
   saveSession(session) {

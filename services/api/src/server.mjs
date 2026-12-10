@@ -103,6 +103,10 @@ export function createApiApp(options = {}) {
       store,
       legacyPdp: pdp,
       enforceGroups: options.enforceGroups || {},
+      grants: {
+        activeFor: async (actorId, patientRef) =>
+          (await store.getActiveBreakGlassForActor?.(actorId, patientRef)) ?? null,
+      },
       consents: {
         recordsFor: async (patientRef, _need, consentRef) => {
           const records = []

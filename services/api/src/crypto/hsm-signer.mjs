@@ -200,6 +200,12 @@ export class HsmSigner {
       (process.env.K_MASTER_PAYER
         ? Buffer.from(process.env.K_MASTER_PAYER, 'hex')
         : createHash('sha256').update(`dev-payer-master:${this.kid}`).digest())
+
+    if (Buffer.compare(Buffer.from(this.masterRetailKey), Buffer.from(this.masterPayerKey)) === 0) {
+      throw new Error(
+        'KEY_PARTITION_COLLISION: K_MASTER_RETAIL and K_MASTER_PAYER must be separate',
+      )
+    }
   }
 
   generateAndRegisterKey(kid) {
@@ -228,6 +234,42 @@ export class HsmSigner {
     if (prev) prev.status = 'retiring'
     this.kid = newKid
     return this.generateAndRegisterKey(newKid)
+  }
+
+  /**
+   * 2-of-3 Quorum-gated rotation across distinct custodian seats (RB-09, P-11).
+   */
+  rotatePartitionedKey(partition, newKid, approvals = []) {
+    if (!['K_ret', 'K_pay'].includes(partition)) {
+      throw new Error(`INVALID_KEY_PARTITION: ${partition}`)
+    }
+    const seats = new Set()
+    const custodians = new Set()
+    for (const a of approvals) {
+      if (a?.seat && a?.custodian_id) {
+        seats.add(a.seat)
+        custodians.add(a.custodian_id)
+      }
+    }
+    if (seats.size < 2 || custodians.size < 2) {
+      const err = new Error(
+        'QUORUM_NOT_MET: 2 distinct custodians across 2 distinct seats required',
+      )
+      err.code = 'QUORUM_NOT_MET'
+      err.statusCode = 403
+      throw err
+    }
+    const rotated = this.rotateKey(newKid)
+    if (partition === 'K_ret') {
+      this.masterRetailKey = createHash('sha256')
+        .update(Buffer.concat([Buffer.from(this.masterRetailKey), Buffer.from(`:${newKid}`)]))
+        .digest()
+    } else {
+      this.masterPayerKey = createHash('sha256')
+        .update(Buffer.concat([Buffer.from(this.masterPayerKey), Buffer.from(`:${newKid}`)]))
+        .digest()
+    }
+    return { partition, kid: newKid, jwk: rotated }
   }
 
   async signBytes(data) {
