@@ -25,7 +25,7 @@ const COMPARATOR_SYMBOL: Record<NutrientTarget['comparator'], string> = {
 
 export const PatientTargetsView: React.FC = () => {
   const { claims, activeTenant } = useCadAuth()
-  const isWritingClinician = claims.role === 'writing_clinician'
+  const isWritingClinician = claims.role === 'role:writing_clinician'
 
   const [targets, setTargets] = useState<NutrientTarget[]>([])
   const [loading, setLoading] = useState(true)

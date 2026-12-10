@@ -1,4 +1,4 @@
-﻿/**
+/**
  * cad-phase2-multitenant.test.ts
  *
  * Mandatory isolation and RBAC test scenarios for Clinic Admin Dashboard (CAD)
@@ -32,7 +32,7 @@ describe('T10: Cross-Tenant Isolation & JWT Claim Tamper Protection', () => {
     expect(claims).not.toBeNull()
     expect(claims?.sub).toBe('user-clinician-123')
     expect(claims?.tenantId).toBe('11111111-1111-1111-1111-111111111111')
-    expect(claims?.appRole).toBe('writing_clinician')
+    expect(claims?.appRole).toBe('role:writing_clinician')
     expect(claims?.licOk).toBe(true)
     expect(claims?.sid).toBe('session-clinician-123')
   })

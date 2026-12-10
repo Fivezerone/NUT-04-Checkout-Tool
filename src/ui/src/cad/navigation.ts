@@ -1,4 +1,5 @@
 import type { CadRole } from './types'
+import { ROLE_NAV_ITEMS } from '../../../shared/rbac-generated'
 
 export type CadNavigationId =
   | 'overview'
@@ -11,18 +12,8 @@ export type CadNavigationId =
   | 'settings'
   | 'platform'
 
-const ROLE_NAVIGATION: Record<CadRole, CadNavigationId[]> = {
-  super_admin: ['overview', 'platform', 'users', 'targets', 'modes', 'consent', 'audit', 'billing', 'settings'],
-  tenant_admin: ['overview', 'users', 'targets', 'modes', 'consent', 'audit', 'billing', 'settings'],
-  writing_clinician: ['overview', 'targets', 'modes', 'consent'],
-  viewing_dietician: ['overview', 'targets', 'modes', 'consent'],
-  compliance_auditor: ['overview', 'audit'],
-  commercial_stakeholder: ['overview'],
-  patient: ['overview'],
-}
-
 export function getCadNavigationIds(role: CadRole): CadNavigationId[] {
-  return ROLE_NAVIGATION[role]
+  return ((ROLE_NAV_ITEMS[role] as readonly CadNavigationId[] | undefined) || ['overview']).slice()
 }
 
 /**

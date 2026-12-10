@@ -146,12 +146,42 @@ const CadMainContent: React.FC = () => {
       : []
 
   const overview = (() => {
-    if (claims.role === 'super_admin') return <PlatformOverviewView onNavigate={handleNavigate} />
-    if (claims.role === 'tenant_admin') return <TenantOperationsView onNavigate={handleNavigate} />
-    if (claims.role === 'writing_clinician') return <ClinicianWorkspaceView onNavigate={handleNavigate} />
-    if (claims.role === 'viewing_dietician') return <DieticianInsightsView onNavigate={handleNavigate} />
-    if (claims.role === 'compliance_auditor') return <AuditLogView />
-    if (claims.role === 'commercial_stakeholder') return <CommercialInsightsView />
+    if (
+      claims.role === 'role:platform_operator' ||
+      claims.role === 'role:cto' ||
+      claims.role === 'role:security_privacy_lead'
+    ) {
+      return <PlatformOverviewView onNavigate={handleNavigate} />
+    }
+    if (
+      claims.role === 'role:hospital_compliance_admin' ||
+      claims.role === 'role:hospital_billing_admin'
+    ) {
+      return <TenantOperationsView onNavigate={handleNavigate} />
+    }
+    if (claims.role === 'role:writing_clinician' || claims.role === 'role:clinical_lead') {
+      return <ClinicianWorkspaceView onNavigate={handleNavigate} />
+    }
+    if (claims.role === 'role:clinical_staff_dietitian') {
+      return <DieticianInsightsView onNavigate={handleNavigate} />
+    }
+    if (
+      claims.role === 'role:general_counsel' ||
+      claims.role === 'role:independent_evaluator' ||
+      claims.role === 'role:safety_ethics_board_member' ||
+      claims.role === 'role:catalogue_reviewer' ||
+      claims.role === 'role:key_custodian'
+    ) {
+      return <AuditLogView />
+    }
+    if (
+      claims.role === 'role:retailer_enclave_consumer' ||
+      claims.role === 'role:insurer_enclave_consumer' ||
+      claims.role === 'role:cpg_brand_sponsor' ||
+      claims.role === 'role:lead_data_scientist'
+    ) {
+      return <CommercialInsightsView />
+    }
     return <PatientCareSummaryView />
   })()
 

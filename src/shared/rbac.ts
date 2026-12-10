@@ -1,10 +1,11 @@
 import {
   claimsFromRequest,
-  type CadRole,
+  type LegacyCadRole as CadRole,
   type CanonicalClaims,
   type VerifiedClaims,
   isVerifiedClaims,
 } from './claims'
+import { LEGACY_1TO1_ROLE_MAP } from './rbac-generated'
 
 export type { CadRole, CanonicalClaims as CadClaims, VerifiedClaims }
 export { isVerifiedClaims }
@@ -50,7 +51,8 @@ export function requireRole(
     }
   }
 
-  if (!allowedRoles.includes(claims.appRole)) {
+  const normalizedAllowed = allowedRoles.map((r) => LEGACY_1TO1_ROLE_MAP[r] || r)
+  if (!normalizedAllowed.includes(claims.appRole)) {
     return {
       errorResponse: new Response(JSON.stringify({ error: 'forbidden', message: 'Forbidden' }), {
         status: 403,
@@ -59,7 +61,12 @@ export function requireRole(
     }
   }
 
-  if (options?.requireLicence && claims.appRole === 'writing_clinician' && !claims.licOk) {
+  if (
+    options?.requireLicence &&
+    ((claims.appRole as string) === 'writing_clinician' ||
+      claims.appRole === 'role:writing_clinician') &&
+    !claims.licOk
+  ) {
     return {
       errorResponse: new Response(JSON.stringify({ error: 'forbidden', message: 'Forbidden' }), {
         status: 403,

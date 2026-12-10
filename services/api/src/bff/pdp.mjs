@@ -23,6 +23,49 @@ const ROLE_ACTION_ALLOW_MATRIX = {
     consent: new Set(['read']),
     dsr: new Set(['read', 'write']),
     staff: new Set(['read', 'invite', 'propose']),
+    billing: new Set(['read']),
+    tenant: new Set(['read', 'update']),
+  },
+  'role:hospital_billing_admin': {
+    billing: new Set(['read', 'write', 'update', 'export']),
+    billing_account: new Set(['read', 'write', 'update', 'export']),
+    care_timelog: new Set(['read', 'export']),
+  },
+  'role:platform_operator': {
+    tenant: new Set(['read', 'write', 'create', 'update']),
+    org_admin: new Set(['read', 'update']),
+    staff: new Set(['read', 'write', 'update']),
+    audit_meta: new Set(['read']),
+    audit: new Set(['read']),
+    canary: new Set(['read', 'write']),
+    platform: new Set(['read', 'write']),
+    hsm_key: new Set(['rotate']),
+  },
+  'role:cto': {
+    tenant: new Set(['read', 'update']),
+    org_admin: new Set(['read', 'update']),
+    audit: new Set(['read']),
+    audit_meta: new Set(['read']),
+    stage1_policy: new Set(['read']),
+    hsm_key: new Set(['read']),
+  },
+  'role:security_privacy_lead': {
+    tenant: new Set(['read']),
+    org_admin: new Set(['read']),
+    audit: new Set(['read', 'export']),
+    audit_meta: new Set(['read']),
+    consent: new Set(['read']),
+    dsr: new Set(['read']),
+    enclave_retail: new Set(['approve']),
+    enclave_payer: new Set(['approve']),
+  },
+  'role:clinical_lead': {
+    patient_directory: new Set(['read']),
+    clinical_profile: new Set(['read']),
+    stage1_policy: new Set(['read', 'write', 'approve', 'sign']),
+    health_mode: new Set(['read', 'write', 'approve']),
+    audit: new Set(['read']),
+    staff: new Set(['read', 'approve']),
   },
   tenant_admin: {
     tenant: new Set(['read', 'write', 'update']),
@@ -104,6 +147,13 @@ const ROLE_ACTION_ALLOW_MATRIX = {
   },
   'role:retailer_enclave_consumer': {
     enclave_retail: new Set(['read']),
+  },
+  'role:insurer_enclave_consumer': {
+    enclave_payer: new Set(['read']),
+  },
+  'role:lead_data_scientist': {
+    stage1_policy: new Set(['read', 'propose']),
+    health_mode: new Set(['read', 'propose']),
   },
   patient: {
     consent: new Set(['read', 'create', 'revoke']),

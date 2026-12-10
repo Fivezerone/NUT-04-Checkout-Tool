@@ -21,7 +21,7 @@ import {
 
 export const PatientLinkingConsentView: React.FC = () => {
   const { claims } = useCadAuth()
-  const isWritingClinician = claims.role === 'writing_clinician'
+  const isWritingClinician = claims.role === 'role:writing_clinician'
 
   const [links, setLinks] = useState<PatientLinkRecord[]>([])
   const [consents, setConsents] = useState<ConsentRecord[]>([])

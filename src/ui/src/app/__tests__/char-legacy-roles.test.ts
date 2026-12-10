@@ -90,6 +90,27 @@ async function createMultiActorHarness() {
       licOk: false,
       acr: '2',
     },
+    complianceAdmin1: {
+      sub: 'comp-test-01',
+      email: 'comp1@example.test',
+      role: 'role:hospital_compliance_admin',
+      licOk: false,
+      acr: '2',
+    },
+    billingAdmin1: {
+      sub: 'bill-test-01',
+      email: 'bill1@example.test',
+      role: 'role:hospital_billing_admin',
+      licOk: false,
+      acr: '2',
+    },
+    platformOp1: {
+      sub: 'plat-test-01',
+      email: 'plat1@example.test',
+      role: 'role:platform_operator',
+      licOk: false,
+      acr: '2',
+    },
   }
 
   const { server } = createApiApp({
@@ -363,23 +384,37 @@ describe('Characterization Suite: Legacy 7 Roles Golden Masters (Baseline)', () 
     }
   })
 
-  it('tenant_admin & super_admin: baseline admin flows before DD-7 split and RB-08 retirement', async () => {
+  it('tenant_admin & super_admin fail closed while split compliance/billing/platform_operator perform legitimate admin flows (DD-7, RB-08)', async () => {
     const h = await createMultiActorHarness()
     try {
-      const ta = await h.signInAs('tenantAdmin1')
+      for (const retiredKey of ['tenantAdmin1', 'superAdmin1'] as const) {
+        const denyRes = await fetch(`${h.baseUrl}/v1/auth/pkce-callback`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Connection: 'close' },
+          body: JSON.stringify({
+            code: retiredKey,
+            code_verifier: 'v1',
+            redirect_uri: 'http://localhost/cb',
+          }),
+        })
+        expect(denyRes.status).toBe(401)
+      }
+
+      const comp = await h.signInAs('complianceAdmin1')
       const staffRes = await fetch(`${h.baseUrl}/v1/staff`, {
-        headers: { Cookie: ta.cookie, Connection: 'close' },
+        headers: { Cookie: comp.cookie, Connection: 'close' },
       })
       expect(staffRes.status).toBe(200)
 
+      const bill = await h.signInAs('billingAdmin1')
       const billingRes = await fetch(`${h.baseUrl}/v1/billing/subscription`, {
-        headers: { Cookie: ta.cookie, Connection: 'close' },
+        headers: { Cookie: bill.cookie, Connection: 'close' },
       })
       expect(billingRes.status).toBe(200)
 
-      const sa = await h.signInAs('superAdmin1')
+      const plat = await h.signInAs('platformOp1')
       const tenantsRes = await fetch(`${h.baseUrl}/v1/tenants`, {
-        headers: { Cookie: sa.cookie, Connection: 'close' },
+        headers: { Cookie: plat.cookie, Connection: 'close' },
       })
       expect(tenantsRes.status).toBe(200)
     } finally {

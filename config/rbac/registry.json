@@ -1,0 +1,549 @@
+{
+  "$schema": "https://nutriscore.co.ke/schemas/rbac-registry/v1",
+  "version": "nutriscore-rbac@2026-12-10",
+  "org_kinds": [
+    "hospital",
+    "insurer",
+    "retailer",
+    "cpg",
+    "evaluator",
+    "independent",
+    "platform"
+  ],
+  "retired_no_shim_roles": ["super_admin", "tenant_admin"],
+  "legacy_1to1_map": {
+    "patient": "role:patient",
+    "writing_clinician": "role:writing_clinician",
+    "viewing_dietician": "role:clinical_staff_dietitian",
+    "compliance_auditor": "role:hospital_compliance_admin",
+    "commercial_stakeholder": "role:retailer_enclave_consumer"
+  },
+  "resources": {
+    "identity_vault": { "zone": 1, "tier": "T0", "consent_gate": "C1" },
+    "clinical_profile": { "zone": 1, "tier": "T0", "consent_gate": "C1" },
+    "outcome_record": { "zone": 1, "tier": "T0", "consent_gate": "C1" },
+    "stage1_policy": { "zone": 1, "tier": "T0", "consent_gate": null },
+    "care_timelog": { "zone": 1, "tier": "T0", "consent_gate": "C1" },
+    "safety_event": { "zone": 1, "tier": "T0", "consent_gate": null },
+    "dietary_profile_token": { "zone": 2, "tier": "T2", "consent_gate": "C1" },
+    "hsm_key": { "zone": 2, "tier": "meta", "consent_gate": null },
+    "consent_registry": { "zone": 2, "tier": "meta", "consent_gate": null },
+    "audit_log": { "zone": 2, "tier": "meta", "consent_gate": null },
+    "nutrition_catalogue": { "zone": 3, "tier": "T3", "consent_gate": null },
+    "telemetry_event": { "zone": 3, "tier": "T1", "consent_gate": "C2" },
+    "hospital_digest": { "zone": 4, "tier": "T0", "consent_gate": "C1" },
+    "payer_report": { "zone": 4, "tier": "T4", "consent_gate": "C3/C4" },
+    "retail_report": { "zone": 4, "tier": "T5", "consent_gate": "C4" },
+    "sponsorship_slot": { "zone": 4, "tier": "T3", "consent_gate": null },
+    "shadow_revenue_ledger": { "zone": 4, "tier": "T4", "consent_gate": null },
+    "org_admin": { "zone": 0, "tier": "meta", "consent_gate": null },
+    "billing_account": { "zone": 0, "tier": "meta", "consent_gate": null },
+    "canary": { "zone": 0, "tier": "config", "consent_gate": null }
+  },
+  "sod_conflicts": [
+    ["role:catalogue_reviewer", "role:cpg_brand_sponsor"],
+    ["role:catalogue_reviewer", "role:retailer_enclave_consumer"],
+    ["role:catalogue_reviewer", "role:insurer_enclave_consumer"],
+    ["role:cpg_brand_sponsor", "role:clinical_lead"],
+    ["role:cpg_brand_sponsor", "role:safety_ethics_board_member"],
+    ["role:writing_clinician", "role:hospital_billing_admin"],
+    ["role:clinical_staff_dietitian", "role:hospital_billing_admin"],
+    ["role:hospital_compliance_admin", "role:writing_clinician"],
+    ["role:hospital_compliance_admin", "role:hospital_billing_admin"],
+    ["role:platform_operator", "role:key_custodian"],
+    ["role:platform_operator", "role:cto"],
+    ["role:cto", "role:key_custodian"],
+    ["role:safety_ethics_board_member", "role:writing_clinician"],
+    ["role:safety_ethics_board_member", "role:clinical_lead"],
+    ["role:independent_evaluator", "role:insurer_enclave_consumer"],
+    ["role:independent_evaluator", "role:cto"],
+    ["role:independent_evaluator", "role:lead_data_scientist"],
+    ["role:independent_evaluator", "role:clinical_lead"]
+  ],
+  "roles": {
+    "role:patient": {
+      "kind": "human",
+      "domain": "A",
+      "org_kind": "hospital",
+      "description": "Patient / Shopper owning personal nutrition guidance and C1-C4 consents",
+      "mfa_required": false,
+      "licence_required": false,
+      "nav_items": ["overview", "targets", "consent", "settings"],
+      "permissions": [
+        "identity_vault:read",
+        "clinical_profile:read",
+        "outcome_record:read",
+        "dietary_profile_token:read",
+        "dietary_profile_token:revoke",
+        "consent_registry:create",
+        "consent_registry:read",
+        "consent_registry:revoke",
+        "nutrition_catalogue:read",
+        "sponsorship_slot:read",
+        "telemetry_event:read",
+        "telemetry_event:delete",
+        "audit_log:read",
+        "hospital_digest:read",
+        "safety_event:create",
+        "safety_event:read"
+      ]
+    },
+    "role:writing_clinician": {
+      "kind": "human",
+      "domain": "A",
+      "org_kind": "hospital",
+      "description": "Licensed prescribing clinician owning clinical limits, signatures, and peer cosign",
+      "mfa_required": true,
+      "licence_required": true,
+      "nav_items": ["overview", "targets", "modes", "consent", "settings"],
+      "permissions": [
+        "identity_vault:create",
+        "identity_vault:read",
+        "identity_vault:update",
+        "clinical_profile:create",
+        "clinical_profile:read",
+        "clinical_profile:update",
+        "clinical_profile:sign",
+        "clinical_profile:approve",
+        "outcome_record:create",
+        "outcome_record:read",
+        "outcome_record:update",
+        "stage1_policy:read",
+        "stage1_policy:propose",
+        "consent_registry:create",
+        "consent_registry:read",
+        "nutrition_catalogue:read",
+        "telemetry_event:read",
+        "audit_log:read",
+        "care_timelog:create",
+        "care_timelog:read",
+        "hospital_digest:read",
+        "hospital_digest:export",
+        "safety_event:create",
+        "safety_event:read"
+      ]
+    },
+    "role:clinical_staff_dietitian": {
+      "kind": "human",
+      "domain": "A",
+      "org_kind": "hospital",
+      "description": "Clinical dietitian proposing dietary adaptations and logging care contacts without signing ceilings",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "targets", "modes", "consent", "settings"],
+      "permissions": [
+        "identity_vault:read",
+        "clinical_profile:read",
+        "clinical_profile:propose",
+        "outcome_record:read",
+        "stage1_policy:read",
+        "consent_registry:read",
+        "nutrition_catalogue:read",
+        "telemetry_event:read",
+        "audit_log:read",
+        "care_timelog:create",
+        "care_timelog:read",
+        "hospital_digest:read",
+        "safety_event:create",
+        "safety_event:read"
+      ]
+    },
+    "role:hospital_compliance_admin": {
+      "kind": "human",
+      "domain": "A",
+      "org_kind": "hospital",
+      "description": "Tenant-scoped hospital compliance & governance admin owning W7 staff proposals, DSRs, and audit review",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "users", "consent", "audit", "settings"],
+      "permissions": [
+        "consent_registry:read",
+        "consent_registry:export",
+        "audit_log:read",
+        "audit_log:export",
+        "care_timelog:read",
+        "safety_event:read",
+        "org_admin:read",
+        "org_admin:propose",
+        "billing_account:read"
+      ]
+    },
+    "role:hospital_billing_admin": {
+      "kind": "human",
+      "domain": "A",
+      "org_kind": "hospital",
+      "description": "Tenant-scoped billing admin managing invoices, MPESA STK renewals, and verified care timelog exports",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "billing", "settings"],
+      "permissions": [
+        "care_timelog:read",
+        "care_timelog:export",
+        "org_admin:read",
+        "billing_account:read",
+        "billing_account:update",
+        "billing_account:export"
+      ]
+    },
+    "role:insurer_enclave_consumer": {
+      "kind": "human",
+      "domain": "A",
+      "org_kind": "insurer",
+      "description": "Insurer external principal receiving non-adverse T4 outcome reports only",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "settings"],
+      "permissions": [
+        "consent_registry:read",
+        "payer_report:read",
+        "payer_report:export"
+      ]
+    },
+    "role:retailer_enclave_consumer": {
+      "kind": "human",
+      "domain": "A",
+      "org_kind": "retailer",
+      "description": "Grocery retailer consumer accessing k>=20/orders>=10 fixed T5 insight templates and catalogue feed",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "settings"],
+      "permissions": [
+        "nutrition_catalogue:create",
+        "nutrition_catalogue:read",
+        "sponsorship_slot:read",
+        "shadow_revenue_ledger:read",
+        "shadow_revenue_ledger:export",
+        "retail_report:read",
+        "retail_report:export"
+      ]
+    },
+    "role:cpg_brand_sponsor": {
+      "kind": "human",
+      "domain": "A",
+      "org_kind": "cpg",
+      "description": "CPG brand sponsor submitting unverified products and sponsorship slots (subject to clinical veto)",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "settings"],
+      "permissions": [
+        "nutrition_catalogue:create",
+        "nutrition_catalogue:read",
+        "sponsorship_slot:create",
+        "sponsorship_slot:read",
+        "sponsorship_slot:update"
+      ]
+    },
+    "role:independent_evaluator": {
+      "kind": "human",
+      "domain": "A",
+      "org_kind": "evaluator",
+      "description": "Time-boxed external evaluator under signed evaluation protocol window",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "audit", "settings"],
+      "permissions": [
+        "nutrition_catalogue:read",
+        "sponsorship_slot:read",
+        "shadow_revenue_ledger:read",
+        "audit_log:read",
+        "payer_report:read",
+        "retail_report:read",
+        "safety_event:read"
+      ]
+    },
+    "role:safety_ethics_board_member": {
+      "kind": "human",
+      "domain": "A",
+      "org_kind": "independent",
+      "description": "Independent Clinical Safety & Ethics Board member reviewing safety events and Stage 1 rules",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "audit", "settings"],
+      "permissions": [
+        "stage1_policy:read",
+        "nutrition_catalogue:read",
+        "sponsorship_slot:read",
+        "audit_log:read",
+        "hospital_digest:read",
+        "safety_event:read",
+        "safety_event:approve"
+      ]
+    },
+    "role:cto": {
+      "kind": "human",
+      "domain": "B",
+      "org_kind": "platform",
+      "description": "Chief Technology Officer overseeing platform architecture, security posture, and governance approvals",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "platform", "audit", "settings"],
+      "permissions": [
+        "stage1_policy:read",
+        "hsm_key:read",
+        "nutrition_catalogue:read",
+        "audit_log:read",
+        "safety_event:read",
+        "org_admin:update"
+      ]
+    },
+    "role:lead_data_scientist": {
+      "kind": "human",
+      "domain": "B",
+      "org_kind": "platform",
+      "description": "Platform data scientist proposing scoring policy weights and enclave report templates",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "modes", "settings"],
+      "permissions": [
+        "stage1_policy:read",
+        "stage1_policy:propose",
+        "nutrition_catalogue:read",
+        "sponsorship_slot:read",
+        "telemetry_event:read",
+        "shadow_revenue_ledger:read",
+        "hospital_digest:read",
+        "payer_report:propose",
+        "retail_report:propose"
+      ]
+    },
+    "role:clinical_lead": {
+      "kind": "human",
+      "domain": "B",
+      "org_kind": "platform",
+      "description": "Platform Clinical Lead attesting KMPDC licences, approving guideline overrides, and vetoing unsafe sponsorships",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": [
+        "overview",
+        "targets",
+        "modes",
+        "users",
+        "audit",
+        "settings"
+      ],
+      "permissions": [
+        "clinical_profile:read",
+        "stage1_policy:read",
+        "stage1_policy:approve",
+        "stage1_policy:sign",
+        "sponsorship_slot:read",
+        "sponsorship_slot:veto",
+        "nutrition_catalogue:read",
+        "audit_log:read",
+        "hospital_digest:read",
+        "safety_event:read",
+        "safety_event:approve"
+      ]
+    },
+    "role:catalogue_reviewer": {
+      "kind": "human",
+      "domain": "B",
+      "org_kind": "platform",
+      "description": "Independent nutritional taxonomy reviewer verifying catalogue entries (walled off from commercial roles)",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "audit", "settings"],
+      "permissions": [
+        "nutrition_catalogue:create",
+        "nutrition_catalogue:read",
+        "nutrition_catalogue:update",
+        "nutrition_catalogue:approve",
+        "audit_log:read"
+      ]
+    },
+    "role:security_privacy_lead": {
+      "kind": "human",
+      "domain": "B",
+      "org_kind": "platform",
+      "description": "Security & Privacy Lead owning DPIA, enclave releases, break-glass alerts, and platform audit oversight",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "platform", "consent", "audit", "settings"],
+      "permissions": [
+        "identity_vault:read",
+        "clinical_profile:read",
+        "outcome_record:read",
+        "dietary_profile_token:read",
+        "stage1_policy:read",
+        "hsm_key:read",
+        "consent_registry:read",
+        "consent_registry:export",
+        "nutrition_catalogue:read",
+        "sponsorship_slot:read",
+        "sponsorship_slot:export",
+        "telemetry_event:read",
+        "shadow_revenue_ledger:read",
+        "audit_log:read",
+        "audit_log:export",
+        "payer_report:approve",
+        "retail_report:approve",
+        "safety_event:read",
+        "org_admin:read"
+      ]
+    },
+    "role:platform_operator": {
+      "kind": "human",
+      "domain": "B",
+      "org_kind": "platform",
+      "description": "Dual-control platform operator executing approved tenant/W7 admin mutations and initiating key ceremonies",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "platform", "users", "audit", "settings"],
+      "permissions": [
+        "identity_vault:read",
+        "clinical_profile:read",
+        "outcome_record:read",
+        "hsm_key:rotate",
+        "audit_log:read",
+        "org_admin:update"
+      ]
+    },
+    "role:key_custodian": {
+      "kind": "human",
+      "domain": "B",
+      "org_kind": "independent",
+      "description": "Quorum key custodian (2-of-3 seats: hospital_dpo, platform_security, independent) approving HSM rotations",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "audit", "settings"],
+      "permissions": ["hsm_key:approve", "audit_log:read"]
+    },
+    "role:general_counsel": {
+      "kind": "human",
+      "domain": "B",
+      "org_kind": "platform",
+      "description": "General Counsel handling statutory regulator requests (ODPC/DHA) and legal compliance reviews",
+      "mfa_required": true,
+      "licence_required": false,
+      "nav_items": ["overview", "consent", "audit", "settings"],
+      "permissions": [
+        "consent_registry:read",
+        "sponsorship_slot:read",
+        "shadow_revenue_ledger:read",
+        "audit_log:read",
+        "audit_log:export",
+        "payer_report:read",
+        "org_admin:read"
+      ]
+    },
+    "svc:token_exchange": {
+      "kind": "service",
+      "domain": "service",
+      "org_kind": "platform",
+      "description": "Zone 2 DPT exchange service",
+      "mfa_required": false,
+      "licence_required": false,
+      "nav_items": [],
+      "permissions": [
+        "dietary_profile_token:issue",
+        "dietary_profile_token:revoke",
+        "hsm_key:derive"
+      ]
+    },
+    "svc:profile_signer": {
+      "kind": "service",
+      "domain": "service",
+      "org_kind": "platform",
+      "description": "Zone 2 profile signer service verifying clinical decision attestation",
+      "mfa_required": false,
+      "licence_required": false,
+      "nav_items": [],
+      "permissions": ["clinical_profile:sign"]
+    },
+    "svc:telemetry_gateway": {
+      "kind": "service",
+      "domain": "service",
+      "org_kind": "platform",
+      "description": "Zone 3 telemetry ingestion gateway",
+      "mfa_required": false,
+      "licence_required": false,
+      "nav_items": [],
+      "permissions": ["telemetry_event:create", "consent_registry:read"]
+    },
+    "svc:scoring": {
+      "kind": "service",
+      "domain": "service",
+      "org_kind": "platform",
+      "description": "Bounded scoring calibration service",
+      "mfa_required": false,
+      "licence_required": false,
+      "nav_items": [],
+      "permissions": [
+        "hospital_digest:create",
+        "clinical_profile:propose",
+        "clinical_profile:update",
+        "stage1_policy:read"
+      ]
+    },
+    "svc:enclave_hospital": {
+      "kind": "service",
+      "domain": "service",
+      "org_kind": "platform",
+      "description": "Zone 4 hospital digest builder service",
+      "mfa_required": false,
+      "licence_required": false,
+      "nav_items": [],
+      "permissions": ["hospital_digest:create", "telemetry_event:read"]
+    },
+    "svc:enclave_payer": {
+      "kind": "service",
+      "domain": "service",
+      "org_kind": "platform",
+      "description": "Zone 4 payer enclave report builder",
+      "mfa_required": false,
+      "licence_required": false,
+      "nav_items": [],
+      "permissions": ["payer_report:create"]
+    },
+    "svc:enclave_retail": {
+      "kind": "service",
+      "domain": "service",
+      "org_kind": "platform",
+      "description": "Zone 4 retail T5 enclave report builder",
+      "mfa_required": false,
+      "licence_required": false,
+      "nav_items": [],
+      "permissions": ["retail_report:create", "shadow_revenue_ledger:create"]
+    },
+    "svc:audit_writer": {
+      "kind": "service",
+      "domain": "service",
+      "org_kind": "platform",
+      "description": "WORM audit ledger writer",
+      "mfa_required": false,
+      "licence_required": false,
+      "nav_items": [],
+      "permissions": ["audit_log:create"]
+    },
+    "svc:audit_anchor": {
+      "kind": "service",
+      "domain": "service",
+      "org_kind": "platform",
+      "description": "Merkle root anchorer",
+      "mfa_required": false,
+      "licence_required": false,
+      "nav_items": [],
+      "permissions": ["audit_log:read"]
+    },
+    "svc:consent_pdp": {
+      "kind": "service",
+      "domain": "service",
+      "org_kind": "platform",
+      "description": "Consent register PDP",
+      "mfa_required": false,
+      "licence_required": false,
+      "nav_items": [],
+      "permissions": ["consent_registry:read"]
+    },
+    "svc:catalogue_signer": {
+      "kind": "service",
+      "domain": "service",
+      "org_kind": "platform",
+      "description": "Verified nutritional catalogue signer",
+      "mfa_required": false,
+      "licence_required": false,
+      "nav_items": [],
+      "permissions": ["nutrition_catalogue:sign"]
+    }
+  }
+}

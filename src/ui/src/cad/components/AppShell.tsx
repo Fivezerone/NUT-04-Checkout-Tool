@@ -70,7 +70,7 @@ export function AppShell({
 
       <div className="flex flex-1 min-h-0">
         <SidebarNavigation
-          role={claims.role || 'patient'}
+          role={claims.role || 'role:patient'}
           currentTab={currentTab}
           setCurrentTab={setCurrentTab}
           open={navigationOpen}

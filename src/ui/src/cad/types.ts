@@ -2,14 +2,10 @@
 // Type definitions for Clinic Admin Dashboard (CAD)
 // Reference: Reports/Plans/CAD_IMPLEMENTATION_PLAN.md
 
-export type CadRole =
-  | 'super_admin'
-  | 'compliance_auditor'
-  | 'tenant_admin'
-  | 'writing_clinician'
-  | 'viewing_dietician'
-  | 'commercial_stakeholder'
-  | 'patient'
+import type { HumanRole, OrgKind } from '../../../shared/rbac-generated'
+
+export type CadRole = HumanRole
+export type { OrgKind }
 
 export type TenantStatus =
   | 'pending_activation'

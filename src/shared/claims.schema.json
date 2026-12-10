@@ -6,23 +6,106 @@
   "additionalProperties": false,
   "required": ["sub", "sid", "app_role", "lic_ok", "ver"],
   "properties": {
-    "sub": { "type": "string", "format": "uuid" },
-    "sid": { "type": "string" },
-    "tenant_id": { "type": "string", "format": "uuid" },
+    "sub": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "sid": {
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "org_id": {
+      "type": "string"
+    },
+    "org_kind": {
+      "type": "string",
+      "enum": [
+        "hospital",
+        "insurer",
+        "retailer",
+        "cpg",
+        "evaluator",
+        "independent",
+        "platform"
+      ]
+    },
     "app_role": {
       "type": "string",
       "enum": [
-        "super_admin",
-        "tenant_admin",
-        "writing_clinician",
-        "viewing_dietician",
-        "compliance_auditor",
-        "commercial_stakeholder",
-        "patient"
+        "role:patient",
+        "role:writing_clinician",
+        "role:clinical_staff_dietitian",
+        "role:hospital_compliance_admin",
+        "role:hospital_billing_admin",
+        "role:insurer_enclave_consumer",
+        "role:retailer_enclave_consumer",
+        "role:cpg_brand_sponsor",
+        "role:independent_evaluator",
+        "role:safety_ethics_board_member",
+        "role:cto",
+        "role:lead_data_scientist",
+        "role:clinical_lead",
+        "role:catalogue_reviewer",
+        "role:security_privacy_lead",
+        "role:platform_operator",
+        "role:key_custodian",
+        "role:general_counsel",
+        "svc:token_exchange",
+        "svc:profile_signer",
+        "svc:telemetry_gateway",
+        "svc:scoring",
+        "svc:enclave_hospital",
+        "svc:enclave_payer",
+        "svc:enclave_retail",
+        "svc:audit_writer",
+        "svc:audit_anchor",
+        "svc:consent_pdp",
+        "svc:catalogue_signer"
       ]
     },
-    "lic_ok": { "type": "boolean" },
-    "auditor_scope": { "type": "string", "enum": ["tenant", "platform"] },
+    "roles": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "role:patient",
+          "role:writing_clinician",
+          "role:clinical_staff_dietitian",
+          "role:hospital_compliance_admin",
+          "role:hospital_billing_admin",
+          "role:insurer_enclave_consumer",
+          "role:retailer_enclave_consumer",
+          "role:cpg_brand_sponsor",
+          "role:independent_evaluator",
+          "role:safety_ethics_board_member",
+          "role:cto",
+          "role:lead_data_scientist",
+          "role:clinical_lead",
+          "role:catalogue_reviewer",
+          "role:security_privacy_lead",
+          "role:platform_operator",
+          "role:key_custodian",
+          "role:general_counsel",
+          "svc:token_exchange",
+          "svc:profile_signer",
+          "svc:telemetry_gateway",
+          "svc:scoring",
+          "svc:enclave_hospital",
+          "svc:enclave_payer",
+          "svc:enclave_retail",
+          "svc:audit_writer",
+          "svc:audit_anchor",
+          "svc:consent_pdp",
+          "svc:catalogue_signer"
+        ]
+      }
+    },
+    "lic_ok": {
+      "type": "boolean"
+    },
     "acr": {
       "type": ["string", "integer"],
       "enum": [
@@ -45,26 +128,41 @@
     },
     "amr": {
       "type": "array",
-      "items": { "type": "string" }
+      "items": {
+        "type": "string"
+      }
     },
-    "iss": { "type": "string" },
+    "iss": {
+      "type": "string"
+    },
     "aud": {
       "oneOf": [
-        { "type": "string" },
-        { "type": "array", "items": { "type": "string" } }
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
       ]
     },
-    "exp": { "type": "integer" },
-    "nbf": { "type": "integer" },
-    "iat": { "type": "integer" },
-    "jti": { "type": "string" },
-    "ver": { "type": "integer", "const": 1 }
-  },
-  "allOf": [
-    {
-      "if": { "properties": { "app_role": { "const": "compliance_auditor" } } },
-      "then": { "required": ["auditor_scope"] },
-      "else": { "not": { "required": ["auditor_scope"] } }
+    "exp": {
+      "type": "integer"
+    },
+    "nbf": {
+      "type": "integer"
+    },
+    "iat": {
+      "type": "integer"
+    },
+    "jti": {
+      "type": "string"
+    },
+    "ver": {
+      "type": "integer",
+      "const": 1
     }
-  ]
+  }
 }

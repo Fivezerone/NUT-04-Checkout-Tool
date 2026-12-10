@@ -220,6 +220,26 @@ export class CadApiClient {
     })
   }
 
+  async attestStaffLicence(
+    userId: string,
+    payload: { kmpdc_number?: string; tenantId?: string },
+  ): Promise<{ success: boolean; member: TenantMember }> {
+    return this.requestJson(`/v1/staff/${encodeURIComponent(userId)}/attest-licence`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  }
+
+  async approveStaffInvitation(
+    userId: string,
+    payload: { tenantId?: string } = {},
+  ): Promise<{ success: boolean; member: TenantMember }> {
+    return this.requestJson(`/v1/staff/${encodeURIComponent(userId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  }
+
   async getTargets(): Promise<NutrientTarget[]> {
     return this.requestJson<NutrientTarget[]>(`/v1/targets`)
   }

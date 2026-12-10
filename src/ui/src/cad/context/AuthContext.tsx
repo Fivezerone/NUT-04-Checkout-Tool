@@ -7,6 +7,7 @@ import { createContext } from 'preact'
 import { useContext, useEffect, useState, useMemo, useCallback } from 'preact/hooks'
 import type { CadRole, Tenant } from '../types'
 import { claimsFromAccessToken, type CanonicalClaims } from '../../../../shared/claims'
+import { HUMAN_ROLES, LEGACY_1TO1_ROLE_MAP } from '../../../../shared/rbac-generated'
 import { OidcCodePkceProvider } from '../../../../shared/auth-provider'
 import { isCadFlagEnabled } from '../flags'
 import { defaultBffClient } from '../api/bff-client'
@@ -104,7 +105,7 @@ export const CadAuthProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // MFA is mandatory for every authenticated non-patient role (Plan §6.4, F-02)
   const mfaRequired = useMemo(() => {
-    return Boolean(claims.role && claims.role !== 'patient' && !mfaVerified)
+    return Boolean(claims.role && claims.role !== 'role:patient' && !mfaVerified)
   }, [claims.role, mfaVerified])
 
   const resolveUserClaims = (
@@ -128,22 +129,16 @@ export const CadAuthProvider: React.FC<{ children: React.ReactNode }> = ({ child
             return { ...defaultClaims, email }
           }
           const roles = (payload.realm_access?.roles || []) as string[]
-          const matchedRole = roles.find((r: string) =>
-            [
-              'super_admin',
-              'tenant_admin',
-              'writing_clinician',
-              'viewing_dietician',
-              'compliance_auditor',
-              'commercial_stakeholder',
-              'patient',
-            ].includes(r),
-          ) as CadRole | undefined
+          const rawCandidate = (payload.app_role as string | undefined) || roles[0] || ''
+          const normalized = LEGACY_1TO1_ROLE_MAP[rawCandidate] || rawCandidate
+          const matchedRole = (HUMAN_ROLES as readonly string[]).includes(normalized)
+            ? (normalized as CadRole)
+            : undefined
           if (matchedRole || payload.sub) {
             return {
               userId: payload.sub || '',
               tenantId: payload.tenant_id || ZERO_TENANT_ID,
-              role: (payload.app_role as CadRole) || matchedRole || null,
+              role: matchedRole || null,
               licenceVerified: payload.lic_ok === true || payload.lic_ok === 'true',
               email: email || payload.email,
               acr: payload.acr ? String(payload.acr) : payload.aal ? String(payload.aal) : undefined,
@@ -284,8 +279,8 @@ export const CadAuthProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [refreshTenants])
 
   const switchTenant = async (tenantId: string) => {
-    if (claims.role !== 'super_admin') {
-      throw new Error('Only super_admin can switch active tenant')
+    if (claims.role !== 'role:platform_operator' && claims.role !== 'role:cto') {
+      throw new Error('Only platform_operator or cto can switch active tenant')
     }
     const res = await defaultBffClient.switchTenant(tenantId)
     setClaims((prev) => ({ ...prev, tenantId: res.tenantId }))

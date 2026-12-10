@@ -3,7 +3,7 @@
 // Shared ABAC & RBAC Policy Engine implementing ordered decide() algorithm
 // Reference: Blueprint §1.3, §3.5, §4.2; Amendments A1-A3; Decisions D1-D5; Findings X-03, X-04
 
-import { type CadRole, type AcrLevel, parseAcrLevel } from './claims'
+import { type LegacyCadRole as CadRole, type AcrLevel, parseAcrLevel } from './claims'
 
 export type Action = 'create' | 'read' | 'update' | 'delete' | 'propose' | 'approve'
 

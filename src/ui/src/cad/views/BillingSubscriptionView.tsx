@@ -20,7 +20,7 @@ import {
 
 export const BillingSubscriptionView: React.FC = () => {
   const { claims, activeTenant } = useCadAuth()
-  const isTenantAdmin = claims.role === 'tenant_admin' || claims.role === 'super_admin'
+  const isTenantAdmin = claims.role === 'role:hospital_billing_admin'
 
   const [selectedPlan, setSelectedPlan] = useState<'clinic_monthly' | 'clinic_quarterly' | 'clinic_annual'>('clinic_monthly')
   const [phoneNumber, setPhoneNumber] = useState('')

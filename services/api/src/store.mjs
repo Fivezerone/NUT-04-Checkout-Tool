@@ -135,7 +135,7 @@ export class TelemetryStore {
     return bucket ? Array.from(bucket.values()).map((m) => ({ ...m })) : []
   }
 
-  inviteMember(tenantId, { email, role, licenceNumber }) {
+  inviteMember(tenantId, { email, role, licenceNumber, proposedBy = null }) {
     this.ensureTenantRecord(tenantId)
     let bucket = this.members.get(tenantId)
     if (!bucket) {
@@ -150,6 +150,9 @@ export class TelemetryStore {
       role,
       licence_number: licenceNumber ? String(licenceNumber).trim() : undefined,
       licence_verified: false,
+      licence_attested_by: null,
+      proposed_by: proposedBy,
+      approved_by: null,
       status: 'invited',
       created_at: new Date().toISOString(),
     }
@@ -167,6 +170,11 @@ export class TelemetryStore {
       ...(typeof patch.licence_verified === 'boolean'
         ? { licence_verified: patch.licence_verified }
         : {}),
+      ...(patch.licence_attested_by !== undefined
+        ? { licence_attested_by: patch.licence_attested_by }
+        : {}),
+      ...(patch.licence_number ? { licence_number: String(patch.licence_number).trim() } : {}),
+      ...(patch.approved_by !== undefined ? { approved_by: patch.approved_by } : {}),
     }
     bucket.set(userId, updated)
     return { ...updated }

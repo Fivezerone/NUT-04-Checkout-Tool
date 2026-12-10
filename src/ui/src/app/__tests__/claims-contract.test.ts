@@ -27,28 +27,40 @@ describe('canonical claims contract', () => {
       sub: '11111111-1111-1111-1111-111111111111',
       sid: 'supabase-session',
       tenantId: '22222222-2222-2222-2222-222222222222',
-      appRole: 'writing_clinician',
+      orgKind: 'hospital',
+      appRole: 'role:writing_clinician',
       licOk: true,
       acr: 'aal2',
       ver: CLAIM_SCHEMA_VERSION,
     })
   })
 
-  it('accepts Keycloak-shaped canonical claims without provider-specific fields', () => {
+  it('accepts Keycloak-shaped canonical claims and rejects retired un-shimmed roles', () => {
     const claims = claimsFromAccessToken(
       tokenFor({
         sub: '11111111-1111-1111-1111-111111111111',
         sid: 'keycloak-session',
         tenant_id: '22222222-2222-2222-2222-222222222222',
-        app_role: 'compliance_auditor',
+        app_role: 'role:security_privacy_lead',
+        org_kind: 'platform',
         lic_ok: false,
-        auditor_scope: 'platform',
         acr: '2',
         ver: CLAIM_SCHEMA_VERSION,
       }),
     )
     expect(claims?.sid).toBe('keycloak-session')
-    expect(claims?.auditorScope).toBe('platform')
+    expect(claims?.appRole).toBe('role:security_privacy_lead')
+    expect(claims?.orgKind).toBe('platform')
+    // Retired roles without 1:1 shims must fail closed
+    expect(
+      canonicalizeClaims({
+        sub: '11111111-1111-1111-1111-111111111111',
+        sid: 'legacy-sa',
+        app_role: 'super_admin',
+        lic_ok: false,
+        ver: CLAIM_SCHEMA_VERSION,
+      }),
+    ).toBeNull()
   })
 
   it('rejects a missing role, sid, or inappropriate auditor scope', () => {
@@ -116,27 +128,39 @@ describe('Stage B Keycloak realm and protocol mappers validation', () => {
     expect(realmData.sslRequired).toBe('external')
     expect(realmData.bruteForceProtected).toBe(true)
 
-    // Verify 7 canonical realm roles
+    // Verify 18 canonical human realm roles & svc:* identities
     const roleNames = realmData.roles.realm.map((r: any) => r.name)
     const expectedRoles = [
-      'super_admin',
-      'tenant_admin',
-      'writing_clinician',
-      'viewing_dietician',
-      'compliance_auditor',
-      'commercial_stakeholder',
-      'patient',
+      'role:patient',
+      'role:writing_clinician',
+      'role:clinical_staff_dietitian',
+      'role:hospital_compliance_admin',
+      'role:hospital_billing_admin',
+      'role:insurer_enclave_consumer',
+      'role:retailer_enclave_consumer',
+      'role:cpg_brand_sponsor',
+      'role:independent_evaluator',
+      'role:safety_ethics_board_member',
+      'role:cto',
+      'role:lead_data_scientist',
+      'role:clinical_lead',
+      'role:catalogue_reviewer',
+      'role:security_privacy_lead',
+      'role:platform_operator',
+      'role:key_custodian',
+      'role:general_counsel',
     ]
     expect(roleNames).toEqual(expect.arrayContaining(expectedRoles))
 
-    // Verify ns-core client scope protocol mappers
+    // Verify ns-core client scope protocol mappers (org_kind/org_id replace auditor_scope)
     const nsCoreScope = realmData.clientScopes.find((s: any) => s.name === 'ns-core')
     expect(nsCoreScope).toBeDefined()
 
     const mapperClaimNames = nsCoreScope.protocolMappers.map((m: any) => m.config['claim.name'])
     expect(mapperClaimNames).toEqual(
-      expect.arrayContaining(['tenant_id', 'app_role', 'lic_ok', 'auditor_scope', 'ver', 'sid']),
+      expect.arrayContaining(['tenant_id', 'app_role', 'org_kind', 'org_id', 'lic_ok', 'ver', 'sid']),
     )
+    expect(mapperClaimNames).not.toContain('auditor_scope')
 
     // Ensure zero forbidden claims are mapped
     expect(mapperClaimNames).not.toContain('email')
@@ -148,7 +172,8 @@ describe('Stage B Keycloak realm and protocol mappers validation', () => {
       sub: '33333333-3333-3333-3333-333333333333',
       sid: 'kc-session-12345',
       tenant_id: '11111111-1111-1111-1111-111111111111',
-      app_role: 'writing_clinician',
+      app_role: 'role:writing_clinician',
+      org_kind: 'hospital',
       lic_ok: true,
       ver: 1,
     }
@@ -157,7 +182,8 @@ describe('Stage B Keycloak realm and protocol mappers validation', () => {
       sub: '33333333-3333-3333-3333-333333333333',
       sid: 'kc-session-12345',
       tenantId: '11111111-1111-1111-1111-111111111111',
-      appRole: 'writing_clinician',
+      orgKind: 'hospital',
+      appRole: 'role:writing_clinician',
       licOk: true,
       ver: 1,
     })

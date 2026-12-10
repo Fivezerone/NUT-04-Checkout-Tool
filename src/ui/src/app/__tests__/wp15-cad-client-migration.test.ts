@@ -351,14 +351,15 @@ describe('WP-15: CAD Client Migration & Dynamic Capabilities', () => {
     })
 
     it('preserves static role mapping backward compatibility via getCadNavigationIds', () => {
-      expect(getCadNavigationIds('writing_clinician')).toEqual([
+      expect(getCadNavigationIds('role:writing_clinician')).toEqual([
         'overview',
         'targets',
         'modes',
         'consent',
+        'settings',
       ])
-      expect(getCadNavigationIds('compliance_auditor')).toEqual(['overview', 'audit'])
-      expect(getCadNavigationIds('super_admin')).toContain('platform')
+      expect(getCadNavigationIds('role:hospital_compliance_admin')).toContain('audit')
+      expect(getCadNavigationIds('role:platform_operator')).toContain('platform')
     })
   })
 })

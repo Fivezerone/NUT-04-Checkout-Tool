@@ -233,7 +233,7 @@ const BASIS_LABEL: Record<HealthModeRule['basis'], string> = {
 
 export const HealthModesView: React.FC = () => {
   const { claims } = useCadAuth()
-  const isClinician = claims.role === 'writing_clinician' || claims.role === 'tenant_admin'
+  const isClinician = claims.role === 'role:writing_clinician' || claims.role === 'role:clinical_lead'
 
   const [modes, setModes] = useState<HealthMode[]>([])
   const [loading, setLoading] = useState<boolean>(true)

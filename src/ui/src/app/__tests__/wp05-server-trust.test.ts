@@ -92,7 +92,7 @@ describe('WP-05: Server Trust Boundary Fixes', () => {
       expect(isVerifiedClaims(verified)).toBe(true)
       expect(verified.sub).toBe(validPayload.sub)
       expect(verified.sid).toBe(validPayload.sid)
-      expect(verified.appRole).toBe('writing_clinician')
+      expect(verified.appRole).toBe('role:writing_clinician')
       expect(verified.acrLevel).toBe(2)
     })
 

@@ -1,17 +1,28 @@
 import { CLAIM_SCHEMA_VERSION } from './constants'
 import { getCryptoProvider, decodeBase64Url, encodeBase64Url } from './crypto'
+import {
+  HUMAN_ROLES,
+  LEGACY_1TO1_ROLE_MAP,
+  ORG_KINDS,
+  ORG_KIND_BY_ROLE,
+  RETIRED_NO_SHIM_ROLES,
+  type HumanRole,
+  type OrgKind,
+} from './rbac-generated'
 
-export const CAD_ROLES = [
-  'super_admin',
-  'tenant_admin',
-  'writing_clinician',
-  'viewing_dietician',
-  'compliance_auditor',
-  'commercial_stakeholder',
-  'patient',
-] as const
+export const CAD_ROLES = HUMAN_ROLES
 
-export type CadRole = (typeof CAD_ROLES)[number]
+export type CadRole = HumanRole
+/** @deprecated SHIM-06 (removed Wave 5 T-5.3): legacy 7-role union retained only for transitional unit tests importing shared/authz.ts */
+export type LegacyCadRole =
+  | 'super_admin'
+  | 'tenant_admin'
+  | 'writing_clinician'
+  | 'viewing_dietician'
+  | 'compliance_auditor'
+  | 'commercial_stakeholder'
+  | 'patient'
+export type { OrgKind }
 export type AuditorScope = 'tenant' | 'platform'
 
 export type AcrLevel = 0 | 1 | 2 | 3
@@ -59,6 +70,8 @@ export interface CanonicalClaims {
   sub: string
   sid: string
   tenantId: string | null
+  orgId?: string
+  orgKind?: OrgKind
   appRole: CadRole
   licOk: boolean
   auditorScope?: AuditorScope
@@ -80,8 +93,17 @@ function isRecord(value: unknown): value is RawClaims {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function isCadRole(value: unknown): value is CadRole {
-  return typeof value === 'string' && (CAD_ROLES as readonly string[]).includes(value)
+function resolveCadRole(rawRole: unknown, auditorScope?: AuditorScope): CadRole | null {
+  if (typeof rawRole !== 'string') return null
+  if ((RETIRED_NO_SHIM_ROLES as readonly string[]).includes(rawRole)) return null
+  if (rawRole === 'compliance_auditor' && auditorScope === 'platform') return null
+  if (Object.prototype.hasOwnProperty.call(LEGACY_1TO1_ROLE_MAP, rawRole)) {
+    return LEGACY_1TO1_ROLE_MAP[rawRole]
+  }
+  if ((CAD_ROLES as readonly string[]).includes(rawRole)) {
+    return rawRole as CadRole
+  }
+  return null
 }
 
 function decodeB64UrlToString(value: string): string | null {
@@ -104,7 +126,14 @@ function decodeB64UrlToString(value: string): string | null {
  * Do not read raw token payload fields outside this module.
  */
 export function canonicalizeClaims(raw: unknown): CanonicalClaims | null {
-  if (!isRecord(raw) || typeof raw.sub !== 'string' || !isCadRole(raw.app_role)) return null
+  if (!isRecord(raw) || typeof raw.sub !== 'string') return null
+
+  const auditorScope =
+    raw.auditor_scope === 'tenant' || raw.auditor_scope === 'platform'
+      ? raw.auditor_scope
+      : undefined
+  const appRole = resolveCadRole(raw.app_role, auditorScope)
+  if (!appRole) return null
 
   const sid =
     typeof raw.sid === 'string'
@@ -115,11 +144,14 @@ export function canonicalizeClaims(raw: unknown): CanonicalClaims | null {
   if (!sid) return null
 
   const tenantId = typeof raw.tenant_id === 'string' ? raw.tenant_id : null
-  const auditorScope =
-    raw.auditor_scope === 'tenant' || raw.auditor_scope === 'platform'
-      ? raw.auditor_scope
-      : undefined
-  if (raw.app_role === 'compliance_auditor' ? !auditorScope : Boolean(auditorScope)) return null
+  if (raw.app_role === 'patient' && auditorScope) return null
+
+  const rawOrgKind = typeof raw.org_kind === 'string' ? raw.org_kind : undefined
+  const orgKind: OrgKind =
+    rawOrgKind && (ORG_KINDS as readonly string[]).includes(rawOrgKind)
+      ? (rawOrgKind as OrgKind)
+      : ORG_KIND_BY_ROLE[appRole]
+  const orgId = typeof raw.org_id === 'string' ? raw.org_id : undefined
 
   const acrRaw =
     typeof raw.acr === 'string'
@@ -150,11 +182,13 @@ export function canonicalizeClaims(raw: unknown): CanonicalClaims | null {
     sub: raw.sub,
     sid,
     tenantId,
-    appRole: raw.app_role,
+    orgKind,
+    appRole,
     licOk: raw.lic_ok === true,
     ver: typeof raw.ver === 'number' ? raw.ver : CLAIM_SCHEMA_VERSION,
   }
 
+  if (orgId !== undefined) result.orgId = orgId
   if (auditorScope !== undefined) result.auditorScope = auditorScope
   if (acrRaw !== undefined) result.acr = acrRaw
   if (amr !== undefined) result.amr = amr

@@ -32,7 +32,7 @@ export interface UseCapabilitiesResult {
 
 export function useCapabilities({
   client = defaultBffClient,
-  role = 'patient',
+  role = 'role:patient',
   enabled = true,
 }: UseCapabilitiesOptions = {}): UseCapabilitiesResult {
   const [caps, setCaps] = useState<string[]>([])

@@ -211,9 +211,9 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
   })
 
   describe('4. Capability Service & Caps Hash (Blueprint §4.1)', () => {
-    it('computes sorted capabilities and deterministic caps_hash for writing_clinician', () => {
+    it('computes sorted capabilities and deterministic caps_hash for writing_clinician and clinical_lead', () => {
       const subject = {
-        role: 'writing_clinician',
+        role: 'role:writing_clinician',
         acr: 2,
         tenantId: 'tenant-knh',
       }
@@ -221,14 +221,17 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
       const res = computeCapabilitiesForSubject(subject)
       expect(res.caps).toContain('patients.targets.write')
       expect(res.caps).toContain('patients.directory.read')
-      expect(res.caps).toContain('modes.approve')
+      expect(res.caps).toContain('modes.propose')
       expect(res.step_up_required).toEqual([])
       expect(res.caps_hash).toMatch(/^[0-9a-f]{64}$/)
+
+      const leadCaps = computeCapabilitiesForSubject({ role: 'role:clinical_lead', acr: 2, tenantId: 'tenant-knh' })
+      expect(leadCaps.caps).toContain('modes.approve')
     })
 
     it('enforces step_up_required when writing_clinician has acr < 2', () => {
       const subject = {
-        role: 'writing_clinician',
+        role: 'role:writing_clinician',
         acr: 1,
         tenantId: 'tenant-knh',
       }
@@ -236,21 +239,26 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
       const res = computeCapabilitiesForSubject(subject)
       expect(res.caps).not.toContain('patients.targets.write')
       expect(res.step_up_required).toContain('patients.targets.write')
-      expect(res.step_up_required).toContain('modes.approve')
+      expect(res.step_up_required).toContain('modes.propose')
     })
 
-    it('removes clinical read and write capabilities from super_admin (Delta D-4)', () => {
-      const subject = {
+    it('removes clinical capabilities from platform_operator and returns zero caps for retired super_admin', () => {
+      const plat = computeCapabilitiesForSubject({
+        role: 'role:platform_operator',
+        acr: 2,
+        tenantId: 'platform',
+      })
+      expect(plat.caps).not.toContain('patients.targets.write')
+      expect(plat.caps).not.toContain('patients.targets.read')
+      expect(plat.caps).not.toContain('patients.directory.read')
+      expect(plat.caps).toContain('audit.verify')
+
+      const retired = computeCapabilitiesForSubject({
         role: 'super_admin',
         acr: 2,
         tenantId: 'platform',
-      }
-
-      const res = computeCapabilitiesForSubject(subject)
-      expect(res.caps).not.toContain('patients.targets.write')
-      expect(res.caps).not.toContain('patients.targets.read')
-      expect(res.caps).not.toContain('patients.directory.read')
-      expect(res.caps).toContain('audit.verify')
+      })
+      expect(retired.caps).toEqual([])
     })
   })
 

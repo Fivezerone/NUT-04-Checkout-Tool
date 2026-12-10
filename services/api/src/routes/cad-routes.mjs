@@ -5,6 +5,25 @@
 import { sendProblem } from '../bff/errors.mjs'
 import { DEFAULT_POLICY_VER, recordPolicyAudit } from '../bff/audit-pep.mjs'
 import { maskObject } from '../bff/masks.mjs'
+import {
+  LEGACY_1TO1_ROLE_MAP,
+  SOD_CONFLICT_PAIRS,
+  VALID_HUMAN_ROLE_SET,
+} from '../bff/rbac-generated.mjs'
+
+function normalizeRoleSlug(role) {
+  return Object.prototype.hasOwnProperty.call(LEGACY_1TO1_ROLE_MAP, role)
+    ? LEGACY_1TO1_ROLE_MAP[role]
+    : role
+}
+
+function hasSodConflict(existingRoles, candidateRole) {
+  for (const [a, b] of SOD_CONFLICT_PAIRS) {
+    if (a === candidateRole && existingRoles.includes(b)) return [a, b]
+    if (b === candidateRole && existingRoles.includes(a)) return [a, b]
+  }
+  return null
+}
 
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json' })
@@ -42,8 +61,10 @@ export async function handleCadRoutes({
     const actor = await resolveActorSession(req, res)
     if (!actor) return null
 
+    const normalizedRole = normalizeRoleSlug(actor.app_role)
+
     const legacyCheck = async () => {
-      if (roles && !roles.includes(actor.app_role)) {
+      if (roles && !roles.some((r) => r === actor.app_role || r === normalizedRole)) {
         return {
           allow: false,
           status: 403,
@@ -66,7 +87,7 @@ export async function handleCadRoutes({
           }
         }
       }
-      if (requireLicence && actor.app_role === 'writing_clinician' && !actor.lic_ok) {
+      if (requireLicence && normalizedRole === 'role:writing_clinician' && !actor.lic_ok) {
         return {
           allow: false,
           status: 403,
@@ -78,7 +99,7 @@ export async function handleCadRoutes({
       }
       return {
         allow: true,
-        rule: `allow_${actor.app_role}_${resource}_${action}`,
+        rule: `allow_${normalizedRole}_${resource}_${action}`,
         policy_ver: DEFAULT_POLICY_VER,
         reason: 'Permitted',
       }
@@ -143,9 +164,23 @@ export async function handleCadRoutes({
 
   // --- Tenants & Settings ---
   if (path === '/v1/tenants' && method === 'GET') {
-    const actor = await enforceActor({ resource: 'org_admin', action: 'read' })
+    const actor = await enforceActor({
+      resource: 'org_admin',
+      action: 'read',
+      roles: [
+        'role:platform_operator',
+        'role:cto',
+        'role:security_privacy_lead',
+        'role:hospital_compliance_admin',
+        'role:hospital_billing_admin',
+      ],
+    })
     if (!actor) return true
-    if (actor.app_role === 'super_admin') {
+    if (
+      ['role:platform_operator', 'role:cto', 'role:security_privacy_lead'].includes(
+        normalizeRoleSlug(actor.app_role),
+      )
+    ) {
       sendJson(res, 200, await store.listTenants())
       return true
     }
@@ -159,7 +194,14 @@ export async function handleCadRoutes({
     const actor = await enforceActor({
       resource: 'org_admin',
       action: isPatch ? 'update' : 'read',
-      roles: isPatch ? ['super_admin', 'tenant_admin'] : undefined,
+      roles: isPatch
+        ? ['role:platform_operator', 'role:cto']
+        : [
+            'role:platform_operator',
+            'role:cto',
+            'role:hospital_compliance_admin',
+            'role:hospital_billing_admin',
+          ],
       requireMfa: isPatch,
     })
     if (!actor) return true
@@ -187,16 +229,27 @@ export async function handleCadRoutes({
     return true
   }
 
-  // --- Staff Management & Provisioning ---
+  // --- Staff Management & W7 Provisioning (DD-1, DD-2, DD-7, RB-11) ---
   if (path === '/v1/staff' && method === 'GET') {
     const actor = await enforceActor({
       resource: 'org_admin',
       action: 'read',
-      roles: ['super_admin', 'tenant_admin', 'compliance_auditor'],
+      roles: [
+        'role:platform_operator',
+        'role:hospital_compliance_admin',
+        'role:clinical_lead',
+        'role:security_privacy_lead',
+      ],
     })
     if (!actor) return true
     const reqTenant = url.searchParams.get('tenantId')
-    const targetTenant = actor.app_role === 'super_admin' && reqTenant ? reqTenant : actor.tenant_id
+    const norm = normalizeRoleSlug(actor.app_role)
+    const targetTenant =
+      ['role:platform_operator', 'role:clinical_lead', 'role:security_privacy_lead'].includes(
+        norm,
+      ) && reqTenant
+        ? reqTenant
+        : actor.tenant_id
     sendJson(res, 200, await store.listMembers(targetTenant))
     return true
   }
@@ -205,33 +258,62 @@ export async function handleCadRoutes({
     const actor = await enforceActor({
       resource: 'org_admin',
       action: 'propose',
-      roles: ['super_admin', 'tenant_admin'],
+      roles: ['role:hospital_compliance_admin', 'role:platform_operator'],
       requireMfa: true,
     })
     if (!actor) return true
     const body = await readJsonBody(req)
-    if (!body.email || !body.role) {
+    const candidateRole = normalizeRoleSlug(body.role)
+    if (!body.email || !candidateRole || !VALID_HUMAN_ROLE_SET.has(candidateRole)) {
       sendProblem(res, {
         status: 400,
         code: 'INVALID_INVITE',
-        detail: 'email and role are required',
+        detail: 'Valid email and canonical role:* are required',
       })
       return true
     }
+    const normActor = normalizeRoleSlug(actor.app_role)
+    const HOSPITAL_SCOPED_ROLES = new Set([
+      'role:writing_clinician',
+      'role:clinical_staff_dietitian',
+      'role:hospital_compliance_admin',
+      'role:hospital_billing_admin',
+    ])
     if (
-      actor.app_role === 'tenant_admin' &&
-      !['writing_clinician', 'viewing_dietician', 'commercial_stakeholder'].includes(body.role)
+      normActor === 'role:hospital_compliance_admin' &&
+      !HOSPITAL_SCOPED_ROLES.has(candidateRole)
     ) {
       sendProblem(res, {
         status: 403,
         code: 'ROLE_PROVISION_DENIED',
-        detail: 'Tenant admins cannot provision platform roles',
+        detail: 'Hospital compliance admin can propose hospital-scoped roles only (DD-1/RB-07)',
       })
       return true
     }
     const targetTenant =
-      actor.app_role === 'super_admin' && body.tenantId ? body.tenantId : actor.tenant_id
-    const member = await store.inviteMember(targetTenant, body)
+      normActor === 'role:platform_operator' && body.tenantId ? body.tenantId : actor.tenant_id
+    const existingSameEmail = (await store.listMembers(targetTenant)).filter(
+      (m) =>
+        String(m.email || '').toLowerCase() === String(body.email).trim().toLowerCase() &&
+        m.status !== 'revoked',
+    )
+    const sodConflict = hasSodConflict(
+      existingSameEmail.map((m) => normalizeRoleSlug(m.role)),
+      candidateRole,
+    )
+    if (sodConflict) {
+      sendProblem(res, {
+        status: 409,
+        code: 'SOD_CONFLICT',
+        detail: `Separation of duties prevents assigning ${sodConflict[0]} alongside ${sodConflict[1]}`,
+      })
+      return true
+    }
+    const member = await store.inviteMember(targetTenant, {
+      ...body,
+      role: candidateRole,
+      proposedBy: actor.user_id,
+    })
     await store.appendCadAudit(targetTenant, {
       actor_id: actor.user_id,
       actor_role: actor.app_role,
@@ -240,7 +322,7 @@ export async function handleCadRoutes({
       mutation_type: 'create',
       resource_type: 'tenant_members',
       resource_id: member.user_id,
-      reason: `Provisioned ${body.role} invitation`,
+      reason: `Proposed W7 staff invitation for ${candidateRole}`,
       purpose: 'admin',
       policy_ver: DEFAULT_POLICY_VER,
       policy_rule: 'allow_invite_staff',
@@ -250,18 +332,158 @@ export async function handleCadRoutes({
     return true
   }
 
+  // W7 Step 2 (DD-2, RB-11): Clinical Lead attests KMPDC licence (replaces admin self-attestation)
+  if (path.startsWith('/v1/staff/') && path.endsWith('/attest-licence') && method === 'POST') {
+    const actor = await enforceActor({
+      resource: 'stage1_policy',
+      action: 'approve',
+      roles: ['role:clinical_lead'],
+      requireMfa: true,
+    })
+    if (!actor) return true
+    const userId = decodeURIComponent(path.slice('/v1/staff/'.length, -'/attest-licence'.length))
+    const body = await readJsonBody(req)
+    const targetTenant = body.tenantId || actor.tenant_id
+    const existing = (await store.listMembers(targetTenant)).find((m) => m.user_id === userId)
+    if (!existing) {
+      sendProblem(res, { status: 404, code: 'MEMBER_NOT_FOUND', detail: 'Staff member not found' })
+      return true
+    }
+    if (existing.user_id === actor.user_id) {
+      sendProblem(res, {
+        status: 403,
+        code: 'SELF_ATTESTATION_FORBIDDEN',
+        detail: 'Clinician cannot self-attest own medical licence (RB-11)',
+      })
+      return true
+    }
+    const kmpdc = String(body.kmpdc_number || existing.licence_number || '').trim()
+    if (!kmpdc) {
+      sendProblem(res, {
+        status: 400,
+        code: 'MISSING_LICENCE_NUMBER',
+        detail: 'Practitioner registration number is required for clinical licence attestation',
+      })
+      return true
+    }
+    const updated = await store.updateMember(targetTenant, userId, {
+      licence_verified: true,
+      licence_number: kmpdc,
+      licence_attested_by: actor.user_id,
+    })
+    await store.appendCadAudit(targetTenant, {
+      actor_id: actor.user_id,
+      actor_role: actor.app_role,
+      session_id: actor.sid,
+      action: 'ATTEST_LICENCE_KMPDC',
+      mutation_type: 'update',
+      resource_type: 'tenant_members',
+      resource_id: userId,
+      reason: `Clinical Lead attested practitioner licence (${kmpdc})`,
+      purpose: 'admin',
+      policy_ver: DEFAULT_POLICY_VER,
+      policy_rule: 'allow_clinical_lead_attest_licence',
+      policy_decision: 'allow',
+    })
+    sendJson(res, 200, { success: true, member: updated })
+    return true
+  }
+
+  // W7 Step 3 (DD-1): Dual-control Platform Operator activates approved invitation
+  if (path.startsWith('/v1/staff/') && path.endsWith('/approve') && method === 'POST') {
+    const actor = await enforceActor({
+      resource: 'org_admin',
+      action: 'update',
+      roles: ['role:platform_operator'],
+      requireMfa: true,
+    })
+    if (!actor) return true
+    const userId = decodeURIComponent(path.slice('/v1/staff/'.length, -'/approve'.length))
+    const body = await readJsonBody(req)
+    const targetTenant = body.tenantId || actor.tenant_id
+    const existing = (await store.listMembers(targetTenant)).find((m) => m.user_id === userId)
+    if (!existing) {
+      sendProblem(res, { status: 404, code: 'MEMBER_NOT_FOUND', detail: 'Staff member not found' })
+      return true
+    }
+    if (existing.proposed_by && existing.proposed_by === actor.user_id) {
+      sendProblem(res, {
+        status: 403,
+        code: 'FOUR_EYES_VIOLATION',
+        detail: 'W7 dual control requires approver to differ from proposer',
+      })
+      return true
+    }
+    if (
+      normalizeRoleSlug(existing.role) === 'role:writing_clinician' &&
+      !existing.licence_verified
+    ) {
+      sendProblem(res, {
+        status: 403,
+        code: 'LICENCE_ATTESTATION_REQUIRED',
+        detail:
+          'Clinical Lead KMPDC licence attestation is required before activating writing_clinician (DD-2)',
+      })
+      return true
+    }
+    const updated = await store.updateMember(targetTenant, userId, {
+      status: 'active',
+      approved_by: actor.user_id,
+    })
+    await store.appendCadAudit(targetTenant, {
+      actor_id: actor.user_id,
+      actor_role: actor.app_role,
+      session_id: actor.sid,
+      action: 'APPROVE_STAFF_W7',
+      mutation_type: 'update',
+      resource_type: 'tenant_members',
+      resource_id: userId,
+      reason: `Dual-control platform operator activated ${existing.role}`,
+      purpose: 'admin',
+      policy_ver: DEFAULT_POLICY_VER,
+      policy_rule: 'allow_w7_operator_approve',
+      policy_decision: 'allow',
+    })
+    sendJson(res, 200, { success: true, member: updated })
+    return true
+  }
+
   if (path.startsWith('/v1/staff/') && method === 'PATCH') {
     const actor = await enforceActor({
       resource: 'org_admin',
       action: 'update',
-      roles: ['super_admin', 'tenant_admin'],
+      roles: ['role:platform_operator', 'role:hospital_compliance_admin'],
       requireMfa: true,
     })
     if (!actor) return true
     const userId = decodeURIComponent(path.slice('/v1/staff/'.length))
     const body = await readJsonBody(req)
+    const normActor = normalizeRoleSlug(actor.app_role)
+    if (typeof body.licence_verified === 'boolean' && normActor !== 'role:clinical_lead') {
+      await recordPolicyAudit(store, actor.tenant_id, {
+        actor_id: actor.user_id,
+        actor_role: actor.app_role,
+        session_id: actor.sid,
+        action: 'DENY:licence_self_attestation',
+        mutation_type: 'update',
+        resource_type: 'tenant_members',
+        resource_id: userId,
+        reason: 'Only role:clinical_lead may attest medical licences via W7',
+        purpose: 'admin',
+        policy_ver: DEFAULT_POLICY_VER,
+        policy_rule: 'deny_admin_licence_attestation_rb11',
+        policy_decision: 'deny',
+      })
+      sendProblem(res, {
+        status: 403,
+        code: 'LICENCE_ATTESTATION_CLINICAL_LEAD_ONLY',
+        detail:
+          'Licence verification must be attested by Clinical Lead via /attest-licence (RB-11)',
+      })
+      return true
+    }
     const targetTenant =
-      actor.app_role === 'super_admin' && body.tenantId ? body.tenantId : actor.tenant_id
+      normActor === 'role:platform_operator' && body.tenantId ? body.tenantId : actor.tenant_id
     const updated = await store.updateMember(targetTenant, userId, body)
     if (!updated) {
       sendProblem(res, { status: 404, code: 'MEMBER_NOT_FOUND', detail: 'Staff member not found' })
@@ -291,18 +513,16 @@ export async function handleCadRoutes({
       resource: 'clinical_profile',
       action: 'read',
       roles: [
-        'writing_clinician',
-        'viewing_dietician',
-        'patient',
         'role:writing_clinician',
         'role:clinical_staff_dietitian',
+        'role:clinical_lead',
         'role:patient',
       ],
       failClosedOnAuditErr: true,
     })
     if (!actor) return true
     const allTargets = await store.listTargets(actor.tenant_id)
-    if (actor.app_role === 'patient' || actor.app_role === 'role:patient') {
+    if (normalizeRoleSlug(actor.app_role) === 'role:patient') {
       sendJson(
         res,
         200,
@@ -318,7 +538,7 @@ export async function handleCadRoutes({
     const actor = await enforceActor({
       resource: 'clinical_profile',
       action: 'create',
-      roles: ['writing_clinician'],
+      roles: ['role:writing_clinician'],
       requireMfa: true,
       requireLicence: true,
     })
@@ -365,7 +585,7 @@ export async function handleCadRoutes({
     const actor = await enforceActor({
       resource: 'clinical_profile',
       action: 'approve',
-      roles: ['writing_clinician'],
+      roles: ['role:writing_clinician'],
       requireMfa: true,
       requireLicence: true,
     })
@@ -417,12 +637,17 @@ export async function handleCadRoutes({
     return true
   }
 
-  // --- Health Modes ---
+  // --- Health Modes (RB-05: admins cannot modify Stage 1 health modes) ---
   if (path === '/v1/health-modes' && method === 'GET') {
     const actor = await enforceActor({
       resource: 'stage1_policy',
       action: 'read',
-      roles: ['writing_clinician', 'viewing_dietician', 'tenant_admin'],
+      roles: [
+        'role:writing_clinician',
+        'role:clinical_staff_dietitian',
+        'role:clinical_lead',
+        'role:lead_data_scientist',
+      ],
     })
     if (!actor) return true
     sendJson(res, 200, await store.listHealthModes(actor.tenant_id))
@@ -436,8 +661,9 @@ export async function handleCadRoutes({
     const actor = await enforceActor({
       resource: 'stage1_policy',
       action: 'propose',
-      roles: ['writing_clinician', 'tenant_admin'],
+      roles: ['role:writing_clinician', 'role:clinical_lead'],
       requireMfa: true,
+      requireLicence: true,
     })
     if (!actor) return true
     const body = await readJsonBody(req)
@@ -468,7 +694,11 @@ export async function handleCadRoutes({
     const actor = await enforceActor({
       resource: 'consent_registry',
       action: 'read',
-      roles: ['writing_clinician', 'viewing_dietician', 'tenant_admin', 'compliance_auditor'],
+      roles: [
+        'role:writing_clinician',
+        'role:clinical_staff_dietitian',
+        'role:hospital_compliance_admin',
+      ],
     })
     if (!actor) return true
     sendJson(res, 200, {
@@ -482,7 +712,7 @@ export async function handleCadRoutes({
     const actor = await enforceActor({
       resource: 'consent_registry',
       action: 'create',
-      roles: ['writing_clinician'],
+      roles: ['role:writing_clinician'],
       requireMfa: true,
       requireLicence: true,
     })
@@ -515,7 +745,7 @@ export async function handleCadRoutes({
     const actor = await enforceActor({
       resource: 'consent_registry',
       action: 'revoke',
-      roles: ['writing_clinician', 'tenant_admin', 'patient'],
+      roles: ['role:writing_clinician', 'role:hospital_compliance_admin', 'role:patient'],
       requireMfa: true,
     })
     if (!actor) return true
@@ -550,7 +780,7 @@ export async function handleCadRoutes({
     const actor = await enforceActor({
       resource: 'identity_vault',
       action: 'delete',
-      roles: ['writing_clinician', 'tenant_admin'],
+      roles: ['role:writing_clinician'],
       requireMfa: true,
     })
     if (!actor) return true
@@ -587,25 +817,38 @@ export async function handleCadRoutes({
     const actor = await enforceActor({
       resource: 'audit_log',
       action: 'read',
-      roles: ['super_admin', 'compliance_auditor', 'tenant_admin', 'writing_clinician'],
+      roles: [
+        'role:platform_operator',
+        'role:security_privacy_lead',
+        'role:general_counsel',
+        'role:hospital_compliance_admin',
+        'role:writing_clinician',
+        'role:clinical_lead',
+        'role:cto',
+      ],
     })
     if (!actor) return true
     const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit') || 100)))
     const reqTenant = url.searchParams.get('tenantId')
-    const effectiveTenant =
-      actor.app_role === 'super_admin' || actor.app_role === 'compliance_auditor'
-        ? reqTenant || actor.tenant_id
-        : actor.tenant_id
+    const normActor = normalizeRoleSlug(actor.app_role)
+    const effectiveTenant = [
+      'role:platform_operator',
+      'role:security_privacy_lead',
+      'role:general_counsel',
+      'role:cto',
+    ].includes(normActor)
+      ? reqTenant || actor.tenant_id
+      : actor.tenant_id
     sendJson(res, 200, await store.listCadAudit(effectiveTenant, limit))
     return true
   }
 
-  // --- Billing & Overview & Role Insights ---
+  // --- Billing & Overview & Role Insights (DD-7 Billing Split) ---
   if (path === '/v1/billing/subscription' && method === 'GET') {
     const actor = await enforceActor({
       resource: 'billing_account',
       action: 'read',
-      roles: ['super_admin', 'tenant_admin', 'compliance_auditor'],
+      roles: ['role:hospital_billing_admin', 'role:hospital_compliance_admin'],
     })
     if (!actor) return true
     sendJson(res, 200, await store.getBillingSummary(actor.tenant_id))
@@ -616,7 +859,7 @@ export async function handleCadRoutes({
     const actor = await enforceActor({
       resource: 'billing_account',
       action: 'update',
-      roles: ['super_admin', 'tenant_admin'],
+      roles: ['role:hospital_billing_admin'],
       requireMfa: true,
     })
     if (!actor) return true
@@ -659,7 +902,13 @@ export async function handleCadRoutes({
     const actor = await enforceActor({
       resource: 'retail_report',
       action: 'read',
-      roles: ['commercial_stakeholder', 'tenant_admin', 'super_admin'],
+      roles: [
+        'role:retailer_enclave_consumer',
+        'role:insurer_enclave_consumer',
+        'role:lead_data_scientist',
+        'role:security_privacy_lead',
+        'role:independent_evaluator',
+      ],
     })
     if (!actor) return true
     const raw = await store.getCommercialAggregates(actor.tenant_id)
@@ -680,7 +929,7 @@ export async function handleCadRoutes({
     const actor = await enforceActor({
       resource: 'telemetry_event',
       action: 'read',
-      roles: ['viewing_dietician', 'writing_clinician'],
+      roles: ['role:clinical_staff_dietitian', 'role:writing_clinician'],
     })
     if (!actor) return true
     sendJson(res, 200, { cohortTrend: await store.getDieticianInsights(actor.tenant_id) })

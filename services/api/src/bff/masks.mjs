@@ -2,11 +2,13 @@
 // Field Masking Engine (Blueprint §3.5, §4.1; Invariants T13, T26)
 // Default deny: any property not explicitly listed in the role allowlist is dropped.
 
+import { LEGACY_1TO1_ROLE_MAP } from './rbac-generated.mjs'
+
 export const K_RETAILER_OUTPUT = 20
 
 export const RESOURCE_FIELD_ALLOWLIST = {
   patient_directory: {
-    writing_clinician: [
+    'role:writing_clinician': [
       'id',
       'patient_ref',
       'display_name',
@@ -16,7 +18,7 @@ export const RESOURCE_FIELD_ALLOWLIST = {
       'care_team',
       'consent_status',
     ],
-    viewing_dietician: [
+    'role:clinical_staff_dietitian': [
       'id',
       'patient_ref',
       'display_name',
@@ -26,15 +28,18 @@ export const RESOURCE_FIELD_ALLOWLIST = {
       'care_team',
       'consent_status',
     ],
-    tenant_admin: [],
-    patient: [],
-    compliance_auditor: [],
-    super_admin: [], // Delta D-4: super_admin has zero clinical visibility
-    commercial_stakeholder: [],
+    'role:clinical_lead': ['id', 'patient_ref', 'display_name', 'active_targets', 'consent_status'],
+    'role:hospital_compliance_admin': [],
+    'role:hospital_billing_admin': [],
+    'role:patient': [],
+    'role:platform_operator': [],
+    'role:security_privacy_lead': [],
+    'role:retailer_enclave_consumer': [],
+    'role:insurer_enclave_consumer': [],
   },
 
   clinical_records: {
-    writing_clinician: [
+    'role:writing_clinician': [
       'id',
       'patient_ref',
       'clinician_id',
@@ -44,16 +49,25 @@ export const RESOURCE_FIELD_ALLOWLIST = {
       'created_at',
       'updated_at',
     ],
-    viewing_dietician: ['id', 'patient_ref', 'clinician_id', 'targets', 'advice', 'created_at'],
-    patient: ['id', 'patient_ref', 'advice', 'targets', 'created_at'],
-    tenant_admin: [],
-    compliance_auditor: [],
-    super_admin: [],
-    commercial_stakeholder: [],
+    'role:clinical_staff_dietitian': [
+      'id',
+      'patient_ref',
+      'clinician_id',
+      'targets',
+      'advice',
+      'created_at',
+    ],
+    'role:patient': ['id', 'patient_ref', 'advice', 'targets', 'created_at'],
+    'role:hospital_compliance_admin': [],
+    'role:hospital_billing_admin': [],
+    'role:platform_operator': [],
+    'role:security_privacy_lead': [],
+    'role:retailer_enclave_consumer': [],
+    'role:insurer_enclave_consumer': [],
   },
 
   commercial_aggregates: {
-    commercial_stakeholder: [
+    'role:retailer_enclave_consumer': [
       'period',
       'retailer',
       'total_orders',
@@ -61,7 +75,13 @@ export const RESOURCE_FIELD_ALLOWLIST = {
       'unscored_share',
       'k_anonymized',
     ],
-    tenant_admin: [
+    'role:insurer_enclave_consumer': [
+      'period',
+      'total_orders',
+      'aggregate_grade_distribution',
+      'k_anonymized',
+    ],
+    'role:lead_data_scientist': [
       'period',
       'retailer',
       'total_orders',
@@ -69,18 +89,13 @@ export const RESOURCE_FIELD_ALLOWLIST = {
       'unscored_share',
       'k_anonymized',
     ],
-    super_admin: [
-      'period',
-      'retailer',
-      'total_orders',
-      'aggregate_grade_distribution',
-      'unscored_share',
-      'k_anonymized',
-    ],
-    compliance_auditor: ['period', 'retailer', 'total_orders', 'k_anonymized'],
-    writing_clinician: [],
-    viewing_dietician: [],
-    patient: [],
+    'role:security_privacy_lead': ['period', 'retailer', 'total_orders', 'k_anonymized'],
+    'role:independent_evaluator': ['period', 'retailer', 'total_orders', 'k_anonymized'],
+    'role:writing_clinician': [],
+    'role:clinical_staff_dietitian': [],
+    'role:hospital_compliance_admin': [],
+    'role:hospital_billing_admin': [],
+    'role:patient': [],
   },
 }
 
@@ -94,7 +109,10 @@ export function maskObject(resourceType, role, data) {
     return data.map((item) => maskObject(resourceType, role, item)).filter(Boolean)
   }
 
-  const allowlist = RESOURCE_FIELD_ALLOWLIST[resourceType]?.[role]
+  const effectiveRole = Object.prototype.hasOwnProperty.call(LEGACY_1TO1_ROLE_MAP, role)
+    ? LEGACY_1TO1_ROLE_MAP[role]
+    : role
+  const allowlist = RESOURCE_FIELD_ALLOWLIST[resourceType]?.[effectiveRole]
   if (!allowlist || allowlist.length === 0) {
     return null
   }

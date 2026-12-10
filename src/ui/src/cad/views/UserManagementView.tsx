@@ -15,20 +15,23 @@ import { Input } from '../../app/components/ui/Input'
 import { Select } from '../../app/components/ui/Select'
 import { cadApi } from '../api/cad-api'
 
-const PROVISIONABLE_ROLES: Record<CadRole, CadRole[]> = {
-  super_admin: [
-    'tenant_admin',
-    'writing_clinician',
-    'viewing_dietician',
-    'compliance_auditor',
-    'commercial_stakeholder',
+const PROVISIONABLE_ROLES: Partial<Record<CadRole, CadRole[]>> = {
+  'role:platform_operator': [
+    'role:hospital_compliance_admin',
+    'role:hospital_billing_admin',
+    'role:writing_clinician',
+    'role:clinical_staff_dietitian',
+    'role:retailer_enclave_consumer',
+    'role:insurer_enclave_consumer',
+    'role:cpg_brand_sponsor',
+    'role:independent_evaluator',
   ],
-  tenant_admin: ['writing_clinician', 'viewing_dietician', 'commercial_stakeholder'],
-  writing_clinician: [],
-  viewing_dietician: [],
-  compliance_auditor: [],
-  commercial_stakeholder: [],
-  patient: [],
+  'role:hospital_compliance_admin': [
+    'role:writing_clinician',
+    'role:clinical_staff_dietitian',
+    'role:hospital_billing_admin',
+    'role:hospital_compliance_admin',
+  ],
 }
 
 export const UserManagementView: React.FC = () => {
@@ -40,7 +43,7 @@ export const UserManagementView: React.FC = () => {
   const dialogRef = useRef<HTMLDialogElement>(null)
 
   const [newEmail, setNewEmail] = useState<string>('')
-  const [newRole, setNewRole] = useState<CadRole>('writing_clinician')
+  const [newRole, setNewRole] = useState<CadRole>('role:writing_clinician')
   const [newLicence, setNewLicence] = useState<string>('')
   const [partnerOrg, setPartnerOrg] = useState<string>('')
   const [regulatorBody, setRegulatorBody] = useState<'DHA' | 'ODPC'>('DHA')
@@ -56,18 +59,20 @@ export const UserManagementView: React.FC = () => {
   const [copiedPwd, setCopiedPwd] = useState<boolean>(false)
 
   const permittedProvisionRoles = claims.role ? PROVISIONABLE_ROLES[claims.role] || [] : []
-  const isPlatformAuditor = claims.role === 'super_admin' && newRole === 'compliance_auditor'
+  const isPlatformOperator = claims.role === 'role:platform_operator'
+  const isClinicalLead = claims.role === 'role:clinical_lead'
+  const isPlatformAuditor = isPlatformOperator && newRole === 'role:security_privacy_lead'
   const tenantChoices = availableTenants.filter(
     (tenant) => tenant.id !== '00000000-0000-0000-0000-000000000000',
   )
-  const selectedTenantId = claims.role === 'super_admin' ? targetTenantId : claims.tenantId
+  const selectedTenantId = isPlatformOperator || isClinicalLead ? targetTenantId : claims.tenantId
 
   useEffect(() => {
     loadMembers()
   }, [claims.tenantId])
 
   useEffect(() => {
-    if (claims.role !== 'super_admin') return
+    if (!isPlatformOperator && !isClinicalLead) return
     const preferredTenant = tenantChoices.some((tenant) => tenant.id === claims.tenantId)
       ? claims.tenantId
       : tenantChoices[0]?.id || ''
@@ -102,16 +107,28 @@ export const UserManagementView: React.FC = () => {
     }
   }
 
-  const toggleVerifyLicence = async (memberUserId: string, currentStatus: boolean) => {
+  const attestLicence = async (memberUserId: string, licenceNumber?: string) => {
     setErrorMsg(null)
     try {
-      const res = await cadApi.updateStaffMember(memberUserId, {
-        licence_verified: !currentStatus,
+      const res = await cadApi.attestStaffLicence(memberUserId, {
+        kmpdc_number: licenceNumber || 'REG-KMPDC-VERIFIED',
         tenantId: selectedTenantId || claims.tenantId,
       })
       setMembers((prev) => prev.map((m) => (m.user_id === memberUserId ? res.member : m)))
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Failed to update clinician licence verification state.')
+      setErrorMsg(err?.message || 'Clinical Lead licence attestation failed.')
+    }
+  }
+
+  const approveMemberW7 = async (memberUserId: string) => {
+    setErrorMsg(null)
+    try {
+      const res = await cadApi.approveStaffInvitation(memberUserId, {
+        tenantId: selectedTenantId || claims.tenantId,
+      })
+      setMembers((prev) => prev.map((m) => (m.user_id === memberUserId ? res.member : m)))
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Dual-control operator activation failed.')
     }
   }
 
@@ -179,13 +196,15 @@ export const UserManagementView: React.FC = () => {
       setPartnerOrg('')
       setMandateRef('')
       setTargetTenantId(
-        claims.role === 'super_admin' ? tenantChoices[0]?.id || '' : claims.tenantId,
+        isPlatformOperator ? tenantChoices[0]?.id || '' : claims.tenantId,
       )
     }
   }
 
   const canManage = (memberRole: CadRole) =>
-    claims.role === 'super_admin' || (claims.role === 'tenant_admin' && memberRole !== 'super_admin')
+    isPlatformOperator ||
+    isClinicalLead ||
+    (claims.role === 'role:hospital_compliance_admin' && memberRole !== 'role:platform_operator')
 
   return (
     <div className="space-y-6">
@@ -317,7 +336,7 @@ export const UserManagementView: React.FC = () => {
             header: 'Licence Status',
             accessor: (m) => m.licence_verified,
             cell: (verified, m) =>
-              m.role === 'writing_clinician' || m.role === 'viewing_dietician' ? (
+              m.role === 'role:writing_clinician' || m.role === 'role:clinical_staff_dietitian' ? (
                 verified ? (
                   <Badge variant="success">Verified</Badge>
                 ) : (
@@ -350,17 +369,28 @@ export const UserManagementView: React.FC = () => {
             accessor: (m) => m.user_id,
             cell: (_id, m) => {
               if (!canManage(m.role)) return null
-              const isClinician = m.role === 'writing_clinician' || m.role === 'viewing_dietician'
+              const isClinician =
+                m.role === 'role:writing_clinician' || m.role === 'role:clinical_staff_dietitian'
 
               return (
                 <div className="flex items-center gap-2 justify-end">
-                  {isClinician && (
+                  {isClinician && isClinicalLead && !m.licence_verified && (
                     <Button
                       size="sm"
                       variant="secondary"
-                      onClick={() => toggleVerifyLicence(m.user_id, m.licence_verified)}
+                      onClick={() => attestLicence(m.user_id, m.licence_number)}
                     >
-                      {m.licence_verified ? 'Unverify' : 'Verify Licence'}
+                      Attest KMPDC Licence
+                    </Button>
+                  )}
+
+                  {isPlatformOperator && m.status === 'invited' && (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => approveMemberW7(m.user_id)}
+                    >
+                      Approve W7 Activation
                     </Button>
                   )}
 
@@ -368,25 +398,14 @@ export const UserManagementView: React.FC = () => {
                     <Button
                       size="sm"
                       variant="destructive"
-                      onClick={() =>
-                        handleStatusChange(
-                          m.user_id,
-                          m.role,
-                          claims.role === 'tenant_admin' && m.role === 'commercial_stakeholder'
-                            ? 'suspended'
-                            : 'deactivated',
-                        )
-                      }
+                      onClick={() => handleStatusChange(m.user_id, m.role, 'deactivated')}
                     >
                       <UserX size={14} />
-                      <span>
-                        {claims.role === 'tenant_admin' && m.role === 'commercial_stakeholder'
-                          ? 'Suspend'
-                          : 'Deactivate'}
-                      </span>
+                      <span>Deactivate</span>
                     </Button>
                   ) : (
-                    !(claims.role === 'tenant_admin' && m.role === 'commercial_stakeholder') && (
+                    isPlatformOperator &&
+                    m.status !== 'invited' && (
                       <Button
                         size="sm"
                         variant="secondary"
@@ -455,24 +474,30 @@ export const UserManagementView: React.FC = () => {
             value={newRole}
             onChange={(e) => setNewRole(e.currentTarget.value as CadRole)}
           >
-            {permittedProvisionRoles.includes('writing_clinician') && (
-              <option value="writing_clinician">Writing Clinician (Prescribe Targets)</option>
+            {permittedProvisionRoles.includes('role:writing_clinician') && (
+              <option value="role:writing_clinician">Writing Clinician (Prescribe Targets)</option>
             )}
-            {permittedProvisionRoles.includes('viewing_dietician') && (
-              <option value="viewing_dietician">Viewing Dietician (Read & Consult)</option>
+            {permittedProvisionRoles.includes('role:clinical_staff_dietitian') && (
+              <option value="role:clinical_staff_dietitian">Clinical Dietitian (Care & Proposals)</option>
             )}
-            {permittedProvisionRoles.includes('compliance_auditor') && (
-              <option value="compliance_auditor">Compliance Auditor (Read-only)</option>
+            {permittedProvisionRoles.includes('role:hospital_compliance_admin') && (
+              <option value="role:hospital_compliance_admin">Hospital Compliance Admin (Governance & W7)</option>
             )}
-            {permittedProvisionRoles.includes('commercial_stakeholder') && (
-              <option value="commercial_stakeholder">Commercial Stakeholder</option>
+            {permittedProvisionRoles.includes('role:hospital_billing_admin') && (
+              <option value="role:hospital_billing_admin">Hospital Billing Admin (Invoices & STK)</option>
             )}
-            {permittedProvisionRoles.includes('tenant_admin') && (
-              <option value="tenant_admin">Tenant Administrator</option>
+            {permittedProvisionRoles.includes('role:retailer_enclave_consumer') && (
+              <option value="role:retailer_enclave_consumer">Retailer Enclave Consumer</option>
+            )}
+            {permittedProvisionRoles.includes('role:insurer_enclave_consumer') && (
+              <option value="role:insurer_enclave_consumer">Insurer Enclave Consumer</option>
+            )}
+            {permittedProvisionRoles.includes('role:cpg_brand_sponsor') && (
+              <option value="role:cpg_brand_sponsor">CPG Brand Sponsor</option>
             )}
           </Select>
 
-          {claims.role === 'super_admin' && !isPlatformAuditor && (
+          {isPlatformOperator && !isPlatformAuditor && (
             <Select
               label="Tenant"
               required
@@ -490,7 +515,7 @@ export const UserManagementView: React.FC = () => {
             </Select>
           )}
 
-          {(newRole === 'writing_clinician' || newRole === 'viewing_dietician') && (
+          {(newRole === 'role:writing_clinician' || newRole === 'role:clinical_staff_dietitian') && (
             <Input
               label="Medical or dietetic licence number"
               type="text"
@@ -500,7 +525,9 @@ export const UserManagementView: React.FC = () => {
             />
           )}
 
-          {newRole === 'commercial_stakeholder' && (
+          {(newRole === 'role:retailer_enclave_consumer' ||
+            newRole === 'role:insurer_enclave_consumer' ||
+            newRole === 'role:cpg_brand_sponsor') && (
             <Input
               label="Commercial partner legal entity"
               type="text"

@@ -5,13 +5,24 @@ import { ThemeToggle } from '../../app/components/ui/ThemeToggle'
 import type { CadRole } from '../types'
 
 const ROLE_LABELS: Record<CadRole, string> = {
-  super_admin: 'Platform super administrator',
-  compliance_auditor: 'Compliance auditor',
-  tenant_admin: 'Tenant administrator',
-  writing_clinician: 'Writing clinician',
-  viewing_dietician: 'Viewing dietician',
-  commercial_stakeholder: 'Commercial stakeholder',
-  patient: 'Patient',
+  'role:patient': 'Patient',
+  'role:writing_clinician': 'Writing clinician',
+  'role:clinical_staff_dietitian': 'Clinical dietitian',
+  'role:hospital_compliance_admin': 'Hospital compliance admin',
+  'role:hospital_billing_admin': 'Hospital billing admin',
+  'role:insurer_enclave_consumer': 'Insurer enclave consumer',
+  'role:retailer_enclave_consumer': 'Retailer enclave consumer',
+  'role:cpg_brand_sponsor': 'CPG brand sponsor',
+  'role:independent_evaluator': 'Independent evaluator',
+  'role:safety_ethics_board_member': 'Safety & ethics board',
+  'role:cto': 'CTO',
+  'role:lead_data_scientist': 'Lead data scientist',
+  'role:clinical_lead': 'Clinical lead',
+  'role:catalogue_reviewer': 'Catalogue reviewer',
+  'role:security_privacy_lead': 'Security & privacy lead',
+  'role:platform_operator': 'Platform operator',
+  'role:key_custodian': 'Key custodian',
+  'role:general_counsel': 'General counsel',
 }
 
 export function Navigation({
@@ -63,7 +74,7 @@ export function Navigation({
               className="shrink-0 text-muted-foreground"
               aria-hidden="true"
             />
-            {claims.role === 'super_admin' ? (
+            {claims.role === 'role:platform_operator' || claims.role === 'role:cto' ? (
               <div className="w-56">
                 <Combobox
                   options={tenantOptions}
