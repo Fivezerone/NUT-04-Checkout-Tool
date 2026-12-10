@@ -282,9 +282,9 @@ describe('WP-05: Server Trust Boundary Fixes', () => {
     it('maps consent purposes to C1-C4 statutory categories', () => {
       expect(PURPOSE_CATEGORY_MAP.clinician_link).toBe('C1')
       expect(PURPOSE_CATEGORY_MAP.purchase_timeline).toBe('C2')
-      expect(PURPOSE_CATEGORY_MAP.diary).toBe('C3')
+      expect(PURPOSE_CATEGORY_MAP.payer_sharing).toBe('C3')
+      expect(PURPOSE_CATEGORY_MAP.aggregate_improvement).toBe('C4')
       expect(PURPOSE_CATEGORY_MAP.de_identified_aggregates).toBe('C4')
-      expect(PURPOSE_CATEGORY_MAP.payer_analytics).toBe('C4')
     })
 
     it('evaluatePatientVisibility requires exact purpose match (clinician_link does not satisfy purchase_timeline)', () => {

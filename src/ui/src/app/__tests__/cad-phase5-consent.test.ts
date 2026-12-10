@@ -42,13 +42,13 @@ describe('CAD Phase 5: Clinical Views, Consent & Pilot (T13, T26, T27)', () => {
     })
 
     it('denies access when purpose does not match', () => {
-      const diaryOnlyConsent: ConsentRecord = {
+      const payerOnlyConsent: ConsentRecord = {
         ...activeConsent,
-        purpose: 'diary',
+        purpose: 'payer_sharing',
       }
-      const access = evaluatePatientVisibility(diaryOnlyConsent, 'purchase_timeline')
+      const access = evaluatePatientVisibility(payerOnlyConsent, 'purchase_timeline')
       expect(access.allowed).toBe(false)
-      expect(access.reason).toContain("Consent granted for 'diary'")
+      expect(access.reason).toContain("Consent granted for 'payer_sharing'")
     })
   })
 

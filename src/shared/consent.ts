@@ -3,11 +3,11 @@
 // Reference: Blueprint §3.4, §4.5, §5.4; Findings X-08; Invariants T13, T26, T27
 
 export const CONSENT_PURPOSES = [
-  'clinician_link', // C1: Clinician care link
-  'purchase_timeline', // C2: Purchase timeline & cart data
-  'diary', // C3: Nutritional diary & targets
-  'de_identified_aggregates', // C4: Payer & commercial de-identified analytics
-  'payer_analytics', // C4: Direct payer sharing
+  'clinician_link', // C1: Clinician care link & clinical programme
+  'purchase_timeline', // C2: Purchase timeline & cart telemetry
+  'payer_sharing', // C3: Per-insurer payer sharing (explicit recipient, max 12 months)
+  'aggregate_improvement', // C4: De-identified aggregate analytics & improvement (k >= 20)
+  'de_identified_aggregates', // C4 alias during migration
 ] as const
 
 export type ConsentPurpose = (typeof CONSENT_PURPOSES)[number]
@@ -15,9 +15,9 @@ export type ConsentPurpose = (typeof CONSENT_PURPOSES)[number]
 export const PURPOSE_CATEGORY_MAP: Record<ConsentPurpose, 'C1' | 'C2' | 'C3' | 'C4'> = {
   clinician_link: 'C1',
   purchase_timeline: 'C2',
-  diary: 'C3',
+  payer_sharing: 'C3',
+  aggregate_improvement: 'C4',
   de_identified_aggregates: 'C4',
-  payer_analytics: 'C4',
 }
 
 export interface ConsentRecord {

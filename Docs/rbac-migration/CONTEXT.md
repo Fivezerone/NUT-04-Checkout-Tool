@@ -19,9 +19,9 @@
 
 ## Next Three Actions
 
-1. **Wave 1 `T-1.3` (RB-03, RB-17, DD-11):** Fix consent taxonomy (`payer_sharing='C3'`, `aggregate_improvement='C4'`), purpose-aware JTI revocation (I5), `src/extension/background.js` C2 revoke handling, zero 30s C2 cache bypass, and Architecture §5.4 alignment.
-2. **Wave 1 `T-1.4` (RB-04):** Action-aware `pdp.mjs` (`resource:action`), licensed `writing_clinician` decision on `profile/compile`, and fail-closed prod guard.
-3. **Wave 1 `T-1.5` (RB-06, RB-12, RB-18):** Fail-closed OIDC/CAD role resolution, delete `/v1/auth/session` dev mint, scope `/v1/targets` & `/v1/patients`, authenticate `/v1/consent/*` & `/v1/canary/*`.
+1. **Wave 1 `T-1.4` (RB-04):** Action-aware `pdp.mjs` (`resource:action`), licensed `writing_clinician` decision on `profile/compile`, and fail-closed prod guard.
+2. **Wave 1 `T-1.5` (RB-06, RB-12, RB-18):** Fail-closed OIDC/CAD role resolution, delete `/v1/auth/session` dev mint, scope `/v1/targets` & `/v1/patients`, authenticate `/v1/consent/*` & `/v1/canary/*`.
+3. **Wave 2 `T-2.1` (RB-10, RB-15):** Audit hash versioning (`v1`/`v2`), fail-closed T0 read audit, unified `SELF_COSIGN_FORBIDDEN`.
 
 ---
 

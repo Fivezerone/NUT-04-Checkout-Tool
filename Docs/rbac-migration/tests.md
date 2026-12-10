@@ -49,4 +49,5 @@
 | `src/ui/src/app/__tests__/cad-blueprint-phase4.test.ts` | Tests legacy 7x12 matrix & `shared/authz.ts` (`super_admin` tenants/targets, `tenant_admin` patient_directory/health_modes) | `RB-05`, `RB-08` | Wave 3 / Wave 5 |
 | `src/ui/src/app/__tests__/wp05-server-trust.test.ts` | Imports `shared/authz.ts`, `shared/rbac.ts`, legacy `app_role` slugs | `RB-05`, `RB-12` | Wave 3 / Wave 5 |
 | `src/ui/src/app/__tests__/claims-contract.test.ts` | Tests `ver: 1`, `auditor_scope: 'platform'`, legacy 7 `app_role` slugs | `RB-05`, `RB-08`, `RB-12` | Wave 3 |
+| `src/ui/src/app/__tests__/cad-phase5-consent.test.ts`, `src/ui/src/app/__tests__/wp05-server-trust.test.ts` | Updated retired `'diary'` -> `'payer_sharing'` (`C3`) and `'payer_analytics'` -> `'aggregate_improvement'` (`C4`) assertions per Blueprint statutory consent taxonomy | `RB-03` | Wave 1 (`T-1.3`) |
 | `src/ui/src/app/__tests__/p0-foundation.test.ts`, `wp09-cad-interim.test.ts`, `wp14-*.test.ts` | Any assertions expecting `SELF_COSIGN_PROHIBITED`, unauthenticated `/bff/edge/profile-token`, or `diary -> C3` | `RB-01`, `RB-03`, `RB-15` | Wave 1 / Wave 2 |

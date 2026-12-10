@@ -51,7 +51,12 @@ export interface PatientLinkRecord {
 export interface ConsentRecord {
   id: string
   patientRef: string
-  purpose: 'clinician_link' | 'purchase_timeline' | 'diary' | 'de_identified_aggregates'
+  purpose:
+    | 'clinician_link'
+    | 'purchase_timeline'
+    | 'payer_sharing'
+    | 'aggregate_improvement'
+    | 'de_identified_aggregates'
   status: 'active' | 'revoked' | 'pending'
   grantedAt?: string
   revokedAt?: string

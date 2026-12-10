@@ -725,13 +725,22 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       })();
       return true;
     }
-    if (message.action === "C2_REVOKED" || message.type === "token_revoked") {
+    if (
+      message.action === "C2_REVOKED" ||
+      message.action === "C1_REVOKED" ||
+      message.type === "token_revoked"
+    ) {
       (async () => {
         try {
           await ensureStorageReady();
+          const isC1Revoke =
+            message.action === "C1_REVOKED" ||
+            (message.type === "token_revoked" && message.purpose !== "C2");
           await NutriScoreDB.purgeTelemetryQueue?.();
-          await self.NutriSecureTokenStore?.wipeTokenAndKeys?.();
           await chrome.storage.local.set({ telemetry_consent_c2_active: false });
+          if (isC1Revoke) {
+            await self.NutriSecureTokenStore?.wipeTokenAndKeys?.();
+          }
         } catch (err) {
           console.error("Revocation purge failed:", err);
         }

@@ -509,7 +509,7 @@ export class TelemetryStore {
     for (const ev of this.bronze) {
       const consent = this.consentRegister.get(ev.consent_ref)
       if (!consent || consent.revoked_at) continue
-      if (consent.purpose !== 'C2' && consent.purpose !== 'C3') continue
+      if (consent.purpose !== 'C2') continue
       if (consent.tenant_id && consent.tenant_id !== tenantId) continue
       const ts = (ev.occurred_at || ev.received_at || '').slice(0, 10)
       if (!ts) continue

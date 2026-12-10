@@ -34,9 +34,9 @@ const BILINGUAL_NOTICES = {
     title: 'NutriScore Privacy & Purpose Controls',
     purposes: {
       C1: 'Clinical Nutrition Guidance: Allows NutriScore to score groceries on your device using numerical thresholds without sharing medical diagnoses with shops.',
-      C2: 'Purchase Telemetry: Shares de-identified nutrition scores and swap actions with your care team (revoking deletes queued device events).',
-      C3: 'Food Diary & Manual Logging: Stores optional self-entered meal logs for clinical review.',
-      C4: 'Population Health & De-Identified Research: Includes your masked weekly averages in k>=20 anonymous cohort reports.',
+      C2: 'Purchase Telemetry: Shares de-identified nutrition scores and swap actions with your care team (revoking deletes queued device events while keeping clinical grades active).',
+      C3: 'Payer Data Sharing: Shares outcomes only with your explicitly named insurer for up to 12 months (off by default).',
+      C4: 'Aggregate Analytics & Improvement: Includes masked metrics in k>=20 anonymous cohort reports.',
     },
   },
   sw: {
@@ -44,9 +44,9 @@ const BILINGUAL_NOTICES = {
     title: 'Udhibiti wa Faragha na Ridhaa wa NutriScore',
     purposes: {
       C1: 'Mwongozo wa Lishe ya Kliniki: Huruhusu NutriScore kukadiria vyakula kwenye kifaa chako kwa kutumia viwango vya nambari bila kutuma uchunguzi wa ugonjwa madukani.',
-      C2: 'Telemetri ya Manunuzi: Hushiriki alama zisizokutambulisha na timu yako ya matibabu (ukibatilisha, foleni ya kifaa hufutwa mara moja).',
-      C3: 'Shajara ya Chakula: Huhifadhi kumbukumbu za milo unazoingiza kwa hiari.',
-      C4: 'Utafiti wa Afya ya Jamii Usiokutambulisha: Hujumuisha wastani wako uliofichwa katika ripoti za makundi ya watu k>=20.',
+      C2: 'Telemetri ya Manunuzi: Hushiriki alama zisizokutambulisha na timu yako ya matibabu (ukibatilisha, foleni ya kifaa hufutwa mara moja bila kusitisha alama za C1).',
+      C3: 'Kushiriki Data na Bima: Hushiriki taarifa na bima uliyoitaja pekee kwa muda usiozidi miezi 12.',
+      C4: 'Uchambuzi wa Jumla Usiokutambulisha: Hujumuisha wastani wako uliofichwa katika ripoti za makundi ya watu k>=20.',
     },
   },
 }
@@ -725,8 +725,23 @@ export async function handleBffRoutes({
       return true
     }
     const revoked = await consentService.revokeConsent(body.consent_ref, new Date().toISOString())
-    const patientJtis = state.revocationsByPatient.get(revoked.patient_ref) || []
-    for (const jti of patientJtis) state.revokedJtis.add(jti)
+    // Invariant I5: Only C1 revocation kills care DPT JTIs.
+    // C2 revocation purges queued telemetry + flags telemetry_enabled=false while keeping C1 active.
+    // C3 / C4 revocations affect payer sharing / aggregate cohorts only and never touch DPTs or C2.
+    let revokedJtis = []
+    if (revoked.purpose === 'C1') {
+      revokedJtis = [...(state.revocationsByPatient.get(revoked.patient_ref) || [])]
+      for (const jti of revokedJtis) {
+        state.revokedJtis.add(jti)
+        if (typeof store.addRevokedJti === 'function') {
+          await store.addRevokedJti(jti, {
+            subjectRef: revoked.patient_ref,
+            consentRef: revoked.consent_ref,
+            reason: 'c1_consent_revoked',
+          })
+        }
+      }
+    }
     if (actor.tenant_id && typeof store.appendCadAudit === 'function') {
       await store.appendCadAudit(actor.tenant_id, {
         actor_id: actor.user_id || actor.sub,
@@ -743,7 +758,9 @@ export async function handleBffRoutes({
       ok: true,
       consent: revoked,
       purge_queued_events: revoked.purpose === 'C2',
-      revoked_jtis: patientJtis,
+      dpt_reissue_required: revoked.purpose === 'C2',
+      telemetry_enabled: revoked.purpose === 'C2' ? false : undefined,
+      revoked_jtis: revokedJtis,
     })
     return true
   }

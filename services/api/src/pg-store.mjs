@@ -634,7 +634,7 @@ export class PostgresTelemetryStore {
               ROUND(AVG((tb.payload->>'sugarsG')::numeric), 1)::float AS sugar
        FROM public.telemetry_bronze tb
        JOIN public.consent_register cr ON cr.consent_ref = tb.consent_ref
-       WHERE cr.purpose IN ('C2', 'C3') AND cr.revoked_at IS NULL
+       WHERE cr.purpose = 'C2' AND cr.revoked_at IS NULL
          AND ($1::text IS NULL OR cr.tenant_id IS NULL OR cr.tenant_id = $1::text)
        GROUP BY 1 ORDER BY 1 ASC`,
       [tenantId || null],
@@ -737,12 +737,14 @@ export class PostgresTelemetryStore {
       [consentRef, revokedAt],
     )
     if (!res.rows[0]) return null
-    await this.pool.query(
-      `INSERT INTO exchange.token_revocations (jti, subject_ref, consent_ref, reason)
-       VALUES ($1, $2, $3, 'consent_revoked')
-       ON CONFLICT (jti) DO NOTHING`,
-      [`consent:${consentRef}`, res.rows[0].patient_ref, consentRef],
-    )
+    if (res.rows[0].purpose === 'C1') {
+      await this.pool.query(
+        `INSERT INTO exchange.token_revocations (jti, subject_ref, consent_ref, reason)
+         VALUES ($1, $2, $3, 'c1_consent_revoked')
+         ON CONFLICT (jti) DO NOTHING`,
+        [`consent:${consentRef}`, res.rows[0].patient_ref, consentRef],
+      )
+    }
     await this.pool.query(
       `INSERT INTO exchange.revocation_notices (consent_ref, recipient, status)
        SELECT $1, unnest(COALESCE($2::text[], ARRAY['platform-enclave']::text[])), 'pending'`,

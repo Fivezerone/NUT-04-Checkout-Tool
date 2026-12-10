@@ -21,14 +21,14 @@ const PURPOSE_LABELS: Record<string, Record<string, string>> = {
   en: {
     C1: 'C1 — On-device Grocery Guidance',
     C2: 'C2 — Clinical Telemetry Feedback',
-    C3: 'C3 — Optional Meal Diary',
-    C4: 'C4 — Anonymous Cohort Research (k>=20)',
+    C3: 'C3 — Payer Data Sharing (Named Insurer, Max 12m)',
+    C4: 'C4 — Aggregate Analytics & Improvement (k>=20)',
   },
   sw: {
     C1: 'C1 — Mwongozo wa Manunuzi Kwenye Kifaa',
     C2: 'C2 — Telemetri ya Kliniki',
-    C3: 'C3 — Shajara ya Hiari ya Milo',
-    C4: 'C4 — Utafiti Usiokutambulisha (k>=20)',
+    C3: 'C3 — Kushiriki Data na Bima Iliyotajwa (Miezi <=12)',
+    C4: 'C4 — Uchambuzi wa Jumla Usiokutambulisha (k>=20)',
   },
 }
 

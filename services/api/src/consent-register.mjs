@@ -2,16 +2,20 @@
 // Consent Register & Verification Engine (Blueprint §3.9 N9; Findings X-08; Invariant T-08)
 
 const STATUTORY_PURPOSES = new Set(['C1', 'C2', 'C3', 'C4'])
+const RETIRED_PURPOSES = new Set(['diary', 'payer_analytics'])
 
 const PURPOSE_MAPPINGS = {
   clinician_link: 'C1',
   purchase_timeline: 'C2',
-  diary: 'C3',
+  payer_sharing: 'C3',
+  aggregate_improvement: 'C4',
   de_identified_aggregates: 'C4',
-  payer_analytics: 'C4',
 }
 
+const MAX_C3_DURATION_MS = 366 * 24 * 60 * 60 * 1000
+
 export function normalizePurpose(purpose) {
+  if (RETIRED_PURPOSES.has(purpose)) return null
   if (STATUTORY_PURPOSES.has(purpose)) return purpose
   return PURPOSE_MAPPINGS[purpose] || null
 }
@@ -19,9 +23,9 @@ export function normalizePurpose(purpose) {
 export class ConsentRegisterService {
   constructor(store) {
     this.store = store
-    // Local cache: consentRef -> { active: boolean, cachedAt: number, purpose: string }
+    // Kept empty/disabled for positive grants so revocations take immediate 0ms effect (Architecture §5.4).
     this.cache = new Map()
-    this.CACHE_TTL_MS = 30 * 1000 // 30 seconds
+    this.CACHE_TTL_MS = 0
   }
 
   clearCache() {
@@ -30,25 +34,81 @@ export class ConsentRegisterService {
 
   async registerConsent(entry) {
     if (!entry.consent_ref || typeof entry.consent_ref !== 'string') {
-      throw new Error('consent_ref is required')
+      const err = new Error('consent_ref is required')
+      err.statusCode = 400
+      err.code = 'CONSENT_REF_REQUIRED'
+      throw err
     }
     if (!entry.patient_ref || typeof entry.patient_ref !== 'string') {
-      throw new Error('patient_ref is required')
+      const err = new Error('patient_ref is required')
+      err.statusCode = 400
+      err.code = 'PATIENT_REF_REQUIRED'
+      throw err
+    }
+    if (RETIRED_PURPOSES.has(entry.purpose)) {
+      const err = new Error(
+        `LEGACY_PURPOSE_RETIRED: Consent purpose '${entry.purpose}' is retired under statutory C1-C4 semantics`,
+      )
+      err.statusCode = 400
+      err.code = 'LEGACY_PURPOSE_RETIRED'
+      throw err
     }
     const normPurpose = normalizePurpose(entry.purpose)
     if (!normPurpose) {
-      throw new Error(`Invalid purpose: ${entry.purpose}. Must be C1, C2, C3, or C4.`)
+      const err = new Error(`Invalid purpose: ${entry.purpose}. Must be C1, C2, C3, or C4.`)
+      err.statusCode = 400
+      err.code = 'INVALID_PURPOSE'
+      throw err
     }
     if (!entry.notice_hash || typeof entry.notice_hash !== 'string') {
-      throw new Error('notice_hash is required')
+      const err = new Error('notice_hash is required')
+      err.statusCode = 400
+      err.code = 'NOTICE_HASH_REQUIRED'
+      throw err
+    }
+
+    const recipients = Array.isArray(entry.recipients)
+      ? entry.recipients.filter(Boolean).map(String)
+      : entry.recipient_ref
+        ? [String(entry.recipient_ref)]
+        : []
+
+    if (normPurpose === 'C3') {
+      if (recipients.length === 0) {
+        const err = new Error(
+          'C3_RECIPIENT_REQUIRED: Payer sharing (C3) requires a named recipient_ref or recipients[]',
+        )
+        err.statusCode = 400
+        err.code = 'C3_RECIPIENT_REQUIRED'
+        throw err
+      }
+      if (!entry.expires_at) {
+        const err = new Error(
+          'C3_EXPIRY_INVALID: Payer sharing (C3) requires an explicit expires_at <= 12 months',
+        )
+        err.statusCode = 400
+        err.code = 'C3_EXPIRY_INVALID'
+        throw err
+      }
+      const grantedMs = entry.granted_at ? new Date(entry.granted_at).getTime() : Date.now()
+      const expMs = new Date(entry.expires_at).getTime()
+      if (Number.isNaN(expMs) || expMs <= grantedMs || expMs - grantedMs > MAX_C3_DURATION_MS) {
+        const err = new Error(
+          'C3_EXPIRY_INVALID: Payer sharing (C3) expiry must be between granted_at and 12 months',
+        )
+        err.statusCode = 400
+        err.code = 'C3_EXPIRY_INVALID'
+        throw err
+      }
     }
 
     const saved = await this.store.saveConsent({
       ...entry,
       purpose: normPurpose,
+      recipient_ref: recipients[0] || null,
+      recipients,
     })
 
-    // Invalidate cache on change
     this.cache.delete(entry.consent_ref)
     return saved
   }
@@ -56,7 +116,6 @@ export class ConsentRegisterService {
   async revokeConsent(consentRef, revokedAt = new Date().toISOString()) {
     if (!consentRef) return null
     const result = await this.store.revokeConsent(consentRef, revokedAt)
-    // Push invalidation: purge immediately from cache
     this.cache.delete(consentRef)
     return result
   }
@@ -67,9 +126,8 @@ export class ConsentRegisterService {
   }
 
   /**
-   * Evaluates active consent status for the given purpose.
+   * Evaluates active consent status authoritatively from the store (zero 30s positive cache).
    * Throws if underlying store is unreachable (fail closed on 503).
-   * Caches positive and negative results for 30 seconds.
    */
   async hasActiveConsent(consentRef, requiredPurpose = 'C2', now = Date.now(), options = {}) {
     if (!consentRef || typeof consentRef !== 'string') {
@@ -80,86 +138,32 @@ export class ConsentRegisterService {
     const subjectRef = options?.subjectRef ? String(options.subjectRef) : null
     const recipientRef = options?.recipientRef ? String(options.recipientRef) : null
 
-    const cached = this.cache.get(consentRef)
-    if (
-      cached &&
-      now - cached.cachedAt < this.CACHE_TTL_MS &&
-      cached.purpose === targetCategory &&
-      (!subjectRef || cached.patientRef === subjectRef) &&
-      (!recipientRef || cached.recipientRef === recipientRef)
-    ) {
-      return cached.active
-    }
-
-    // Load from authoritative store — throws if store unreachable (fail-closed)
+    // Authoritative store lookup — throws if store unreachable (fail-closed)
     const record = await this.store.getConsent(consentRef)
 
-    if (!record) {
-      this.cache.set(consentRef, {
-        active: false,
-        cachedAt: now,
-        purpose: targetCategory,
-        patientRef: null,
-        recipientRef: null,
-      })
-      return false
+    if (!record) return false
+    if (subjectRef && record.patient_ref !== subjectRef) return false
+    if (recipientRef) {
+      const recips = Array.isArray(record.recipients) ? record.recipients : []
+      if (record.recipient_ref !== recipientRef && !recips.includes(recipientRef)) {
+        return false
+      }
     }
-
-    if (subjectRef && record.patient_ref !== subjectRef) {
-      return false
-    }
-
-    if (recipientRef && record.recipient_ref !== recipientRef) {
-      return false
-    }
-
-    if (record.revoked_at) {
-      this.cache.set(consentRef, {
-        active: false,
-        cachedAt: now,
-        purpose: targetCategory,
-        patientRef: record.patient_ref || null,
-        recipientRef: record.recipient_ref || null,
-      })
-      return false
-    }
+    if (record.revoked_at) return false
 
     if (record.expires_at) {
       const expTime = new Date(record.expires_at).getTime()
       if (!Number.isNaN(expTime) && expTime <= now) {
-        this.cache.set(consentRef, {
-          active: false,
-          cachedAt: now,
-          purpose: targetCategory,
-          patientRef: record.patient_ref || null,
-          recipientRef: record.recipient_ref || null,
-        })
         return false
       }
     }
 
     const grantedTime = new Date(record.granted_at).getTime()
     if (!Number.isNaN(grantedTime) && grantedTime > now) {
-      this.cache.set(consentRef, {
-        active: false,
-        cachedAt: now,
-        purpose: targetCategory,
-        patientRef: record.patient_ref || null,
-        recipientRef: record.recipient_ref || null,
-      })
       return false
     }
 
     const entryCategory = normalizePurpose(record.purpose) || record.purpose
-    const active = entryCategory === targetCategory
-
-    this.cache.set(consentRef, {
-      active,
-      cachedAt: now,
-      purpose: targetCategory,
-      patientRef: record.patient_ref || null,
-      recipientRef: record.recipient_ref || null,
-    })
-    return active
+    return entryCategory === targetCategory
   }
 }

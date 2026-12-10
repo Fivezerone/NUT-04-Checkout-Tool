@@ -7,9 +7,13 @@
 
 import { describe, it, expect } from 'vitest'
 import { createHash, generateKeyPairSync } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import vm from 'node:vm'
 import type { AddressInfo } from 'node:net'
 import { createApiApp } from '../../../../../services/api/src/server.mjs'
 import { TelemetryStore } from '../../../../../services/api/src/store.mjs'
+import { ConsentRegisterService } from '../../../../../services/api/src/consent-register.mjs'
 import { HsmSigner } from '../../../../../services/api/src/crypto/hsm-signer.mjs'
 import { computeJwkThumbprint, createDpopProof, type JwkPublicKey } from '../../../../shared/dpop'
 
@@ -428,5 +432,311 @@ describe('Wave 1 T-1.2 (RB-02): Session-derived subject binding on /bff/consent/
     } finally {
       await h.close()
     }
+  })
+})
+
+describe('Wave 1 T-1.3 (RB-03, RB-17, DD-11): C1-C4 taxonomy, I5 revocation & extension handling', () => {
+  it('i5-c3-revoke-keeps-token-valid & i5-c4-revoke-keeps-token-valid: revoking C3/C4 never revokes C1 DPT JTIs', async () => {
+    const h = await startTestApp()
+    try {
+      await seedPatientProfile(h.app, h.baseUrl, 'patient-test-01', 'cr_i5_c1')
+
+      const p1 = await h.app.sessionManager.createSession({
+        userId: 'patient-test-01',
+        email: 'patient1@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'patient',
+        acr: 1,
+        amr: ['pwd'],
+      })
+      const p1Headers = {
+        'Content-Type': 'application/json',
+        Cookie: `__Host-ns_sid=${p1.sid}`,
+        'x-ns-csrf': p1.csrf_secret,
+        Connection: 'close',
+      }
+
+      // Issue active C1 DPT
+      const tokRes = await fetch(`${h.baseUrl}/bff/edge/profile-token`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({
+          retailer_id: 'naivas',
+          c1_consent_ref: 'cr_i5_c1',
+        }),
+      })
+      expect(tokRes.status).toBe(200)
+      const { jti } = await tokRes.json()
+
+      // Grant C3 (payer sharing with recipient) and C4 (aggregate improvement)
+      const expiresAt = new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString()
+      const c3Res = await fetch(`${h.baseUrl}/bff/consent/grant`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({
+          purpose: 'payer_sharing',
+          recipient_ref: 'payer-insurer-01',
+          recipients: ['payer-insurer-01'],
+          expires_at: expiresAt,
+        }),
+      })
+      expect(c3Res.status).toBe(201)
+      const { consent: c3Consent } = await c3Res.json()
+      expect(c3Consent.purpose).toBe('C3')
+
+      const c4Res = await fetch(`${h.baseUrl}/bff/consent/grant`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({ purpose: 'aggregate_improvement' }),
+      })
+      expect(c4Res.status).toBe(201)
+      const { consent: c4Consent } = await c4Res.json()
+      expect(c4Consent.purpose).toBe('C4')
+
+      // Revoke C3 and C4 -> C1 DPT JTI MUST NOT be revoked
+      const revC3 = await fetch(`${h.baseUrl}/bff/consent/revoke`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({ consent_ref: c3Consent.consent_ref }),
+      })
+      expect(revC3.status).toBe(200)
+      const revC3Json = await revC3.json()
+      expect(revC3Json.revoked_jtis).toEqual([])
+      expect(revC3Json.purge_queued_events).toBe(false)
+
+      const revC4 = await fetch(`${h.baseUrl}/bff/consent/revoke`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({ consent_ref: c4Consent.consent_ref }),
+      })
+      expect(revC4.status).toBe(200)
+      const revC4Json = await revC4.json()
+      expect(revC4Json.revoked_jtis).toEqual([])
+
+      const keysRes = await fetch(`${h.baseUrl}/bff/edge/keys`)
+      const keysDto = await keysRes.json()
+      expect(keysDto.revoked_jtis).not.toContain(jti)
+      expect(
+        await h.app.consentService.hasActiveConsent('cr_i5_c1', 'C1', Date.now(), {
+          subjectRef: 'patient-test-01',
+        }),
+      ).toBe(true)
+    } finally {
+      await h.close()
+    }
+  })
+
+  it('c2-revoke-immediate-no-30s-cache & I5 C2 preserves C1: C2 revoke keeps C1 DPT active and invalidates secondary replicas immediately', async () => {
+    const h = await startTestApp()
+    try {
+      await seedPatientProfile(h.app, h.baseUrl, 'patient-test-01', 'cr_i5_c1_b')
+
+      const p1 = await h.app.sessionManager.createSession({
+        userId: 'patient-test-01',
+        email: 'patient1@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'patient',
+        acr: 1,
+        amr: ['pwd'],
+      })
+      const p1Headers = {
+        'Content-Type': 'application/json',
+        Cookie: `__Host-ns_sid=${p1.sid}`,
+        'x-ns-csrf': p1.csrf_secret,
+        Connection: 'close',
+      }
+
+      const c2Grant = await fetch(`${h.baseUrl}/bff/consent/grant`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({ purpose: 'C2' }),
+      })
+      expect(c2Grant.status).toBe(201)
+      const { consent: c2Consent } = await c2Grant.json()
+
+      const tokRes = await fetch(`${h.baseUrl}/bff/edge/profile-token`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({
+          retailer_id: 'naivas',
+          c1_consent_ref: 'cr_i5_c1_b',
+          c2_consent_ref: c2Consent.consent_ref,
+        }),
+      })
+      expect(tokRes.status).toBe(200)
+      const { jti } = await tokRes.json()
+
+      // Simulate a separate Gateway instance reading & checking C2 before revocation
+      const replicaConsentSvc = new ConsentRegisterService(h.store)
+      expect(await replicaConsentSvc.hasActiveConsent(c2Consent.consent_ref, 'C2')).toBe(true)
+
+      // Revoke C2 via BFF
+      const revC2 = await fetch(`${h.baseUrl}/bff/consent/revoke`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({ consent_ref: c2Consent.consent_ref }),
+      })
+      expect(revC2.status).toBe(200)
+      const revC2Json = await revC2.json()
+      expect(revC2Json.purge_queued_events).toBe(true)
+      expect(revC2Json.revoked_jtis).toEqual([])
+      expect(revC2Json.dpt_reissue_required).toBe(true)
+      expect(revC2Json.telemetry_enabled).toBe(false)
+
+      // Separate replica must reject C2 immediately with ZERO 30s stale cache window
+      expect(await replicaConsentSvc.hasActiveConsent(c2Consent.consent_ref, 'C2')).toBe(false)
+
+      // C1 token JTI remains valid (I5) & C1-only DPT reissue succeeds per DD-11
+      const keysRes = await fetch(`${h.baseUrl}/bff/edge/keys`)
+      const keysDto = await keysRes.json()
+      expect(keysDto.revoked_jtis).not.toContain(jti)
+
+      const reissueRes = await fetch(`${h.baseUrl}/bff/edge/profile-token`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({
+          retailer_id: 'naivas',
+          c1_consent_ref: 'cr_i5_c1_b',
+        }),
+      })
+      expect(reissueRes.status).toBe(200)
+    } finally {
+      await h.close()
+    }
+  })
+
+  it('rb03-retired-purposes-and-c3-validation: rejects retired diary/payer_analytics and requires C3 recipient + <=12m expiry', async () => {
+    const h = await startTestApp()
+    try {
+      const p1 = await h.app.sessionManager.createSession({
+        userId: 'patient-test-01',
+        email: 'patient1@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'patient',
+        acr: 1,
+        amr: ['pwd'],
+      })
+      const p1Headers = {
+        'Content-Type': 'application/json',
+        Cookie: `__Host-ns_sid=${p1.sid}`,
+        'x-ns-csrf': p1.csrf_secret,
+        Connection: 'close',
+      }
+
+      const diaryRes = await fetch(`${h.baseUrl}/bff/consent/grant`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({ purpose: 'diary' }),
+      })
+      expect(diaryRes.status).toBe(400)
+
+      const payerLegacyRes = await fetch(`${h.baseUrl}/bff/consent/grant`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({ purpose: 'payer_analytics' }),
+      })
+      expect(payerLegacyRes.status).toBe(400)
+
+      // C3 without named recipient must be rejected
+      const c3NoRecip = await fetch(`${h.baseUrl}/bff/consent/grant`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({
+          purpose: 'payer_sharing',
+          expires_at: new Date(Date.now() + 30 * 86400 * 1000).toISOString(),
+        }),
+      })
+      expect(c3NoRecip.status).toBe(400)
+
+      // C3 exceeding 12 months must be rejected
+      const c3TooLong = await fetch(`${h.baseUrl}/bff/consent/grant`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({
+          purpose: 'payer_sharing',
+          recipient_ref: 'payer-01',
+          expires_at: new Date(Date.now() + 400 * 86400 * 1000).toISOString(),
+        }),
+      })
+      expect(c3TooLong.status).toBe(400)
+    } finally {
+      await h.close()
+    }
+  })
+
+  it('rb17-ext-c2-revoke-preserves-c1-dpt: extension C2_REVOKED purges queue & flag without wiping C1 DPT', async () => {
+    const bgPath = resolve(__dirname, '../../../../extension/background.js')
+    const bgSrc = readFileSync(bgPath, 'utf8')
+    let onMessageListener: ((msg: any, sender: any, sendResponse: any) => any) | null = null
+    let wipeCount = 0
+    let purgeCount = 0
+    const storageState: Record<string, any> = {
+      active_dpt_bounds: { sodium_mg_per_100g_max: 400 },
+      telemetry_consent_c2_active: true,
+    }
+
+    const sandbox: any = {
+      console,
+      setTimeout,
+      clearTimeout,
+      importScripts: () => {},
+      NutriScoreDB: {
+        ensureReady: async () => {},
+        purgeTelemetryQueue: async () => {
+          purgeCount++
+        },
+      },
+      NutriSecureTokenStore: {
+        wipeTokenAndKeys: async () => {
+          wipeCount++
+          delete storageState.active_dpt_bounds
+        },
+      },
+      chrome: {
+        runtime: {
+          id: 'ext-test-id',
+          onInstalled: { addListener: () => {} },
+          onStartup: { addListener: () => {} },
+          onMessage: {
+            addListener: (fn: any) => {
+              onMessageListener = fn
+            },
+          },
+          sendMessage: async () => {},
+        },
+        alarms: { onAlarm: { addListener: () => {} } },
+        storage: {
+          local: {
+            get: async (k: string) => ({ [k]: storageState[k] }),
+            set: async (obj: Record<string, any>) => {
+              Object.assign(storageState, obj)
+            },
+            remove: async () => {},
+          },
+          session: { set: async () => {} },
+        },
+      },
+    }
+    sandbox.self = sandbox
+    sandbox.globalThis = sandbox
+
+    vm.runInNewContext(bgSrc, sandbox)
+    expect(typeof onMessageListener).toBe('function')
+
+    // Fire C2_REVOKED -> purge queue + disable C2 telemetry ONLY; preserve C1 bounds!
+    onMessageListener!({ action: 'C2_REVOKED' }, { id: 'ext-test-id' }, () => {})
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(purgeCount).toBe(1)
+    expect(storageState.telemetry_consent_c2_active).toBe(false)
+    expect(wipeCount).toBe(0)
+    expect(storageState.active_dpt_bounds).toEqual({ sodium_mg_per_100g_max: 400 })
+
+    // Fire C1_REVOKED -> MUST wipe C1 token & bounds
+    onMessageListener!({ action: 'C1_REVOKED' }, { id: 'ext-test-id' }, () => {})
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(wipeCount).toBe(1)
+    expect(storageState.active_dpt_bounds).toBeUndefined()
   })
 })
