@@ -22,21 +22,101 @@ export async function handleCadRoutes({
   store,
   sessionManager,
   consentService,
+  enforce = null,
   resolveActorSession,
   readJsonBody,
 }) {
   const path = normalizeRoute(url.pathname)
   const method = (req.method || 'GET').toUpperCase()
 
-  const requireActor = async ({
+  const enforceActor = async ({
+    resource = 'org_admin',
+    action = method === 'GET' ? 'read' : 'update',
     roles = null,
     requireMfa = false,
     requireLicence = false,
+    patientRef = null,
+    authorId = undefined,
+    failClosedOnAuditErr = false,
   } = {}) => {
     const actor = await resolveActorSession(req, res)
     if (!actor) return null
 
-    if (roles && !roles.includes(actor.app_role)) {
+    const legacyCheck = async () => {
+      if (roles && !roles.includes(actor.app_role)) {
+        return {
+          allow: false,
+          status: 403,
+          code: 'FORBIDDEN_ROLE',
+          rule: 'deny_cad_role',
+          policy_ver: DEFAULT_POLICY_VER,
+          reason: `Role ${actor.app_role} is not permitted for this operation`,
+        }
+      }
+      if (requireMfa) {
+        const mfaCheck = sessionManager.validateMfaAssurance(actor)
+        if (!mfaCheck.valid) {
+          return {
+            allow: false,
+            status: 403,
+            code: mfaCheck.code || 'STEP_UP_REQUIRED',
+            rule: 'deny_mfa_step_up_required',
+            policy_ver: DEFAULT_POLICY_VER,
+            reason: mfaCheck.reason,
+          }
+        }
+      }
+      if (requireLicence && actor.app_role === 'writing_clinician' && !actor.lic_ok) {
+        return {
+          allow: false,
+          status: 403,
+          code: 'LICENCE_UNVERIFIED',
+          rule: 'deny_unverified_licence',
+          policy_ver: DEFAULT_POLICY_VER,
+          reason: 'Writing clinician licence verification is required before clinical mutations',
+        }
+      }
+      return {
+        allow: true,
+        rule: `allow_${actor.app_role}_${resource}_${action}`,
+        policy_ver: DEFAULT_POLICY_VER,
+        reason: 'Permitted',
+      }
+    }
+
+    if (typeof enforce === 'function') {
+      try {
+        await enforce({
+          req,
+          actor,
+          resource,
+          action,
+          path,
+          tenantId: actor.tenant_id,
+          patientRef,
+          authorId,
+          requireLicence,
+          failClosedOnAuditErr,
+          legacyEvaluator: legacyCheck,
+        })
+        return actor
+      } catch (err) {
+        if (err?.code === 'AUDIT_UNAVAILABLE' || err?.status === 500) {
+          sendProblem(res, { status: 500, code: 'AUDIT_UNAVAILABLE', detail: err.message })
+          return null
+        }
+        sendProblem(res, {
+          status: err?.status || 403,
+          code: err?.code || 'FORBIDDEN_ROLE',
+          title: 'Forbidden',
+          detail: err?.message || 'Access denied by policy engine',
+        })
+        return null
+      }
+    }
+
+    const legacyDec = await legacyCheck()
+    if (!legacyDec.allow) {
       await recordPolicyAudit(store, actor.tenant_id, {
         actor_id: actor.user_id,
         actor_role: actor.app_role,
@@ -44,64 +124,17 @@ export async function handleCadRoutes({
         action: `DENY:${path}:${method}`,
         mutation_type: method === 'GET' ? 'read' : 'update',
         resource_type: path,
-        reason: `Role ${actor.app_role} is not permitted for this operation`,
-        purpose: 'care',
+        reason: legacyDec.reason,
+        purpose: requireMfa ? 'auth' : 'care',
         policy_ver: DEFAULT_POLICY_VER,
-        policy_rule: 'deny_cad_role',
+        policy_rule: legacyDec.rule,
         policy_decision: 'deny',
       })
       sendProblem(res, {
-        status: 403,
-        code: 'FORBIDDEN_ROLE',
+        status: legacyDec.status || 403,
+        code: legacyDec.code || 'FORBIDDEN_ROLE',
         title: 'Forbidden',
-        detail: `Role ${actor.app_role} is not permitted for this operation`,
-      })
-      return null
-    }
-    if (requireMfa) {
-      const mfaCheck = sessionManager.validateMfaAssurance(actor)
-      if (!mfaCheck.valid) {
-        await recordPolicyAudit(store, actor.tenant_id, {
-          actor_id: actor.user_id,
-          actor_role: actor.app_role,
-          session_id: actor.sid,
-          action: `DENY:${path}:${method}`,
-          mutation_type: method === 'GET' ? 'read' : 'update',
-          resource_type: path,
-          reason: mfaCheck.reason,
-          purpose: 'auth',
-          policy_ver: DEFAULT_POLICY_VER,
-          policy_rule: 'deny_mfa_step_up_required',
-          policy_decision: 'deny',
-        })
-        sendProblem(res, {
-          status: 403,
-          code: mfaCheck.code || 'STEP_UP_REQUIRED',
-          title: 'MFA Step-Up Required',
-          detail: mfaCheck.reason,
-        })
-        return null
-      }
-    }
-    if (requireLicence && actor.app_role === 'writing_clinician' && !actor.lic_ok) {
-      await recordPolicyAudit(store, actor.tenant_id, {
-        actor_id: actor.user_id,
-        actor_role: actor.app_role,
-        session_id: actor.sid,
-        action: `DENY:${path}:${method}`,
-        mutation_type: 'update',
-        resource_type: path,
-        reason: 'Writing clinician licence verification is required before clinical mutations',
-        purpose: 'care',
-        policy_ver: DEFAULT_POLICY_VER,
-        policy_rule: 'deny_unverified_licence',
-        policy_decision: 'deny',
-      })
-      sendProblem(res, {
-        status: 403,
-        code: 'LICENCE_UNVERIFIED',
-        title: 'Licence Verification Required',
-        detail: 'Writing clinician licence verification is required before clinical mutations',
+        detail: legacyDec.reason,
       })
       return null
     }
@@ -110,7 +143,7 @@ export async function handleCadRoutes({
 
   // --- Tenants & Settings ---
   if (path === '/v1/tenants' && method === 'GET') {
-    const actor = await requireActor()
+    const actor = await enforceActor({ resource: 'org_admin', action: 'read' })
     if (!actor) return true
     if (actor.app_role === 'super_admin') {
       sendJson(res, 200, await store.listTenants())
@@ -123,7 +156,9 @@ export async function handleCadRoutes({
 
   if (path === '/v1/tenant/settings' && (method === 'GET' || method === 'PATCH')) {
     const isPatch = method === 'PATCH'
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'org_admin',
+      action: isPatch ? 'update' : 'read',
       roles: isPatch ? ['super_admin', 'tenant_admin'] : undefined,
       requireMfa: isPatch,
     })
@@ -154,7 +189,9 @@ export async function handleCadRoutes({
 
   // --- Staff Management & Provisioning ---
   if (path === '/v1/staff' && method === 'GET') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'org_admin',
+      action: 'read',
       roles: ['super_admin', 'tenant_admin', 'compliance_auditor'],
     })
     if (!actor) return true
@@ -165,7 +202,9 @@ export async function handleCadRoutes({
   }
 
   if (path === '/v1/staff/invite' && method === 'POST') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'org_admin',
+      action: 'propose',
       roles: ['super_admin', 'tenant_admin'],
       requireMfa: true,
     })
@@ -212,7 +251,9 @@ export async function handleCadRoutes({
   }
 
   if (path.startsWith('/v1/staff/') && method === 'PATCH') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'org_admin',
+      action: 'update',
       roles: ['super_admin', 'tenant_admin'],
       requireMfa: true,
     })
@@ -246,7 +287,9 @@ export async function handleCadRoutes({
 
   // --- Clinical Targets ---
   if (path === '/v1/targets' && method === 'GET') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'clinical_profile',
+      action: 'read',
       roles: [
         'writing_clinician',
         'viewing_dietician',
@@ -255,39 +298,9 @@ export async function handleCadRoutes({
         'role:clinical_staff_dietitian',
         'role:patient',
       ],
+      failClosedOnAuditErr: true,
     })
     if (!actor) return true
-    try {
-      await recordPolicyAudit(
-        store,
-        actor.tenant_id,
-        {
-          actor_id: actor.user_id,
-          actor_role: actor.app_role,
-          session_id: actor.sid,
-          action: 'ALLOW:target:read',
-          mutation_type: 'read',
-          resource_type: 'patient_targets',
-          subject_ref:
-            actor.app_role === 'patient' || actor.app_role === 'role:patient'
-              ? actor.user_id
-              : null,
-          reason: 'Read clinical targets',
-          purpose: 'care',
-          policy_ver: DEFAULT_POLICY_VER,
-          policy_rule: 'allow_target_read',
-          policy_decision: 'allow',
-        },
-        { failClosed: true },
-      )
-    } catch (err) {
-      sendProblem(res, {
-        status: 500,
-        code: 'AUDIT_UNAVAILABLE',
-        detail: `T0 target read failed closed: ${err.message}`,
-      })
-      return true
-    }
     const allTargets = await store.listTargets(actor.tenant_id)
     if (actor.app_role === 'patient' || actor.app_role === 'role:patient') {
       sendJson(
@@ -302,7 +315,9 @@ export async function handleCadRoutes({
   }
 
   if (path === '/v1/targets' && method === 'POST') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'clinical_profile',
+      action: 'create',
       roles: ['writing_clinician'],
       requireMfa: true,
       requireLicence: true,
@@ -347,7 +362,9 @@ export async function handleCadRoutes({
   }
 
   if (path.startsWith('/v1/targets/') && path.endsWith('/cosign') && method === 'POST') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'clinical_profile',
+      action: 'approve',
       roles: ['writing_clinician'],
       requireMfa: true,
       requireLicence: true,
@@ -402,7 +419,9 @@ export async function handleCadRoutes({
 
   // --- Health Modes ---
   if (path === '/v1/health-modes' && method === 'GET') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'stage1_policy',
+      action: 'read',
       roles: ['writing_clinician', 'viewing_dietician', 'tenant_admin'],
     })
     if (!actor) return true
@@ -414,7 +433,9 @@ export async function handleCadRoutes({
     (path === '/v1/health-modes' && method === 'POST') ||
     (path.startsWith('/v1/health-modes/') && method === 'PATCH')
   ) {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'stage1_policy',
+      action: 'propose',
       roles: ['writing_clinician', 'tenant_admin'],
       requireMfa: true,
     })
@@ -444,7 +465,9 @@ export async function handleCadRoutes({
 
   // --- Patient Linking, Consents & Crypto-Shredding ---
   if (path === '/v1/patient-links' && method === 'GET') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'consent_registry',
+      action: 'read',
       roles: ['writing_clinician', 'viewing_dietician', 'tenant_admin', 'compliance_auditor'],
     })
     if (!actor) return true
@@ -456,7 +479,9 @@ export async function handleCadRoutes({
   }
 
   if (path === '/v1/patient-links/generate' && method === 'POST') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'consent_registry',
+      action: 'create',
       roles: ['writing_clinician'],
       requireMfa: true,
       requireLicence: true,
@@ -487,7 +512,9 @@ export async function handleCadRoutes({
   }
 
   if (path === '/v1/consents/revoke' && method === 'POST') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'consent_registry',
+      action: 'revoke',
       roles: ['writing_clinician', 'tenant_admin', 'patient'],
       requireMfa: true,
     })
@@ -520,7 +547,9 @@ export async function handleCadRoutes({
   }
 
   if (path === '/v1/patients/crypto-shred' && method === 'POST') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'identity_vault',
+      action: 'delete',
       roles: ['writing_clinician', 'tenant_admin'],
       requireMfa: true,
     })
@@ -555,7 +584,9 @@ export async function handleCadRoutes({
 
   // --- Audit Ledger ---
   if (path === '/v1/audit' && method === 'GET') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'audit_log',
+      action: 'read',
       roles: ['super_admin', 'compliance_auditor', 'tenant_admin', 'writing_clinician'],
     })
     if (!actor) return true
@@ -571,7 +602,9 @@ export async function handleCadRoutes({
 
   // --- Billing & Overview & Role Insights ---
   if (path === '/v1/billing/subscription' && method === 'GET') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'billing_account',
+      action: 'read',
       roles: ['super_admin', 'tenant_admin', 'compliance_auditor'],
     })
     if (!actor) return true
@@ -580,7 +613,9 @@ export async function handleCadRoutes({
   }
 
   if (path === '/v1/billing/stk-push' && method === 'POST') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'billing_account',
+      action: 'update',
       roles: ['super_admin', 'tenant_admin'],
       requireMfa: true,
     })
@@ -614,14 +649,16 @@ export async function handleCadRoutes({
   }
 
   if (path === '/v1/overview' && method === 'GET') {
-    const actor = await requireActor()
+    const actor = await enforceActor({ resource: 'org_admin', action: 'read' })
     if (!actor) return true
     sendJson(res, 200, await store.getOverviewMetrics(actor.tenant_id))
     return true
   }
 
   if (path === '/v1/insights/commercial' && method === 'GET') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'retail_report',
+      action: 'read',
       roles: ['commercial_stakeholder', 'tenant_admin', 'super_admin'],
     })
     if (!actor) return true
@@ -640,7 +677,9 @@ export async function handleCadRoutes({
   }
 
   if (path === '/v1/insights/dietician' && method === 'GET') {
-    const actor = await requireActor({
+    const actor = await enforceActor({
+      resource: 'telemetry_event',
+      action: 'read',
       roles: ['viewing_dietician', 'writing_clinician'],
     })
     if (!actor) return true

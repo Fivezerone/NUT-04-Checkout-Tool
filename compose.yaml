@@ -158,6 +158,24 @@ services:
     expose: ['3000']
 
   # ---------------------------------------------------------------------------
+  # OPA Policy Engine (Zero-Trust PEP backend — RB-05)
+  # ---------------------------------------------------------------------------
+  opa:
+    image: openpolicyagent/opa:1.4.2@sha256:35a093d9ae828373cf88f68ecaa8189ab26287468074a3b78f0601d9c8b7a4f5
+    profiles: [dev, ci, e2e]
+    restart: unless-stopped
+    volumes:
+      - ./policy:/policies:ro
+    command:
+      ['run', '--server', '--addr=0.0.0.0:8181', '--set=decision_logs.console=false', '/policies']
+    expose: ['8181']
+    healthcheck:
+      test: ['CMD', '/opa', 'eval', '1']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---------------------------------------------------------------------------
   # API service (ported Edge Functions) — TODO(stage-a §4.7.4)
   # ---------------------------------------------------------------------------
   api:
@@ -170,9 +188,12 @@ services:
         condition: service_completed_successfully
       keycloak:
         condition: service_healthy
+      opa:
+        condition: service_healthy
     environment:
       <<: *common-env
       NODE_ENV: production
+      OPA_URL: ${OPA_URL:-http://opa:8181}
       ALLOW_STAGE_A_CRYPTO: ${ALLOW_STAGE_A_CRYPTO:-true}
       DATABASE_URL: ${DATABASE_URL:-postgres://nutriscore_app:nutriscore_dev_secret_pg_pass_2026@postgres:5432/nutriscore}
       KEYCLOAK_INTERNAL_URL: http://keycloak:8080/auth

@@ -46,12 +46,15 @@ export async function recordPolicyAudit(store, tenantId, entry, { failClosed = f
 }
 
 export async function enforcePdpWithAudit({
+  req = null,
   res,
   pdp,
+  enforce = null,
   store,
   actor,
   resource,
   action = 'read',
+  path = '',
   tenantId = null,
   consentRef = null,
   requiredPurpose = null,
@@ -62,6 +65,54 @@ export async function enforcePdpWithAudit({
   auditAllow = false,
   failClosedOnAuditErr = false,
 }) {
+  if (typeof enforce === 'function') {
+    try {
+      return await enforce({
+        req,
+        actor,
+        resource,
+        action,
+        path,
+        tenantId,
+        patientRef: subjectRef,
+        consentRef,
+        requiredPurpose,
+        requireLicence,
+        cohortEligibilityDecision,
+        purpose,
+        auditAllow,
+        failClosedOnAuditErr,
+        legacyEvaluator: () =>
+          pdp.evaluate({
+            actor,
+            resource,
+            action,
+            tenantId,
+            consentRef,
+            requiredPurpose,
+            subjectRef,
+            requireLicence,
+            cohortEligibilityDecision,
+          }),
+      })
+    } catch (err) {
+      if (err?.code === 'AUDIT_UNAVAILABLE' || err?.status === 500) {
+        sendProblem(res, {
+          status: 500,
+          code: 'AUDIT_UNAVAILABLE',
+          detail: err.message,
+        })
+        return null
+      }
+      sendProblem(res, {
+        status: err?.status || 403,
+        code: err?.code || 'PDP_DENY',
+        detail: err?.message || 'Denied by policy engine',
+      })
+      return null
+    }
+  }
+
   const dec = await pdp.evaluate({
     actor,
     resource,

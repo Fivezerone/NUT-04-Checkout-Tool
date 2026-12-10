@@ -117,6 +117,7 @@ export async function handleBffRoutes({
   url,
   store,
   pdp,
+  enforce = null,
   signer,
   consentService,
   gatewayService,
@@ -253,6 +254,32 @@ export async function handleBffRoutes({
         return true
       }
 
+      if (typeof enforce === 'function') {
+        await enforce({
+          req,
+          actor: {
+            user_id: hasSessionCreds ? `svc:token_exchange:${patientUuid}` : 'svc:token_exchange',
+            app_role: 'svc:token_exchange',
+            tenant_id: linkTenantId || '',
+            org_kind: 'platform',
+          },
+          resource: 'dietary_profile_token',
+          action: 'issue',
+          path,
+          tenantId: linkTenantId || null,
+          patientRef: patientUuid,
+          consentRef: body.c1_consent_ref || null,
+          requiredPurpose: 'C1',
+          purpose: 'care',
+          legacyEvaluator: async () => ({
+            allow: true,
+            rule: hasSessionCreds ? 'allow_patient_token_exchange' : 'allow_dpop_link_exchange',
+            policy_ver: DEFAULT_POLICY_VER,
+            reason: 'Authenticated subject-bound C1 DPT issuance',
+          }),
+        })
+      }
+
       const issued = await exchange.issueDietaryProfileToken({
         patientUuid,
         retailerId,
@@ -304,6 +331,7 @@ export async function handleBffRoutes({
     return true
   }
 
+  // @public-route (Gateway enforces fail-closed C2 consent + DPoP + schema + rate-limit PEP inside TelemetryGatewayService)
   if (path === '/bff/edge/telemetry' && method === 'POST') {
     try {
       const body = await readJsonBody(req)
@@ -322,11 +350,14 @@ export async function handleBffRoutes({
   const actor = await resolveActorSession(req, res)
   if (!actor) return true
 
+  // Wrapper keeping legacy call sites forwarding req/path/enforce automatically to PEP
+  const enforceRoute = (opts) => enforcePdpWithAudit({ req, path, enforce, ...opts })
+
   // -------------------------------------------------------------------------
   // 2. /bff/clinical/* — Zone 1/4 Hospital CAD & EHR BFF
   // -------------------------------------------------------------------------
   if (path === '/bff/clinical/cia/ingest' && method === 'POST') {
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -370,7 +401,7 @@ export async function handleBffRoutes({
 
   if (path === '/bff/clinical/profile/compile' && method === 'POST') {
     const body = await readJsonBody(req)
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -418,7 +449,7 @@ export async function handleBffRoutes({
   if (path === '/bff/clinical/digest' && (method === 'GET' || method === 'POST')) {
     const body = method === 'POST' ? await readJsonBody(req) : {}
     const patientRef = body.patient_uuid || url.searchParams.get('patient_uuid') || null
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -499,7 +530,7 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/clinical/care-logs' && method === 'POST') {
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -528,7 +559,7 @@ export async function handleBffRoutes({
 
   if (path === '/bff/clinical/care-logs' && method === 'GET') {
     const patientUuid = url.searchParams.get('patient_uuid') || ''
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -552,7 +583,7 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/clinical/adaptation/evaluate' && method === 'POST') {
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -577,7 +608,7 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/clinical/adaptation/decide' && method === 'POST') {
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -622,6 +653,7 @@ export async function handleBffRoutes({
   // -------------------------------------------------------------------------
   // 3. /bff/consent/* — Patient Consent, EN/SW Notices, Telemetry Viewer & DSR
   // -------------------------------------------------------------------------
+  // @public-route (Bilingual EN/SW consent notice copy for already-authenticated session)
   if (path === '/bff/consent/notices' && method === 'GET') {
     const lang = url.searchParams.get('lang') === 'sw' ? 'sw' : 'en'
     sendJson(res, 200, { lang, notice: BILINGUAL_NOTICES[lang] })
@@ -629,7 +661,7 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/state' && method === 'GET') {
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -661,7 +693,7 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/grant' && method === 'POST') {
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -729,7 +761,7 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/revoke' && method === 'POST') {
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -824,7 +856,7 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/telemetry' && method === 'GET') {
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -876,7 +908,7 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/dsr' && method === 'POST') {
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -924,7 +956,7 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/dsr' && method === 'GET') {
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -958,7 +990,7 @@ export async function handleBffRoutes({
   // -------------------------------------------------------------------------
   if (path === '/bff/enclave/t4/outcomes' && method === 'POST') {
     const body = await readJsonBody(req)
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,
@@ -990,7 +1022,7 @@ export async function handleBffRoutes({
 
   if (path === '/bff/enclave/t5/retail-insights' && method === 'POST') {
     const body = await readJsonBody(req)
-    const dec = await enforcePdpWithAudit({
+    const dec = await enforceRoute({
       res,
       pdp,
       store,

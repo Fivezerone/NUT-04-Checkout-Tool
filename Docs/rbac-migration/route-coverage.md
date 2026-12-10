@@ -3,6 +3,9 @@
 PEP status legend: `none | legacy | shadow | enforced | public-reviewed`
 Audit status legend: `none | allow-only | real-decision`
 
+> **Wave 2 `T-2.2` / `T-2.3` Verification (`npm run check:routes`):** Scanned **89 route branches** across `server.mjs`, `bff/router.mjs`, and `routes/cad-routes.mjs` — **58 PEP-guarded** (`enforce()` / `enforcePdpWithAudit()`), **32 Public/Self-session reviewed** (`@public-route` / `REVIEWED_PUBLIC_ROUTES`), **0 Unguarded** (`--enforce --pep-only` green in CI).
+> Note: `server.mjs`, `router.mjs`, and `cad-routes.mjs` all invoke unified `enforce()` / `enforcePdpWithAudit()` in `SHIM-02` `shadow -> enforce` mode backed by `openpolicyagent/opa:1.4.2`.
+
 ## 1. `services/api/src/server.mjs`
 
 | Entry Point | Location | Current Guard | Target `resource:action` | Zone | Tier | Consent Gate | PEP Status | Audit Status | Tests |

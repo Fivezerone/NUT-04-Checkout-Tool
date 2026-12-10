@@ -13,4 +13,8 @@ A route group (`AUTH`, `CLINICAL`, `CONSENT`, `ADMIN`, `ENCLAVE`, `EXCHANGE`, `V
 
 | Date / Commit | Route Group | Endpoint & Action | Legacy Decision | OPA Decision & Rule | Expected Finding? | Resolution / Status |
 |---|---|---|---|---|---|---|
-| *(Template — populated during Wave 2 execution)* | — | — | — | — | — | — |
+| 2026-12-10 (`T-2.2`) | `CONSENT` | `/bff/consent/grant` (`role:patient`, C1/C2/C3/C4) | `allow` | `allow` (**0 diffs**) | — | Promoted / verified in `enforce` suite (`wave2-audit-and-pep.test.ts`) |
+| 2026-12-10 (`T-2.2`) | `CLINICAL` | `/bff/clinical/profile/compile` (`writing_clinician`, `lic_ok=true`, `acr=2`, `C1`) | `allow` | `allow` (**0 diffs**) | — | Promoted / verified in `enforce` suite (`wave2-audit-and-pep.test.ts`) |
+| 2026-12-10 (`T-2.2`) | `EXCHANGE` | `/bff/edge/profile-token` (Patient OIDC / Link+DPoP via `svc:token_exchange`) | `allow` | `allow` (**0 diffs**) | — | Fixed actor mapping to `svc:token_exchange` in `router.mjs`; verified in `enforce` suite |
+| 2026-12-10 (`T-2.2`) | `ADMIN` | `/v1/audit/verify` (`compliance_auditor` -> `role:hospital_compliance_admin`) | `allow` | `allow` (**0 diffs**) | — | Promoted / verified in `enforce` suite (`wave2-audit-and-pep.test.ts`) |
+| 2026-12-10 (`T-2.2`) | `ADMIN` | `/v1/auth/switch-tenant` (`super_admin` legacy) | `allow` | `deny` (`NO_PERMISSION`) | **Expected (`RB-08`)** | Intentionally rejected under `OPA_ENFORCE_ADMIN=enforce`; replacement `role:platform_operator` requires MFA + second approver (`P10_FOUR_EYES`) |

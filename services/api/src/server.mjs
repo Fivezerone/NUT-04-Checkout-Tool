@@ -7,7 +7,7 @@ import { createServer } from 'node:http'
 import { createHash, randomBytes, randomInt } from 'node:crypto'
 import { defaultStore, TelemetryStore } from './store.mjs'
 import { PostgresTelemetryStore } from './pg-store.mjs'
-import { ConsentRegisterService } from './consent-register.mjs'
+import { ConsentRegisterService, normalizePurpose } from './consent-register.mjs'
 import { TelemetryGatewayService } from './telemetry-gateway.mjs'
 import { SessionManager } from './bff/session.mjs'
 import { PolicyDecisionPoint } from './bff/pdp.mjs'
@@ -24,6 +24,7 @@ import { AuditMerkleAnchorer } from './audit/merkle-anchorer.mjs'
 import { HsmSigner } from './crypto/hsm-signer.mjs'
 import { sendProblem } from './bff/errors.mjs'
 import { DEFAULT_POLICY_VER, enforcePdpWithAudit, recordPolicyAudit } from './bff/audit-pep.mjs'
+import { createEnforcer, createOpaClient } from './bff/policy-middleware.mjs'
 import { RealtimeHub } from './sse/hub.mjs'
 import { CanaryController } from './canary/controller.mjs'
 import { handleCadRoutes } from './routes/cad-routes.mjs'
@@ -91,6 +92,56 @@ export function createApiApp(options = {}) {
   const realtimeHub = options.realtimeHub || new RealtimeHub()
   const canaryController =
     options.canaryController || new CanaryController(options.canaryOptions || {})
+
+  const opaUrl = options.opaUrl || process.env.OPA_URL || null
+  const opaClient = options.opa || (opaUrl ? createOpaClient({ url: opaUrl }) : null)
+  const shadowDiffs = []
+  const enforce =
+    options.enforce ||
+    createEnforcer({
+      opa: opaClient,
+      store,
+      legacyPdp: pdp,
+      enforceGroups: options.enforceGroups || {},
+      consents: {
+        recordsFor: async (patientRef, _need, consentRef) => {
+          const records = []
+          const nowMs = Date.now()
+          const pushNormalized = (rec) => {
+            if (!rec) return
+            const active =
+              !rec.revoked_at &&
+              (!rec.expires_at ||
+                Number.isNaN(Date.parse(rec.expires_at)) ||
+                Date.parse(rec.expires_at) > nowMs)
+            records.push({
+              purpose: normalizePurpose(rec.purpose) || rec.purpose,
+              active,
+              patient_ref: rec.patient_ref,
+              recipients: Array.isArray(rec.recipients)
+                ? rec.recipients
+                : rec.recipient_ref
+                  ? [rec.recipient_ref]
+                  : [],
+            })
+          }
+          if (consentRef) {
+            pushNormalized(await consentService.getConsent(consentRef))
+          }
+          if (patientRef && typeof store.listConsentsByPatient === 'function') {
+            const rows = await store.listConsentsByPatient(patientRef)
+            for (const row of rows || []) pushNormalized(row)
+          }
+          return records
+        },
+      },
+      onShadowDiff: async (diff) => {
+        shadowDiffs.push(diff)
+        if (typeof options.onShadowDiff === 'function') {
+          await options.onShadowDiff(diff)
+        }
+      },
+    })
 
   // In-memory audit entries for testing and verification
   const auditEntries = options.auditEntries || []
@@ -210,8 +261,11 @@ export function createApiApp(options = {}) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
       const dec = await enforcePdpWithAudit({
+        req,
         res,
         pdp,
+        enforce,
+        path: pathname,
         store,
         actor,
         resource: 'audit_meta',
@@ -234,6 +288,7 @@ export function createApiApp(options = {}) {
     // -------------------------------------------------------------------------
     // Telemetry Batch Ingestion: POST /v1/telemetry/batch
     // -------------------------------------------------------------------------
+    // @public-route (Zone 3 Telemetry Gateway enforces C2 consent + schema PEP inside TelemetryGatewayService)
     if (
       (pathname === '/v1/telemetry/batch' || pathname === '/api/v1/telemetry/batch') &&
       req.method === 'POST'
@@ -282,8 +337,11 @@ export function createApiApp(options = {}) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
       const dec = await enforcePdpWithAudit({
+        req,
         res,
         pdp,
+        enforce,
+        path: pathname,
         store,
         actor,
         resource: 'consent',
@@ -336,8 +394,11 @@ export function createApiApp(options = {}) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
       const dec = await enforcePdpWithAudit({
+        req,
         res,
         pdp,
+        enforce,
+        path: pathname,
         store,
         actor,
         resource: 'consent',
@@ -401,8 +462,11 @@ export function createApiApp(options = {}) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
       const dec = await enforcePdpWithAudit({
+        req,
         res,
         pdp,
+        enforce,
+        path: pathname,
         store,
         actor,
         resource: 'consent',
@@ -570,6 +634,7 @@ export function createApiApp(options = {}) {
       return
     }
 
+    // @public-route (Authenticated pre-step-up MFA email challenge prior to acr=2 elevation)
     if (
       (pathname === '/v1/auth/mfa/send-email' || pathname === '/api/v1/auth/mfa/send-email') &&
       req.method === 'POST'
@@ -666,6 +731,7 @@ export function createApiApp(options = {}) {
       return
     }
 
+    // @public-route (Authenticated pre-step-up MFA TOTP enrollment prior to acr=2 elevation)
     if (
       (pathname === '/v1/auth/mfa/totp/enroll' || pathname === '/api/v1/auth/mfa/totp/enroll') &&
       req.method === 'POST'
@@ -708,6 +774,7 @@ export function createApiApp(options = {}) {
       return
     }
 
+    // @public-route (Authenticated pre-step-up MFA challenge verification prior to acr=2 elevation)
     if (
       (pathname === '/v1/auth/mfa/verify' || pathname === '/api/v1/auth/mfa/verify') &&
       req.method === 'POST'
@@ -804,23 +871,64 @@ export function createApiApp(options = {}) {
     ) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
-      if (actor.app_role !== 'super_admin') {
-        sendProblem(res, {
-          status: 403,
-          code: 'FORBIDDEN_TENANT_SWITCH',
-          detail: 'Only super_admin can switch active tenant context',
-        })
+      let body
+      try {
+        body = await readJsonBody(req)
+      } catch (err) {
+        sendProblem(res, { status: 400, code: 'TENANT_SWITCH_ERROR', detail: err.message })
         return
       }
-      const mfaCheck = sessionManager.validateMfaAssurance(actor)
-      if (!mfaCheck.valid) {
-        sendProblem(res, { status: 403, code: 'STEP_UP_REQUIRED', detail: mfaCheck.reason })
+      const targetTenantId = String(body.tenantId || '').trim()
+      try {
+        await enforce({
+          req,
+          actor,
+          resource: 'org_admin',
+          action: 'update',
+          path: pathname,
+          tenantId: targetTenantId || actor.tenant_id,
+          approvals: Array.isArray(body.approvals) ? body.approvals : [],
+          purpose: 'admin',
+          legacyEvaluator: async () => {
+            if (actor.app_role !== 'super_admin') {
+              return {
+                allow: false,
+                status: 403,
+                code: 'FORBIDDEN_TENANT_SWITCH',
+                rule: 'deny_non_super_admin_tenant_switch',
+                policy_ver: DEFAULT_POLICY_VER,
+                reason: 'Only super_admin can switch active tenant context',
+              }
+            }
+            const mfaCheck = sessionManager.validateMfaAssurance(actor)
+            if (!mfaCheck.valid) {
+              return {
+                allow: false,
+                status: 403,
+                code: 'STEP_UP_REQUIRED',
+                rule: 'deny_mfa_step_up_required',
+                policy_ver: DEFAULT_POLICY_VER,
+                reason: mfaCheck.reason,
+              }
+            }
+            return {
+              allow: true,
+              rule: 'allow_super_admin_switch_tenant',
+              policy_ver: DEFAULT_POLICY_VER,
+              reason: 'Permitted',
+            }
+          },
+        })
+      } catch (err) {
+        sendProblem(res, {
+          status: err?.status || 403,
+          code: err?.code || 'FORBIDDEN_TENANT_SWITCH',
+          detail: err?.message || 'Tenant switch denied by policy engine',
+        })
         return
       }
 
       try {
-        const body = await readJsonBody(req)
-        const targetTenantId = String(body.tenantId || '').trim()
         const existingTenant =
           targetTenantId === '00000000-0000-0000-0000-000000000000'
             ? await store.ensureTenantRecord(targetTenantId)
@@ -864,6 +972,7 @@ export function createApiApp(options = {}) {
     // -------------------------------------------------------------------------
     // Capabilities Endpoint: GET /v1/capabilities (Blueprint §3.5, §4.1)
     // -------------------------------------------------------------------------
+    // @public-route (Authenticated self-session UI capability catalog derived from verified session)
     if (
       (pathname === '/v1/capabilities' || pathname === '/api/v1/capabilities') &&
       req.method === 'GET'
@@ -907,8 +1016,11 @@ export function createApiApp(options = {}) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
       const dec = await enforcePdpWithAudit({
+        req,
         res,
         pdp,
+        enforce,
+        path: pathname,
         store,
         actor,
         resource: 'audit',
@@ -965,8 +1077,11 @@ export function createApiApp(options = {}) {
       }
 
       const dec = await enforcePdpWithAudit({
+        req,
         res,
         pdp,
+        enforce,
+        path: pathname,
         store,
         actor,
         resource: 'patient_directory',
@@ -990,6 +1105,7 @@ export function createApiApp(options = {}) {
         url,
         store,
         pdp,
+        enforce,
         signer,
         consentService,
         gatewayService,
@@ -1008,6 +1124,7 @@ export function createApiApp(options = {}) {
         store,
         sessionManager,
         consentService,
+        enforce,
         resolveActorSession,
         readJsonBody,
       })
@@ -1018,6 +1135,7 @@ export function createApiApp(options = {}) {
     // -------------------------------------------------------------------------
     // Real-Time Hub & SSE Streaming Routes (N6, F-07, G-06; ADR-2)
     // -------------------------------------------------------------------------
+    // @public-route (Authenticated non-PHI tenant-scoped real-time SSE stream)
     if ((pathname === '/v1/events' || pathname === '/api/v1/events') && req.method === 'GET') {
       const session = await resolveActorSession(req, res)
       if (!session) return
@@ -1025,6 +1143,7 @@ export function createApiApp(options = {}) {
       return
     }
 
+    // @public-route (Authenticated non-PHI tenant-scoped polling sync)
     if ((pathname === '/v1/sync' || pathname === '/api/v1/sync') && req.method === 'GET') {
       const session = await resolveActorSession(req, res)
       if (!session) return
@@ -1032,6 +1151,7 @@ export function createApiApp(options = {}) {
       return
     }
 
+    // @public-route (Authenticated non-PHI tenant-scoped snapshot sync)
     if (
       (pathname === '/v1/sync/snapshot' || pathname === '/api/v1/sync/snapshot') &&
       req.method === 'GET'
@@ -1045,6 +1165,7 @@ export function createApiApp(options = {}) {
     // -------------------------------------------------------------------------
     // Canary Controller & SLO Routes (N4, N8; Blueprint §3.4, §3.8, §5.3)
     // -------------------------------------------------------------------------
+    // @public-route (Public rollout status probe)
     if (
       (pathname === '/v1/canary/status' || pathname === '/api/v1/canary/status') &&
       req.method === 'GET'
@@ -1054,6 +1175,7 @@ export function createApiApp(options = {}) {
       return
     }
 
+    // @public-route (Public signed canary rollout manifest)
     if (
       (pathname === '/v1/canary/manifest' || pathname === '/api/v1/canary/manifest') &&
       req.method === 'GET'
@@ -1070,8 +1192,11 @@ export function createApiApp(options = {}) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
       const decision = await enforcePdpWithAudit({
+        req,
         res,
         pdp,
+        enforce,
+        path: pathname,
         store,
         actor,
         resource: 'canary',
@@ -1103,8 +1228,11 @@ export function createApiApp(options = {}) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
       const decision = await enforcePdpWithAudit({
+        req,
         res,
         pdp,
+        enforce,
+        path: pathname,
         store,
         actor,
         resource: 'canary',
@@ -1149,8 +1277,11 @@ export function createApiApp(options = {}) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
       const decision = await enforcePdpWithAudit({
+        req,
         res,
         pdp,
+        enforce,
+        path: pathname,
         store,
         actor,
         resource: 'canary',
@@ -1206,6 +1337,8 @@ export function createApiApp(options = {}) {
     gatewayService,
     sessionManager,
     pdp,
+    enforce,
+    shadowDiffs,
     signer,
     merkleAnchorer,
     realtimeHub,

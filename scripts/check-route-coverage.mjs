@@ -51,19 +51,40 @@ for (const relPath of ROUTE_FILES) {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
-    if (!line.includes('if (')) continue
+    if (/\breturn\s+false\b|^\s*(?:const|let|var|return)\b/.test(line)) continue
+    const prevLine = i > 0 ? lines[i - 1] : ''
+    const prev2Line = i > 1 ? lines[i - 2] : ''
+    const contPrev1 = /(?:if\s*\(|&&|\|\|)\s*$/.test(prevLine)
+    const contPrev2 = /(?:if\s*\(|&&|\|\|)\s*$/.test(prev2Line) && /(?:&&|\|\|)\s*$/.test(prevLine)
+    const isRouteCondition = /\bif\s*\(/.test(line) || contPrev1 || contPrev2
+    if (!isRouteCondition) continue
     let match
-    ROUTE_MATCH_REGEX.lastIndex = 0
-    while ((match = ROUTE_MATCH_REGEX.exec(line)) !== null) {
+    const lineMatches = [...line.matchAll(ROUTE_MATCH_REGEX)]
+    for (match of lineMatches) {
       const routePath = match[1] || `${match[2]}*`
-      if (routePath === '/api/' || routePath === '/bff/' || routePath === '/v1/') continue
+      if (['/api/', '/bff/', '/v1/', '/api/*', '/bff/*', '/v1/*'].includes(routePath)) continue
 
-      const block = lines.slice(i, Math.min(i + 45, lines.length)).join('\n')
-      const hasPep = /\benforce\s*\(|\bpdp\.evaluate\s*\(/.test(block)
+      // Scan forward until the next top-level route branch (up to 150 lines for multi-auth handlers)
+      let endIdx = Math.min(i + 150, lines.length)
+      for (let j = i + 1; j < endIdx; j++) {
+        const nextHeader = lines.slice(Math.max(0, j - 1), j + 1).join(' ')
+        const hasNextRoute = lines[j].match(ROUTE_MATCH_REGEX) !== null
+        if (/\bif\s*\(/.test(nextHeader) && hasNextRoute) {
+          endIdx = j
+          break
+        }
+      }
+
+      const block = lines.slice(i, endIdx).join('\n')
+      const hasPep =
+        /\b(?:enforce|enforceRoute|enforceActor|enforcePdpWithAudit)\s*\(|\bpdp\.evaluate\s*\(/.test(
+          block,
+        )
       const hasLegacyGuard = /\brequireActor\s*\(|\bresolveActorSession\s*\(/.test(block)
+      const commentWindow = lines.slice(Math.max(0, i - 4), i + 1).join('\n')
       const isPublic =
         REVIEWED_PUBLIC_ROUTES.has(routePath) ||
-        /@public-route/.test(lines[Math.max(0, i - 1)] || '')
+        /@(?:public|reviewed|self-session)-route\b/.test(commentWindow)
 
       results.push({
         file: relPath,

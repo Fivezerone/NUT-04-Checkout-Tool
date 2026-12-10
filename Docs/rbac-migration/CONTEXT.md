@@ -1,15 +1,15 @@
 # L0 `CONTEXT.md` — RBAC Zero-Trust Migration Handoff
 
-> **Last updated:** 2026-12-10 · **Phase:** Wave 1 Exit / Wave 2 Entry (`RB-01, RB-02, RB-03, RB-04, RB-06, RB-12, RB-17, RB-18` enforced) · **Branch:** `rbac/zero-trust-roles`
+> **Last updated:** 2026-12-10 · **Phase:** Wave 2 Exit (`T-2.1`–`T-2.3` complete: `RB-05, RB-10, RB-15` enforced) / Wave 3 Entry · **Branch:** `rbac/zero-trust-roles`
 
 ---
 
-## State of the World (Wave 1 Exit Summary)
+## State of the World (Wave 2 Exit Summary)
 
-- **Wave 0 & Wave 1 Complete:**
-  - `openpolicyagent/opa:1.4.2` pinned by digest in `docker/toolchain.Dockerfile`; `.\bin\nut.ps1 opa test docs/rbac-migration/bundle/nutriscore_rbac_bundle/policy -v` passes **55/55**.
-  - **P0 Findings Enforced & Verified:** `RB-01` (DPT auth + DPoP/OIDC + subject-bound C1), `RB-02` (session-derived consent/telemetry/DSR routes + ownership check), `RB-03`/`RB-17`/`DD-11` (statutory `C1`–`C4` semantics, I5 independent revocation, zero 30s positive cache, extension C2 revoke preserves C1 DPT), `RB-04` (action-aware PDP, licensed `writing_clinician` signing, mandatory C1 compile consent, prod `OPA_URL` fail-closed), `RB-06` (`GET /v1/patients` clinical-only, `GET /v1/targets` patient self-scoped), `RB-12` (`UNKNOWN_ROLE` fail-closed, `/v1/auth/session` deleted, `AuthContext` `tenant_admin` fallback removed), `RB-18` (authenticated + PDP `/v1/metrics`, `/v1/consent/*`, `/v1/canary/*` without `strictAuth` bypass).
-  - Security regression suite `src/ui/src/app/__tests__/wave1-security-regressions.test.ts` (17 tests) + `S1`–`S10` + 7 legacy characterization flows green.
+- **Wave 0, Wave 1 & Wave 2 Complete:**
+  - `openpolicyagent/opa:1.4.2` pinned by digest in `docker/toolchain.Dockerfile` AND configured as `opa` service in `compose.yaml` (`policy/` mounted read-only); `npm run check:opa` (`60/60` Rego tests) and `npm run check:routes` (`89` route branches scanned, **0 unguarded**) are wired into `package.json` `"ci"` (**22 total CI gates**).
+  - **Enforced Findings Through Wave 2:** All Wave 1 P0s (`RB-01`, `RB-02`, `RB-03`, `RB-04`, `RB-06`, `RB-12`, `RB-17`, `RB-18`) PLUS Wave 2 (`RB-05` unified `policy-middleware.mjs` `enforce()` PEP wired across `server.mjs`, `router.mjs`, `cad-routes.mjs` with `SHIM-02` `shadow->enforce`; `RB-10` `hash_version` 1/2 WORM audit verifier + T0 read fail-closed `500 AUDIT_UNAVAILABLE`; `RB-15` unified `SELF_COSIGN_FORBIDDEN` + `P10_FOUR_EYES` platform tenant-switch enforcement).
+  - Wave 2 tests (`wave2-audit-and-pep.test.ts`: 6 tests including live `opa run --server` shadow diffs, enforce mode denials/allows, and OPA-unreachable fail closed) + `Docs/adr/016-opa-pep-and-edge-auth.md` landed.
 - **Working tree note:** Uncommitted pre-existing `Docs/` reorganization + `src/extension.rar` on `rbac/zero-trust-roles` — kept untouched.
 - **Deployment context (confirmed):** Local dev/CI only (no live pilot DB, no production Keycloak users or consent rows yet).
 
@@ -17,9 +17,9 @@
 
 ## Next Three Actions
 
-1. **Wave 2 `T-2.2` (RB-05, RB-18):** Adapt `policy/{authz.rego, sod.rego, data.json, authz_test.rego}`, wire `opa:1.4.2` service in `compose.yaml`, build `services/api/src/bff/policy-middleware.mjs` (`enforce()`, `createOpaClient()`), wrap routes in shadow mode (`SHIM-02`), and populate `L11` (`shadow-diff.md`).
-2. **Wave 2 `T-2.3`:** Flip `OPA_ENFORCE_<GROUP>` route groups to enforce after 0 unexplained diffs in `L11`, enable `check-route-coverage.mjs --enforce` in CI, and write `docs/adr/016-opa-pep-and-edge-auth.md`.
-3. **Wave 3 `T-3.1`:** Build `config/rbac/registry.json` SSOT + `scripts/generate-rbac-artifacts.mjs` + `scripts/check-rbac-drift.mjs`.
+1. **Wave 3 `T-3.1` (SSOT Registry & Generator):** Create `config/rbac/registry.json` (18 human `role:*`, `svc:*`, SoD pairs, zones, tiers, consent gates), `scripts/generate-rbac-artifacts.mjs` (generating `policy/data.json`, TypeScript unions, `claims.schema.json`, capabilities/nav/masks keys, Keycloak role definitions, SQL role seeds), and `scripts/check-rbac-drift.mjs` (wired into `ci`).
+2. **Wave 3 `T-3.2` (DB & Keycloak Identity Expand):** Write `dbmate` migrations `0010` + `0012` (`iam.roles`, `iam.role_assignments` + SoD trigger, `iam.org_kind`, `clinical.treatment_relationships`, `apply_tenant_wall` re-applied across all wall tables with no `super_admin` bypass), update `infra/keycloak-realm.json` (18 roles + `org_kind` mapper + synthetic `@example.test` users), add `SHIM-01` in `oidc.mjs`.
+3. **Wave 3 `T-3.3` (CAD UI, W7 Provisioning & Matrix Tests):** Update `masks.mjs`, `capabilities.mjs`, `navigation.ts`, `UserManagementView.tsx`, W7 clinical-lead KMPDC attestation + dual-control provisioning workflow, migrate legacy tests, verify CAD bundle `<= 110 KB` gz and `S5`.
 
 ---
 
