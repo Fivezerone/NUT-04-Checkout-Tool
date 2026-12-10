@@ -361,9 +361,10 @@ export async function handleBffRoutes({
     const dec = await pdp.evaluate({
       actor,
       resource: 'clinical_profile',
-      action: 'write',
+      action: 'sign',
+      tenantId: actor.tenant_id,
       consentRef: body.c1_consent_ref || body.consent_ref || null,
-      requiredPurpose: body.c1_consent_ref || body.consent_ref ? 'C1' : null,
+      requiredPurpose: 'C1',
       subjectRef: body.patient_uuid || null,
       requireLicence: true,
     })
@@ -518,7 +519,7 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/clinical/adaptation/evaluate' && method === 'POST') {
-    const dec = await pdp.evaluate({ actor, resource: 'adaptation_proposal', action: 'write' })
+    const dec = await pdp.evaluate({ actor, resource: 'adaptation_proposal', action: 'propose' })
     if (!dec.allow) {
       sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
       return true

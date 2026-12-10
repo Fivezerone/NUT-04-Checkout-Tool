@@ -223,6 +223,7 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
     // 2. Compile profile & exchange Zone 2 Edge token (Zero Diagnosis / PII)
     const compileRes = await call('/api/bff/clinical/profile/compile', 'POST', {
       patient_uuid: patientUuid,
+      c1_consent_ref: 'cr_c1_p2',
       canonical: ciaRes.body.canonical,
       clinician_constraints: ciaRes.body.proposed.proposals,
     })

@@ -19,9 +19,9 @@
 
 ## Next Three Actions
 
-1. **Wave 1 `T-1.4` (RB-04):** Action-aware `pdp.mjs` (`resource:action`), licensed `writing_clinician` decision on `profile/compile`, and fail-closed prod guard.
-2. **Wave 1 `T-1.5` (RB-06, RB-12, RB-18):** Fail-closed OIDC/CAD role resolution, delete `/v1/auth/session` dev mint, scope `/v1/targets` & `/v1/patients`, authenticate `/v1/consent/*` & `/v1/canary/*`.
-3. **Wave 2 `T-2.1` (RB-10, RB-15):** Audit hash versioning (`v1`/`v2`), fail-closed T0 read audit, unified `SELF_COSIGN_FORBIDDEN`.
+1. **Wave 1 `T-1.5` (RB-06, RB-12, RB-18):** Fail-closed OIDC/CAD role resolution, delete `/v1/auth/session` dev mint, scope `/v1/targets` & `/v1/patients`, authenticate `/v1/consent/*` & `/v1/canary/*`.
+2. **Wave 2 `T-2.1` (RB-10, RB-15):** Audit hash versioning (`v1`/`v2`), fail-closed T0 read audit, unified `SELF_COSIGN_FORBIDDEN`.
+3. **Wave 2 `T-2.2` (RB-05):** Deploy OPA 1.4.2 service, `policy/` bundle, `policy-middleware.mjs` shadow PEP across all route groups, and `L11` shadow diff logging.
 
 ---
 

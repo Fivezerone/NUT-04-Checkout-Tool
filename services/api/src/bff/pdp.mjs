@@ -2,40 +2,135 @@
 // Policy Decision Point (PDP) integrating OPA HTTP evaluation with fail-closed local Rego-equivalent fallback.
 // References: Spec §5.4 (Default-deny PEPs), §4.1 (I4 anti-discrimination).
 
-const ROLE_ALLOW_MATRIX = {
-  super_admin: new Set(['tenant', 'staff', 'audit_meta', 'canary', 'platform']),
-  compliance_auditor: new Set(['audit', 'audit_meta', 'consent', 'dsr', 'staff']),
-  tenant_admin: new Set(['tenant', 'staff', 'billing', 'audit', 'consent', 'health_mode']),
-  writing_clinician: new Set([
-    'clinical_profile',
-    'clinical_ingestion',
-    'clinical_digest',
-    'patient_directory',
-    'target',
-    'health_mode',
-    'patient_link',
-    'consent',
-    'dsr',
-    'adaptation_proposal',
-    'care_log',
-  ]),
-  viewing_dietician: new Set([
-    'clinical_profile',
-    'clinical_digest',
-    'patient_directory',
-    'target',
-    'health_mode',
-    'patient_link',
-    'consent',
-    'care_log',
-  ]),
-  commercial_stakeholder: new Set(['enclave_retail', 'enclave_payer']),
-  patient: new Set(['consent', 'dsr', 'telemetry_viewer', 'token_exchange', 'patient_self']),
-  service: new Set(['telemetry_ingest', 'token_exchange', 'pipeline_etl', 'audit_anchor']),
+const ROLE_ACTION_ALLOW_MATRIX = {
+  super_admin: {
+    tenant: new Set(['read', 'write', 'create', 'update']),
+    staff: new Set(['read', 'write', 'invite', 'update']),
+    audit_meta: new Set(['read']),
+    canary: new Set(['read', 'write']),
+    platform: new Set(['read', 'write']),
+  },
+  compliance_auditor: {
+    audit: new Set(['read']),
+    audit_meta: new Set(['read']),
+    consent: new Set(['read']),
+    dsr: new Set(['read', 'write']),
+    staff: new Set(['read', 'invite', 'propose']),
+  },
+  'role:hospital_compliance_admin': {
+    audit: new Set(['read']),
+    audit_meta: new Set(['read']),
+    consent: new Set(['read']),
+    dsr: new Set(['read', 'write']),
+    staff: new Set(['read', 'invite', 'propose']),
+  },
+  tenant_admin: {
+    tenant: new Set(['read', 'write', 'update']),
+    staff: new Set(['read', 'invite', 'update']),
+    billing: new Set(['read', 'write', 'update']),
+    audit: new Set(['read']),
+    consent: new Set(['read']),
+    health_mode: new Set(['read']),
+  },
+  writing_clinician: {
+    clinical_profile: new Set([
+      'read',
+      'write',
+      'sign',
+      'compile',
+      'create',
+      'update',
+      'approve',
+      'propose',
+    ]),
+    clinical_ingestion: new Set(['read', 'write']),
+    clinical_digest: new Set(['read', 'export']),
+    patient_directory: new Set(['read']),
+    target: new Set(['read', 'write', 'create', 'cosign', 'approve']),
+    health_mode: new Set(['read', 'write']),
+    patient_link: new Set(['read', 'write', 'create']),
+    consent: new Set(['read', 'create', 'revoke']),
+    dsr: new Set(['read', 'write']),
+    adaptation_proposal: new Set(['read', 'write', 'propose', 'approve']),
+    care_log: new Set(['read', 'write']),
+  },
+  'role:writing_clinician': {
+    clinical_profile: new Set([
+      'read',
+      'write',
+      'sign',
+      'compile',
+      'create',
+      'update',
+      'approve',
+      'propose',
+    ]),
+    clinical_ingestion: new Set(['read', 'write']),
+    clinical_digest: new Set(['read', 'export']),
+    patient_directory: new Set(['read']),
+    target: new Set(['read', 'write', 'create', 'cosign', 'approve']),
+    health_mode: new Set(['read', 'write']),
+    patient_link: new Set(['read', 'write', 'create']),
+    consent: new Set(['read', 'create', 'revoke']),
+    dsr: new Set(['read', 'write']),
+    adaptation_proposal: new Set(['read', 'write', 'propose', 'approve']),
+    care_log: new Set(['read', 'write']),
+  },
+  viewing_dietician: {
+    clinical_profile: new Set(['read', 'propose']),
+    clinical_digest: new Set(['read', 'export']),
+    patient_directory: new Set(['read']),
+    target: new Set(['read']),
+    health_mode: new Set(['read']),
+    patient_link: new Set(['read']),
+    consent: new Set(['read']),
+    care_log: new Set(['read', 'write']),
+    adaptation_proposal: new Set(['read', 'propose']),
+  },
+  'role:clinical_staff_dietitian': {
+    clinical_profile: new Set(['read', 'propose']),
+    clinical_digest: new Set(['read', 'export']),
+    patient_directory: new Set(['read']),
+    target: new Set(['read']),
+    health_mode: new Set(['read']),
+    patient_link: new Set(['read']),
+    consent: new Set(['read']),
+    care_log: new Set(['read', 'write']),
+    adaptation_proposal: new Set(['read', 'propose']),
+  },
+  commercial_stakeholder: {
+    enclave_retail: new Set(['read']),
+    enclave_payer: new Set(['read']),
+  },
+  'role:retailer_enclave_consumer': {
+    enclave_retail: new Set(['read']),
+  },
+  patient: {
+    consent: new Set(['read', 'create', 'revoke']),
+    dsr: new Set(['read', 'write']),
+    telemetry_viewer: new Set(['read']),
+    token_exchange: new Set(['write']),
+    patient_self: new Set(['read']),
+  },
+  'role:patient': {
+    consent: new Set(['read', 'create', 'revoke']),
+    dsr: new Set(['read', 'write']),
+    telemetry_viewer: new Set(['read']),
+    token_exchange: new Set(['write']),
+    patient_self: new Set(['read']),
+  },
+  service: {
+    telemetry_ingest: new Set(['write']),
+    token_exchange: new Set(['write']),
+    pipeline_etl: new Set(['read', 'write']),
+    audit_anchor: new Set(['read', 'write']),
+  },
 }
 
 const STEP_UP_REQUIRED_ACTIONS = new Set([
   'write',
+  'sign',
+  'approve',
   'cosign',
   'revoke',
   'erasure',
@@ -46,12 +141,21 @@ const STEP_UP_REQUIRED_ACTIONS = new Set([
   'export',
 ])
 
+const CLINICAL_WRITE_RESOURCES = new Set([
+  'clinical_profile',
+  'clinical_ingestion',
+  'target',
+  'adaptation_proposal',
+])
+const CLINICAL_WRITE_ACTIONS = new Set(['write', 'sign', 'compile', 'cosign', 'approve', 'create'])
+
 export class PolicyDecisionPoint {
   constructor(options = {}) {
     this.opaUrl = options.opaUrl || process.env.OPA_URL || ''
     this.policyVersion = options.policyVersion || 'opa@2026-12'
     this.consentService = options.consentService || null
     this.sessionManager = options.sessionManager || null
+    this.allowLocalFallbackInTest = Boolean(options.allowLocalFallbackInTest)
   }
 
   /**
@@ -144,14 +248,35 @@ export class PolicyDecisionPoint {
       }
     }
 
-    // Deterministic built-in Rego-equivalent policy (default deny)
-    const allowedResources = ROLE_ALLOW_MATRIX[actor.app_role]
-    if (!allowedResources || !allowedResources.has(resource)) {
+    // Fail closed in production if external OPA sidecar is not configured
+    if (!this.opaUrl) {
+      if (process.env.NODE_ENV === 'production' && !this.allowLocalFallbackInTest) {
+        const err = new Error(
+          'OPA_REQUIRED_IN_PROD: External OPA policy engine (OPA_URL) is required in production',
+        )
+        err.code = 'OPA_REQUIRED_IN_PROD'
+        err.statusCode = 503
+        throw err
+      }
+    }
+
+    // Deterministic built-in Rego-equivalent action-aware policy (default deny; dev/test fallback)
+    const roleResources = ROLE_ACTION_ALLOW_MATRIX[actor.app_role]
+    const allowedActions = roleResources ? roleResources[resource] : null
+    if (!roleResources) {
       return {
         allow: false,
-        rule: 'deny_rbac_resource',
+        rule: 'deny_rbac_unknown_role',
         policy_ver: this.policyVersion,
-        reason: `Role ${actor.app_role} is not permitted on resource ${resource}`,
+        reason: `Role ${actor.app_role} is not permitted`,
+      }
+    }
+    if (!allowedActions || !allowedActions.has(action)) {
+      return {
+        allow: false,
+        rule: 'deny_rbac_resource_action',
+        policy_ver: this.policyVersion,
+        reason: `Role ${actor.app_role} is not permitted on ${resource}:${action}`,
       }
     }
 
@@ -193,7 +318,9 @@ export class PolicyDecisionPoint {
     // MFA step-up for privileged non-patient actions
     if (
       actor.app_role !== 'patient' &&
+      actor.app_role !== 'role:patient' &&
       actor.app_role !== 'service' &&
+      !String(actor.app_role).startsWith('svc:') &&
       STEP_UP_REQUIRED_ACTIONS.has(action)
     ) {
       const acr = Number(actor.acr || 0)
@@ -211,8 +338,15 @@ export class PolicyDecisionPoint {
       }
     }
 
-    // Writing clinician licence verification
-    if (requireLicence && actor.app_role === 'writing_clinician' && !actor.lic_ok) {
+    // Writing clinician licence verification (mandatory for clinical writes/signing)
+    const needsClinicalLicence =
+      requireLicence ||
+      (CLINICAL_WRITE_RESOURCES.has(resource) && CLINICAL_WRITE_ACTIONS.has(action))
+    if (
+      needsClinicalLicence &&
+      (actor.app_role === 'writing_clinician' || actor.app_role === 'role:writing_clinician') &&
+      !actor.lic_ok
+    ) {
       return {
         allow: false,
         rule: 'deny_unverified_licence',

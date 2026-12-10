@@ -14,6 +14,7 @@ import type { AddressInfo } from 'node:net'
 import { createApiApp } from '../../../../../services/api/src/server.mjs'
 import { TelemetryStore } from '../../../../../services/api/src/store.mjs'
 import { ConsentRegisterService } from '../../../../../services/api/src/consent-register.mjs'
+import { PolicyDecisionPoint } from '../../../../../services/api/src/bff/pdp.mjs'
 import { HsmSigner } from '../../../../../services/api/src/crypto/hsm-signer.mjs'
 import { computeJwkThumbprint, createDpopProof, type JwkPublicKey } from '../../../../shared/dpop'
 
@@ -738,5 +739,193 @@ describe('Wave 1 T-1.3 (RB-03, RB-17, DD-11): C1-C4 taxonomy, I5 revocation & ex
 
     expect(wipeCount).toBe(1)
     expect(storageState.active_dpt_bounds).toBeUndefined()
+  })
+})
+
+describe('Wave 1 T-1.4 (RB-04): Action-aware PDP, licensed profile signing, mandatory C1 & fail-closed prod', () => {
+  it('rb04-dietitian-cannot-sign-profile & unlicensed clinician denied', async () => {
+    const h = await startTestApp()
+    try {
+      await h.app.consentService.registerConsent({
+        consent_ref: 'cr_rb04_c1',
+        patient_ref: 'patient-test-01',
+        purpose: 'C1',
+        notice_hash: createHash('sha256').update('notice-c1').digest('hex'),
+      })
+
+      const dietitian = await h.app.sessionManager.createSession({
+        userId: 'diet-test-01',
+        email: 'diet1@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'viewing_dietician',
+        acr: 2,
+        amr: ['pwd', 'otp'],
+      })
+      const unlicensedClinician = await h.app.sessionManager.createSession({
+        userId: 'doc-unlic-01',
+        email: 'unlic@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'writing_clinician',
+        licOk: false,
+        acr: 2,
+        amr: ['pwd', 'otp'],
+      })
+
+      const compilePayload = {
+        patient_uuid: 'patient-test-01',
+        c1_consent_ref: 'cr_rb04_c1',
+        canonical: { conditions: [{ code: 'I10', active: true }] },
+        clinician_constraints: [
+          {
+            nutrient: 'sodium_mg',
+            basis: 'per_day',
+            max: 1500,
+            mode: 'hard',
+            weight: 1.0,
+            rule: 'GL1-HTN-01',
+          },
+        ],
+      }
+
+      const dietCompile = await fetch(`${h.baseUrl}/bff/clinical/profile/compile`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `__Host-ns_sid=${dietitian.sid}`,
+          'x-ns-csrf': dietitian.csrf_secret,
+          Connection: 'close',
+        },
+        body: JSON.stringify(compilePayload),
+      })
+      expect(dietCompile.status).toBe(403)
+
+      const unlicCompile = await fetch(`${h.baseUrl}/bff/clinical/profile/compile`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `__Host-ns_sid=${unlicensedClinician.sid}`,
+          'x-ns-csrf': unlicensedClinician.csrf_secret,
+          Connection: 'close',
+        },
+        body: JSON.stringify(compilePayload),
+      })
+      expect(unlicCompile.status).toBe(403)
+
+      // Dietitian also cannot decide/approve adaptations (only propose)
+      const c1 = await seedPatientProfile(h.app, h.baseUrl, 'patient-test-01', 'cr_rb04_c1')
+      const propRes = await fetch(`${h.baseUrl}/bff/clinical/adaptation/evaluate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `__Host-ns_sid=${c1.sid}`,
+          'x-ns-csrf': c1.csrf_secret,
+          Connection: 'close',
+        },
+        body: JSON.stringify({
+          patient_uuid: 'patient-test-01',
+          adherence_4w_median: 0.4,
+          current_constraints: [{ nutrient: 'sodium_mg', max: 1500 }],
+        }),
+      })
+      const propJson = await propRes.json()
+      const dietDecide = await fetch(`${h.baseUrl}/bff/clinical/adaptation/decide`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `__Host-ns_sid=${dietitian.sid}`,
+          'x-ns-csrf': dietitian.csrf_secret,
+          Connection: 'close',
+        },
+        body: JSON.stringify({ proposal_id: propJson.proposal_id, approve: true }),
+      })
+      expect(dietDecide.status).toBe(403)
+    } finally {
+      await h.close()
+    }
+  })
+
+  it('rb04-compile-requires-c1-consent: rejects profile compile if c1_consent_ref omitted, wrong purpose, or wrong patient', async () => {
+    const h = await startTestApp()
+    try {
+      const c1 = await h.app.sessionManager.createSession({
+        userId: 'clinician-test-01',
+        email: 'clinician1@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'writing_clinician',
+        licOk: true,
+        acr: 2,
+        amr: ['pwd', 'otp'],
+      })
+      await h.app.consentService.registerConsent({
+        consent_ref: 'cr_rb04_c2_only',
+        patient_ref: 'patient-test-01',
+        purpose: 'C2',
+        notice_hash: createHash('sha256').update('notice-c2').digest('hex'),
+      })
+      await h.app.consentService.registerConsent({
+        consent_ref: 'cr_rb04_other_p2',
+        patient_ref: 'patient-test-02',
+        purpose: 'C1',
+        notice_hash: createHash('sha256').update('notice-c1').digest('hex'),
+      })
+
+      const headers = {
+        'Content-Type': 'application/json',
+        Cookie: `__Host-ns_sid=${c1.sid}`,
+        'x-ns-csrf': c1.csrf_secret,
+        Connection: 'close',
+      }
+      const baseBody = {
+        patient_uuid: 'patient-test-01',
+        canonical: { conditions: [{ code: 'I10', active: true }] },
+        clinician_constraints: [
+          { nutrient: 'sodium_mg', basis: 'per_day', max: 1500, mode: 'hard', weight: 1.0 },
+        ],
+      }
+
+      const missingC1 = await fetch(`${h.baseUrl}/bff/clinical/profile/compile`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(baseBody),
+      })
+      expect(missingC1.status).toBe(403)
+
+      const wrongPurpose = await fetch(`${h.baseUrl}/bff/clinical/profile/compile`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ...baseBody, c1_consent_ref: 'cr_rb04_c2_only' }),
+      })
+      expect(wrongPurpose.status).toBe(403)
+
+      const wrongSubject = await fetch(`${h.baseUrl}/bff/clinical/profile/compile`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ...baseBody, c1_consent_ref: 'cr_rb04_other_p2' }),
+      })
+      expect(wrongSubject.status).toBe(403)
+    } finally {
+      await h.close()
+    }
+  })
+
+  it('rb04-prod-throws-without-opa-url: production PDP fails closed when OPA_URL is missing', async () => {
+    const prevEnv = process.env.NODE_ENV
+    const prevOpa = process.env.OPA_URL
+    process.env.NODE_ENV = 'production'
+    delete process.env.OPA_URL
+    try {
+      const pdp = new PolicyDecisionPoint({ opaUrl: '' })
+      await expect(
+        pdp.evaluate({
+          actor: { user_id: 'doc-1', app_role: 'writing_clinician', lic_ok: true, acr: 2, amr: ['otp'] },
+          resource: 'clinical_profile',
+          action: 'read',
+        }),
+      ).rejects.toThrow(/OPA_REQUIRED_IN_PROD/)
+    } finally {
+      if (prevEnv === undefined) delete process.env.NODE_ENV
+      else process.env.NODE_ENV = prevEnv
+      if (prevOpa !== undefined) process.env.OPA_URL = prevOpa
+    }
   })
 })
