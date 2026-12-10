@@ -210,7 +210,7 @@ export class TelemetryStore {
     const idx = current.findIndex((t) => t.target_id === targetId)
     if (idx < 0) return { error: 'NOT_FOUND' }
     if (current[idx].set_by === cosignerId) {
-      return { error: 'SELF_COSIGN_PROHIBITED' }
+      return { error: 'SELF_COSIGN_FORBIDDEN' }
     }
     const updated = {
       ...current[idx],
@@ -401,13 +401,28 @@ export class TelemetryStore {
   // --- Immutable SHA-256 WORM CAD Audit Log ---
 
   appendCadAudit(tenantId, fields) {
-    const list = this.cadAuditLogs.get(tenantId) || []
+    const hashVersion = fields.hash_version !== undefined ? Number(fields.hash_version) : 2
+    if (hashVersion === 2) {
+      if (!fields.policy_decision || !['allow', 'deny'].includes(String(fields.policy_decision))) {
+        throw new Error(
+          'AUDIT_MISSING_POLICY_DECISION: policy_decision (allow|deny) is mandatory for hash_version=2 audit rows',
+        )
+      }
+      if (!fields.policy_ver || !fields.policy_rule || !fields.purpose) {
+        throw new Error(
+          'AUDIT_MISSING_POLICY_ATTESTATION: policy_ver, policy_rule, and purpose are mandatory for hash_version=2 audit rows',
+        )
+      }
+    }
+    const effectiveTenant = tenantId || '00000000-0000-0000-0000-000000000000'
+    const list = this.cadAuditLogs.get(effectiveTenant) || []
     const last = list.length > 0 ? list[list.length - 1] : null
     const prevHash = last ? last.row_hash : INITIAL_PREV_HASH
     const entry = {
       event_id: randomUUID(),
-      tenant_id: tenantId,
+      tenant_id: effectiveTenant,
       seq: (last?.seq || 0) + 1,
+      hash_version: hashVersion,
       occurred_at: new Date().toISOString(),
       actor_id: fields.actor_id,
       actor_role: fields.actor_role,
@@ -418,12 +433,16 @@ export class TelemetryStore {
       resource_id: fields.resource_id,
       subject_ref: fields.subject_ref,
       reason: fields.reason,
+      purpose: fields.purpose || null,
+      policy_ver: fields.policy_ver || null,
+      policy_rule: fields.policy_rule || null,
+      policy_decision: fields.policy_decision || null,
       prev_hash: prevHash,
       row_hash: '',
     }
     entry.row_hash = computeCadAuditRowHash(entry, prevHash)
     list.push(entry)
-    this.cadAuditLogs.set(tenantId, list)
+    this.cadAuditLogs.set(effectiveTenant, list)
     return { ...entry }
   }
 

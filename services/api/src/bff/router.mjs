@@ -7,6 +7,7 @@
 
 import { randomUUID, createHash } from 'node:crypto'
 import { sendProblem } from './errors.mjs'
+import { DEFAULT_POLICY_VER, enforcePdpWithAudit, recordPolicyAudit } from './audit-pep.mjs'
 import { BoundedReplayCache, verifyDpopProof } from '../crypto/dpop-verifier.mjs'
 import { current90DayEpoch, deriveShopperId } from '../crypto/hsm-signer.mjs'
 import { ingestCanonicalClinicalData } from '../cia/fhir-mapper.mjs'
@@ -283,6 +284,12 @@ export async function handleBffRoutes({
           resource_id: issued.jti,
           subject_ref: patientUuid,
           reason: `Issued DPT for retailer=${retailerId}`,
+          purpose: 'care',
+          policy_ver: DEFAULT_POLICY_VER,
+          policy_rule: hasSessionCreds
+            ? 'allow_patient_token_exchange'
+            : 'allow_dpop_link_exchange',
+          policy_decision: 'allow',
         })
       }
 
@@ -319,11 +326,16 @@ export async function handleBffRoutes({
   // 2. /bff/clinical/* — Zone 1/4 Hospital CAD & EHR BFF
   // -------------------------------------------------------------------------
   if (path === '/bff/clinical/cia/ingest' && method === 'POST') {
-    const dec = await pdp.evaluate({ actor, resource: 'clinical_ingestion', action: 'write' })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'clinical_ingestion',
+      action: 'write',
+      tenantId: actor.tenant_id,
+    })
+    if (!dec) return true
     try {
       const t0 = Date.now()
       const body = await readJsonBody(req)
@@ -358,7 +370,10 @@ export async function handleBffRoutes({
 
   if (path === '/bff/clinical/profile/compile' && method === 'POST') {
     const body = await readJsonBody(req)
-    const dec = await pdp.evaluate({
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
       actor,
       resource: 'clinical_profile',
       action: 'sign',
@@ -367,11 +382,10 @@ export async function handleBffRoutes({
       requiredPurpose: 'C1',
       subjectRef: body.patient_uuid || null,
       requireLicence: true,
+      auditAllow: true,
+      failClosedOnAuditErr: true,
     })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    if (!dec) return true
     try {
       const prev = state.profiles.get(body.patient_uuid)
       const compiled = await compileClinicalProfile({
@@ -402,15 +416,22 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/clinical/digest' && (method === 'GET' || method === 'POST')) {
-    const dec = await pdp.evaluate({ actor, resource: 'clinical_digest', action: 'read' })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    const body = method === 'POST' ? await readJsonBody(req) : {}
+    const patientRef = body.patient_uuid || url.searchParams.get('patient_uuid') || null
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'clinical_digest',
+      action: 'read',
+      tenantId: actor.tenant_id,
+      subjectRef: patientRef,
+      failClosedOnAuditErr: true,
+    })
+    if (!dec) return true
     try {
-      const body = method === 'POST' ? await readJsonBody(req) : {}
-      const patientUuid =
-        body.patient_uuid || url.searchParams.get('patient_uuid') || 'patient-default'
+      const patientUuid = patientRef || 'patient-default'
       const adherence = computeWeeklyAdherence({
         items: body.items || [],
         constraints: body.constraints || [],
@@ -478,11 +499,16 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/clinical/care-logs' && method === 'POST') {
-    const dec = await pdp.evaluate({ actor, resource: 'care_log', action: 'write' })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'care_log',
+      action: 'write',
+      tenantId: actor.tenant_id,
+    })
+    if (!dec) return true
     const body = await readJsonBody(req)
     const patientUuid = body.patient_uuid
     const entry = {
@@ -501,12 +527,19 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/clinical/care-logs' && method === 'GET') {
-    const dec = await pdp.evaluate({ actor, resource: 'care_log', action: 'read' })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
     const patientUuid = url.searchParams.get('patient_uuid') || ''
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'care_log',
+      action: 'read',
+      tenantId: actor.tenant_id,
+      subjectRef: patientUuid || null,
+      failClosedOnAuditErr: true,
+    })
+    if (!dec) return true
     const cursor = Number(url.searchParams.get('cursor') || 0)
     const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit') || 20)))
     const logs = state.careLogs.get(patientUuid) || []
@@ -519,11 +552,16 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/clinical/adaptation/evaluate' && method === 'POST') {
-    const dec = await pdp.evaluate({ actor, resource: 'adaptation_proposal', action: 'propose' })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'adaptation_proposal',
+      action: 'propose',
+      tenantId: actor.tenant_id,
+    })
+    if (!dec) return true
     const body = await readJsonBody(req)
     const proposal = proposeAdaptation(body)
     const proposalId = randomUUID()
@@ -539,11 +577,16 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/clinical/adaptation/decide' && method === 'POST') {
-    const dec = await pdp.evaluate({ actor, resource: 'adaptation_proposal', action: 'write' })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
+      actor,
+      resource: 'adaptation_proposal',
+      action: 'write',
+      tenantId: actor.tenant_id,
+    })
+    if (!dec) return true
     const body = await readJsonBody(req)
     const existing = state.adaptations.get(body.proposal_id)
     if (!existing) {
@@ -558,13 +601,19 @@ export async function handleBffRoutes({
     existing.clinician_id = actor.user_id || actor.sub || 'clinician'
     existing.clinician_decided_at = new Date().toISOString()
     existing.decision_reason = body.reason || null
-    store.appendCadAudit?.(actor.tenant_id, {
+    await recordPolicyAudit(store, actor.tenant_id, {
       actor_id: actor.user_id || actor.sub || 'clinician',
       actor_role: actor.app_role,
+      session_id: actor.sid,
       action: body.approve ? 'ADAPTATION_APPROVED' : 'ADAPTATION_REJECTED',
+      mutation_type: 'update',
       resource_type: 'adaptation_proposals',
       resource_id: body.proposal_id,
       reason: body.reason || 'clinician_decision',
+      purpose: 'care',
+      policy_ver: dec.policy_ver,
+      policy_rule: dec.rule,
+      policy_decision: 'allow',
     })
     sendJson(res, 200, existing)
     return true
@@ -580,16 +629,16 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/state' && method === 'GET') {
-    const dec = await pdp.evaluate({
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
       actor,
       resource: 'consent',
       action: 'read',
       tenantId: actor.tenant_id,
     })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    if (!dec) return true
     const requestedSubject =
       url.searchParams.get('patient_ref') || url.searchParams.get('patient_uuid')
     const { subjectRef, error } = resolveConsentSubject(actor, requestedSubject)
@@ -612,16 +661,16 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/grant' && method === 'POST') {
-    const dec = await pdp.evaluate({
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
       actor,
       resource: 'consent',
       action: 'create',
       tenantId: actor.tenant_id,
     })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    if (!dec) return true
     const body = await readJsonBody(req)
     const { subjectRef, error } = resolveConsentSubject(
       actor,
@@ -662,6 +711,10 @@ export async function handleBffRoutes({
           resource_id: consent.consent_ref,
           subject_ref: subjectRef,
           reason: `Granted ${consent.purpose}`,
+          purpose: consent.purpose,
+          policy_ver: dec.policy_ver,
+          policy_rule: dec.rule,
+          policy_decision: 'allow',
         })
       }
       sendJson(res, 201, { ok: true, consent })
@@ -676,16 +729,16 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/revoke' && method === 'POST') {
-    const dec = await pdp.evaluate({
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
       actor,
       resource: 'consent',
       action: 'revoke',
       tenantId: actor.tenant_id,
     })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    if (!dec) return true
     const body = await readJsonBody(req)
     const existing = await consentService.getConsent(body.consent_ref)
     if (!existing) {
@@ -753,6 +806,10 @@ export async function handleBffRoutes({
         resource_id: revoked.consent_ref,
         subject_ref: revoked.patient_ref,
         reason: `Revoked ${revoked.purpose}`,
+        purpose: revoked.purpose,
+        policy_ver: dec.policy_ver,
+        policy_rule: dec.rule,
+        policy_decision: 'allow',
       })
     }
     sendJson(res, 200, {
@@ -767,16 +824,16 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/telemetry' && method === 'GET') {
-    const dec = await pdp.evaluate({
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
       actor,
       resource: 'telemetry_viewer',
       action: 'read',
       tenantId: actor.tenant_id,
     })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    if (!dec) return true
     if (url.searchParams.get('shopper_ref')) {
       sendProblem(res, {
         status: 403,
@@ -819,16 +876,16 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/dsr' && method === 'POST') {
-    const dec = await pdp.evaluate({
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
       actor,
       resource: 'dsr',
       action: 'write',
       tenantId: actor.tenant_id,
     })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    if (!dec) return true
     const body = await readJsonBody(req)
     const { subjectRef, error } = resolveConsentSubject(
       actor,
@@ -867,16 +924,16 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/dsr' && method === 'GET') {
-    const dec = await pdp.evaluate({
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
       actor,
       resource: 'dsr',
       action: 'read',
       tenantId: actor.tenant_id,
     })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    if (!dec) return true
     const requestedSubject =
       url.searchParams.get('patient_uuid') || url.searchParams.get('patient_ref')
     const { subjectRef, error } = resolveConsentSubject(actor, requestedSubject)
@@ -901,16 +958,18 @@ export async function handleBffRoutes({
   // -------------------------------------------------------------------------
   if (path === '/bff/enclave/t4/outcomes' && method === 'POST') {
     const body = await readJsonBody(req)
-    const dec = await pdp.evaluate({
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
       actor,
       resource: 'enclave_payer',
       action: 'read',
+      tenantId: actor.tenant_id,
       cohortEligibilityDecision: Boolean(body.cohort_eligibility_decision),
+      purpose: 'payer_outcome',
     })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    if (!dec) return true
     try {
       const payload = Array.isArray(body.cohort_records)
         ? buildEnclaveT4PayerReport({
@@ -931,15 +990,17 @@ export async function handleBffRoutes({
 
   if (path === '/bff/enclave/t5/retail-insights' && method === 'POST') {
     const body = await readJsonBody(req)
-    const dec = await pdp.evaluate({
+    const dec = await enforcePdpWithAudit({
+      res,
+      pdp,
+      store,
       actor,
       resource: 'enclave_retail',
       action: 'read',
+      tenantId: actor.tenant_id,
+      purpose: 'retail_insight',
     })
-    if (!dec.allow) {
-      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-      return true
-    }
+    if (!dec) return true
     try {
       const payload = Array.isArray(body.category_stats)
         ? buildEnclaveT5RetailReport({

@@ -3,6 +3,7 @@
 // Linking & Consents, Billing, Crypto-Shredding, Audit, and Role Insights.
 
 import { sendProblem } from '../bff/errors.mjs'
+import { DEFAULT_POLICY_VER, recordPolicyAudit } from '../bff/audit-pep.mjs'
 import { maskObject } from '../bff/masks.mjs'
 
 function sendJson(res, status, data) {
@@ -36,6 +37,19 @@ export async function handleCadRoutes({
     if (!actor) return null
 
     if (roles && !roles.includes(actor.app_role)) {
+      await recordPolicyAudit(store, actor.tenant_id, {
+        actor_id: actor.user_id,
+        actor_role: actor.app_role,
+        session_id: actor.sid,
+        action: `DENY:${path}:${method}`,
+        mutation_type: method === 'GET' ? 'read' : 'update',
+        resource_type: path,
+        reason: `Role ${actor.app_role} is not permitted for this operation`,
+        purpose: 'care',
+        policy_ver: DEFAULT_POLICY_VER,
+        policy_rule: 'deny_cad_role',
+        policy_decision: 'deny',
+      })
       sendProblem(res, {
         status: 403,
         code: 'FORBIDDEN_ROLE',
@@ -47,6 +61,19 @@ export async function handleCadRoutes({
     if (requireMfa) {
       const mfaCheck = sessionManager.validateMfaAssurance(actor)
       if (!mfaCheck.valid) {
+        await recordPolicyAudit(store, actor.tenant_id, {
+          actor_id: actor.user_id,
+          actor_role: actor.app_role,
+          session_id: actor.sid,
+          action: `DENY:${path}:${method}`,
+          mutation_type: method === 'GET' ? 'read' : 'update',
+          resource_type: path,
+          reason: mfaCheck.reason,
+          purpose: 'auth',
+          policy_ver: DEFAULT_POLICY_VER,
+          policy_rule: 'deny_mfa_step_up_required',
+          policy_decision: 'deny',
+        })
         sendProblem(res, {
           status: 403,
           code: mfaCheck.code || 'STEP_UP_REQUIRED',
@@ -57,6 +84,19 @@ export async function handleCadRoutes({
       }
     }
     if (requireLicence && actor.app_role === 'writing_clinician' && !actor.lic_ok) {
+      await recordPolicyAudit(store, actor.tenant_id, {
+        actor_id: actor.user_id,
+        actor_role: actor.app_role,
+        session_id: actor.sid,
+        action: `DENY:${path}:${method}`,
+        mutation_type: 'update',
+        resource_type: path,
+        reason: 'Writing clinician licence verification is required before clinical mutations',
+        purpose: 'care',
+        policy_ver: DEFAULT_POLICY_VER,
+        policy_rule: 'deny_unverified_licence',
+        policy_decision: 'deny',
+      })
       sendProblem(res, {
         status: 403,
         code: 'LICENCE_UNVERIFIED',
@@ -103,6 +143,10 @@ export async function handleCadRoutes({
       resource_type: 'tenants',
       resource_id: actor.tenant_id,
       reason: body.reason || 'Updated tenant configuration and privacy parameters',
+      purpose: 'admin',
+      policy_ver: DEFAULT_POLICY_VER,
+      policy_rule: 'allow_tenant_settings_update',
+      policy_decision: 'allow',
     })
     sendJson(res, 200, { ok: true, tenant: updated })
     return true
@@ -158,6 +202,10 @@ export async function handleCadRoutes({
       resource_type: 'tenant_members',
       resource_id: member.user_id,
       reason: `Provisioned ${body.role} invitation`,
+      purpose: 'admin',
+      policy_ver: DEFAULT_POLICY_VER,
+      policy_rule: 'allow_invite_staff',
+      policy_decision: 'allow',
     })
     sendJson(res, 201, { success: true, invite_id: member.user_id, member })
     return true
@@ -187,6 +235,10 @@ export async function handleCadRoutes({
       resource_type: 'tenant_members',
       resource_id: userId,
       reason: body.reason || `Updated member record (${body.status || 'licence'})`,
+      purpose: 'admin',
+      policy_ver: DEFAULT_POLICY_VER,
+      policy_rule: 'allow_update_staff',
+      policy_decision: 'allow',
     })
     sendJson(res, 200, { success: true, member: updated })
     return true
@@ -205,6 +257,37 @@ export async function handleCadRoutes({
       ],
     })
     if (!actor) return true
+    try {
+      await recordPolicyAudit(
+        store,
+        actor.tenant_id,
+        {
+          actor_id: actor.user_id,
+          actor_role: actor.app_role,
+          session_id: actor.sid,
+          action: 'ALLOW:target:read',
+          mutation_type: 'read',
+          resource_type: 'patient_targets',
+          subject_ref:
+            actor.app_role === 'patient' || actor.app_role === 'role:patient'
+              ? actor.user_id
+              : null,
+          reason: 'Read clinical targets',
+          purpose: 'care',
+          policy_ver: DEFAULT_POLICY_VER,
+          policy_rule: 'allow_target_read',
+          policy_decision: 'allow',
+        },
+        { failClosed: true },
+      )
+    } catch (err) {
+      sendProblem(res, {
+        status: 500,
+        code: 'AUDIT_UNAVAILABLE',
+        detail: `T0 target read failed closed: ${err.message}`,
+      })
+      return true
+    }
     const allTargets = await store.listTargets(actor.tenant_id)
     if (actor.app_role === 'patient' || actor.app_role === 'role:patient') {
       sendJson(
@@ -254,6 +337,10 @@ export async function handleCadRoutes({
       resource_id: created.target_id,
       subject_ref: created.subject_ref,
       reason: created.reason,
+      purpose: 'care',
+      policy_ver: DEFAULT_POLICY_VER,
+      policy_rule: 'allow_clinician_target_create',
+      policy_decision: 'allow',
     })
     sendJson(res, 201, created)
     return true
@@ -272,10 +359,24 @@ export async function handleCadRoutes({
       sendProblem(res, { status: 404, code: 'TARGET_NOT_FOUND', detail: 'Target not found' })
       return true
     }
-    if (result.error === 'SELF_COSIGN_PROHIBITED') {
+    if (result.error === 'SELF_COSIGN_FORBIDDEN' || result.error === 'SELF_COSIGN_PROHIBITED') {
+      await recordPolicyAudit(store, actor.tenant_id, {
+        actor_id: actor.user_id,
+        actor_role: actor.app_role,
+        session_id: actor.sid,
+        action: 'SELF_COSIGN_DENIED',
+        mutation_type: 'update',
+        resource_type: 'patient_targets',
+        resource_id: targetId,
+        reason: 'Self co-sign prohibited: second clinician required',
+        purpose: 'care',
+        policy_ver: DEFAULT_POLICY_VER,
+        policy_rule: 'deny_self_cosign_sod',
+        policy_decision: 'deny',
+      })
       sendProblem(res, {
         status: 403,
-        code: 'SELF_COSIGN_PROHIBITED',
+        code: 'SELF_COSIGN_FORBIDDEN',
         detail: 'A second verifying clinician must co-sign pending renal/paediatric targets',
       })
       return true
@@ -290,6 +391,10 @@ export async function handleCadRoutes({
       resource_id: targetId,
       subject_ref: result.target.subject_ref,
       reason: 'Clinical dual cosign verified',
+      purpose: 'care',
+      policy_ver: DEFAULT_POLICY_VER,
+      policy_rule: 'allow_peer_clinician_cosign',
+      policy_decision: 'allow',
     })
     sendJson(res, 200, result.target)
     return true
@@ -328,6 +433,10 @@ export async function handleCadRoutes({
       resource_type: 'health_modes',
       resource_id: saved.id,
       reason: `Updated health mode ${saved.code} v${saved.version}`,
+      purpose: 'care',
+      policy_ver: DEFAULT_POLICY_VER,
+      policy_rule: 'allow_save_health_mode',
+      policy_decision: 'allow',
     })
     sendJson(res, method === 'POST' ? 201 : 200, saved)
     return true
@@ -368,6 +477,10 @@ export async function handleCadRoutes({
       resource_type: 'patient_links',
       resource_id: item.code,
       reason: 'Generated single-use clinical patient linking code',
+      purpose: 'care',
+      policy_ver: DEFAULT_POLICY_VER,
+      policy_rule: 'allow_generate_patient_link',
+      policy_decision: 'allow',
     })
     sendJson(res, 201, { success: true, code: item.code, expires_at: item.expiresAt, link: item })
     return true
@@ -397,6 +510,10 @@ export async function handleCadRoutes({
       resource_type: 'consents',
       subject_ref: body.patientRef,
       reason: body.reason || 'Consent withdrawn under DPA s.32/s.40',
+      purpose: 'consent',
+      policy_ver: DEFAULT_POLICY_VER,
+      policy_rule: 'allow_revoke_consent',
+      policy_decision: 'allow',
     })
     sendJson(res, 200, { success: true, consent: revoked })
     return true
@@ -427,6 +544,10 @@ export async function handleCadRoutes({
       resource_type: 'clinical_records',
       subject_ref: shredToken,
       reason: body.reason || 'DPA s.40 right-to-erasure crypto-shredding executed',
+      purpose: 'dsr_erasure',
+      policy_ver: DEFAULT_POLICY_VER,
+      policy_rule: 'allow_crypto_shred',
+      policy_decision: 'allow',
     })
     sendJson(res, 200, { success: true, shred_token: shredToken })
     return true
@@ -483,6 +604,10 @@ export async function handleCadRoutes({
       resource_type: 'invoices',
       resource_id: result.invoice.id,
       reason: `Subscription renewal ${body.plan} initiated`,
+      purpose: 'billing',
+      policy_ver: DEFAULT_POLICY_VER,
+      policy_rule: 'allow_billing_stk',
+      policy_decision: 'allow',
     })
     sendJson(res, 200, { ok: true, ...result })
     return true

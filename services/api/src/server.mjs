@@ -23,6 +23,7 @@ import { verifyAuditLedger, verifyCadAuditLedger } from './audit/verifier.mjs'
 import { AuditMerkleAnchorer } from './audit/merkle-anchorer.mjs'
 import { HsmSigner } from './crypto/hsm-signer.mjs'
 import { sendProblem } from './bff/errors.mjs'
+import { DEFAULT_POLICY_VER, enforcePdpWithAudit, recordPolicyAudit } from './bff/audit-pep.mjs'
 import { RealtimeHub } from './sse/hub.mjs'
 import { CanaryController } from './canary/controller.mjs'
 import { handleCadRoutes } from './routes/cad-routes.mjs'
@@ -208,11 +209,16 @@ export function createApiApp(options = {}) {
     if (pathname === '/v1/metrics' || pathname === '/api/v1/metrics') {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
-      const dec = await pdp.evaluate({ actor, resource: 'audit_meta', action: 'read' })
-      if (!dec.allow) {
-        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-        return
-      }
+      const dec = await enforcePdpWithAudit({
+        res,
+        pdp,
+        store,
+        actor,
+        resource: 'audit_meta',
+        action: 'read',
+        tenantId: actor.tenant_id,
+      })
+      if (!dec) return
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
         JSON.stringify({
@@ -275,16 +281,16 @@ export function createApiApp(options = {}) {
     ) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
-      const dec = await pdp.evaluate({
+      const dec = await enforcePdpWithAudit({
+        res,
+        pdp,
+        store,
         actor,
         resource: 'consent',
         action: 'create',
         tenantId: actor.tenant_id,
       })
-      if (!dec.allow) {
-        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-        return
-      }
+      if (!dec) return
       return new Promise((resolve) => {
         let rawBody = ''
         req.on('data', (chunk) => {
@@ -329,16 +335,16 @@ export function createApiApp(options = {}) {
     ) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
-      const dec = await pdp.evaluate({
+      const dec = await enforcePdpWithAudit({
+        res,
+        pdp,
+        store,
         actor,
         resource: 'consent',
         action: 'revoke',
         tenantId: actor.tenant_id,
       })
-      if (!dec.allow) {
-        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-        return
-      }
+      if (!dec) return
       return new Promise((resolve) => {
         let rawBody = ''
         req.on('data', (chunk) => {
@@ -394,16 +400,16 @@ export function createApiApp(options = {}) {
     ) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
-      const dec = await pdp.evaluate({
+      const dec = await enforcePdpWithAudit({
+        res,
+        pdp,
+        store,
         actor,
         resource: 'consent',
         action: 'read',
         tenantId: actor.tenant_id,
       })
-      if (!dec.allow) {
-        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
-        return
-      }
+      if (!dec) return
       const parts = pathname.split('/')
       const consentRef = parts[parts.length - 1]
       try {
@@ -508,6 +514,10 @@ export function createApiApp(options = {}) {
           resource_type: 'auth_session',
           resource_id: session.sid,
           reason: `OIDC PKCE login (acr=${verifiedClaims.acr})`,
+          purpose: 'auth',
+          policy_ver: DEFAULT_POLICY_VER,
+          policy_rule: 'allow_oidc_pkce_login',
+          policy_decision: 'allow',
         })
 
         res.writeHead(200, {
@@ -631,6 +641,10 @@ export function createApiApp(options = {}) {
           mutation_type: 'create',
           resource_type: 'auth_session',
           reason: `Dispatched single-use 6-digit OTP to ${maskEmail(email)}`,
+          purpose: 'auth',
+          policy_ver: DEFAULT_POLICY_VER,
+          policy_rule: 'allow_mfa_email_otp',
+          policy_decision: 'allow',
         })
 
         res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -676,6 +690,10 @@ export function createApiApp(options = {}) {
           mutation_type: 'update',
           resource_type: 'auth_session',
           reason: 'Generated new TOTP authenticator enrollment key',
+          purpose: 'auth',
+          policy_ver: DEFAULT_POLICY_VER,
+          policy_rule: 'allow_mfa_totp_enroll',
+          policy_decision: 'allow',
         })
 
         res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -729,6 +747,10 @@ export function createApiApp(options = {}) {
             mutation_type: 'read',
             resource_type: 'auth_session',
             reason: 'Invalid or unenrolled TOTP / Email OTP verification code',
+            purpose: 'auth',
+            policy_ver: DEFAULT_POLICY_VER,
+            policy_rule: 'deny_invalid_mfa_code',
+            policy_decision: 'deny',
           })
           sendProblem(res, {
             status: 401,
@@ -755,6 +777,10 @@ export function createApiApp(options = {}) {
           mutation_type: 'update',
           resource_type: 'auth_session',
           reason: `Server-verified ${methodUsed} elevated session to acr=2`,
+          purpose: 'auth',
+          policy_ver: DEFAULT_POLICY_VER,
+          policy_rule: 'allow_mfa_step_up',
+          policy_decision: 'allow',
         })
 
         res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -821,6 +847,10 @@ export function createApiApp(options = {}) {
           resource_type: 'auth_session',
           resource_id: targetTenantId,
           reason: `Platform administrator switched active tenant context`,
+          purpose: 'admin',
+          policy_ver: DEFAULT_POLICY_VER,
+          policy_rule: 'allow_super_admin_switch_tenant',
+          policy_decision: 'allow',
         })
 
         res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -876,6 +906,17 @@ export function createApiApp(options = {}) {
     ) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
+      const dec = await enforcePdpWithAudit({
+        res,
+        pdp,
+        store,
+        actor,
+        resource: 'audit',
+        action: 'read',
+        tenantId: actor.tenant_id,
+        purpose: 'audit',
+      })
+      if (!dec) return
 
       const cadEntries = await store.listCadAudit(actor.tenant_id, 1000)
       const verification =
@@ -902,6 +943,19 @@ export function createApiApp(options = {}) {
         'role:clinical_lead',
       ])
       if (!clinicalDirectoryRoles.has(actor.app_role)) {
+        await recordPolicyAudit(store, actor.tenant_id, {
+          actor_id: actor.user_id,
+          actor_role: actor.app_role,
+          session_id: actor.sid,
+          action: 'DENY:patient_directory:read',
+          mutation_type: 'read',
+          resource_type: 'patient_directory',
+          reason: `${actor.app_role} is prohibited from clinical patient directory access`,
+          purpose: 'care',
+          policy_ver: DEFAULT_POLICY_VER,
+          policy_rule: 'deny_non_clinical_patient_directory',
+          policy_decision: 'deny',
+        })
         sendProblem(res, {
           status: 403,
           code: 'ACCESS_DENIED',
@@ -909,6 +963,18 @@ export function createApiApp(options = {}) {
         })
         return
       }
+
+      const dec = await enforcePdpWithAudit({
+        res,
+        pdp,
+        store,
+        actor,
+        resource: 'patient_directory',
+        action: 'read',
+        tenantId: actor.tenant_id,
+        failClosedOnAuditErr: true,
+      })
+      if (!dec) return
 
       const patients = await store.getPatientDirectory(actor.tenant_id)
       const masked = maskObject('patient_directory', actor.app_role, patients) || []
@@ -1003,11 +1069,17 @@ export function createApiApp(options = {}) {
     ) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
-      const decision = await pdp.evaluate({ actor, resource: 'canary', action: 'write' })
-      if (!decision.allow) {
-        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: decision.reason })
-        return
-      }
+      const decision = await enforcePdpWithAudit({
+        res,
+        pdp,
+        store,
+        actor,
+        resource: 'canary',
+        action: 'write',
+        tenantId: actor.tenant_id,
+        purpose: 'ops',
+      })
+      if (!decision) return
       try {
         const body = await readJsonBody(req)
         const result = canaryController.evaluateMetrics(body)
@@ -1030,11 +1102,17 @@ export function createApiApp(options = {}) {
     ) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
-      const decision = await pdp.evaluate({ actor, resource: 'canary', action: 'write' })
-      if (!decision.allow) {
-        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: decision.reason })
-        return
-      }
+      const decision = await enforcePdpWithAudit({
+        res,
+        pdp,
+        store,
+        actor,
+        resource: 'canary',
+        action: 'write',
+        tenantId: actor.tenant_id,
+        purpose: 'ops',
+      })
+      if (!decision) return
       try {
         const body = await readJsonBody(req)
         if (!body.flag) {
@@ -1070,11 +1148,17 @@ export function createApiApp(options = {}) {
     ) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
-      const decision = await pdp.evaluate({ actor, resource: 'canary', action: 'write' })
-      if (!decision.allow) {
-        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: decision.reason })
-        return
-      }
+      const decision = await enforcePdpWithAudit({
+        res,
+        pdp,
+        store,
+        actor,
+        resource: 'canary',
+        action: 'write',
+        tenantId: actor.tenant_id,
+        purpose: 'ops',
+      })
+      if (!decision) return
       try {
         const body = await readJsonBody(req)
         if (!body.flag || typeof body.stageIndex !== 'number') {

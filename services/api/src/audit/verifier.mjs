@@ -26,22 +26,48 @@ export function computeRowHash(entry, prevHash = INITIAL_PREV_HASH) {
 }
 
 export function computeCadAuditRowHash(entry, prevHash = INITIAL_PREV_HASH) {
-  const canonicalData = [
-    String(entry.seq),
-    String(entry.occurred_at),
-    String(entry.tenant_id),
-    String(entry.actor_id),
-    String(entry.actor_role),
-    String(entry.action),
-    String(entry.mutation_type),
-    String(entry.resource_type),
-    String(entry.resource_id ?? ''),
-    String(entry.subject_ref ?? ''),
-    String(entry.reason),
-    String(prevHash || INITIAL_PREV_HASH),
-  ].join('|')
+  const hashVersion = entry.hash_version !== undefined ? Number(entry.hash_version) : 1
+  if (hashVersion === 1) {
+    const canonicalV1 = [
+      String(entry.seq),
+      String(entry.occurred_at),
+      String(entry.tenant_id),
+      String(entry.actor_id ?? entry.actor_ref),
+      String(entry.actor_role),
+      String(entry.action),
+      String(entry.mutation_type),
+      String(entry.resource_type ?? entry.resource_ref ?? ''),
+      String(entry.resource_id ?? ''),
+      String(entry.subject_ref ?? ''),
+      String(entry.reason),
+      String(prevHash || INITIAL_PREV_HASH),
+    ].join('|')
+    return createHash('sha256').update(canonicalV1).digest('hex')
+  }
 
-  return createHash('sha256').update(canonicalData).digest('hex')
+  if (hashVersion === 2) {
+    const canonicalV2 = [
+      String(entry.seq),
+      String(entry.occurred_at),
+      String(entry.tenant_id),
+      String(entry.actor_id ?? entry.actor_ref),
+      String(entry.actor_role),
+      String(entry.action),
+      String(entry.mutation_type),
+      String(entry.resource_type ?? entry.resource_ref ?? ''),
+      String(entry.resource_id ?? ''),
+      String(entry.subject_ref ?? ''),
+      String(entry.reason),
+      String(entry.purpose ?? ''),
+      String(entry.policy_ver ?? ''),
+      String(entry.policy_rule ?? ''),
+      String(entry.policy_decision ?? ''),
+      String(prevHash || INITIAL_PREV_HASH),
+    ].join('|')
+    return createHash('sha256').update(canonicalV2).digest('hex')
+  }
+
+  throw new Error(`UNSUPPORTED_AUDIT_HASH_VERSION: ${entry.hash_version}`)
 }
 
 export function verifyCadAuditLedger(entries) {
@@ -74,6 +100,18 @@ export function verifyCadAuditLedger(entries) {
         checked: i,
         roots_verified: 0,
         reason: `prev_hash mismatch at seq ${entry.seq}`,
+      }
+    }
+    const hv = entry.hash_version !== undefined ? Number(entry.hash_version) : 1
+    if (
+      hv === 2 &&
+      (!entry.policy_ver || !entry.policy_rule || !entry.policy_decision || !entry.purpose)
+    ) {
+      return {
+        status: 'failed',
+        checked: i,
+        roots_verified: 0,
+        reason: `Missing v2 policy attestation fields at seq ${entry.seq}`,
       }
     }
     const recomputed = computeCadAuditRowHash(entry, expectedPrevHash)

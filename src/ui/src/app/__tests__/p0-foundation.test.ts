@@ -75,6 +75,10 @@ describe('Phase P0: HSM, Split Keys, Merkle WORM, PDP & Strict Auth', () => {
         action: 'PRESCRIBE_TARGET',
         resource_type: 'patient_targets',
         reason: 'Initial limit',
+        purpose: 'care',
+        policy_ver: 'nutriscore-rbac@2026-12-09',
+        policy_rule: 'allow_clinician_target_create',
+        policy_decision: 'allow',
       })
       store.appendCadAudit('tenant-01', {
         actor_id: 'clinician-01',
@@ -82,6 +86,10 @@ describe('Phase P0: HSM, Split Keys, Merkle WORM, PDP & Strict Auth', () => {
         action: 'READ_PROFILE',
         resource_type: 'clinical_records',
         reason: 'Consultation',
+        purpose: 'care',
+        policy_ver: 'nutriscore-rbac@2026-12-09',
+        policy_rule: 'allow_clinician_profile_read',
+        policy_decision: 'allow',
       })
 
       const anchorer = new AuditMerkleAnchorer({ store, signer, wormDir })

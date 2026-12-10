@@ -204,7 +204,7 @@ describe('CAD Backend API (createApiApp HTTP Integration)', () => {
         },
       )
       expect(selfCosign.status).toBe(403)
-      expect((await selfCosign.json()).code).toBe('SELF_COSIGN_PROHIBITED')
+      expect((await selfCosign.json()).code).toBe('SELF_COSIGN_FORBIDDEN')
 
       api.state.acr = '2'
       const secondClinicianCosign = await fetch(

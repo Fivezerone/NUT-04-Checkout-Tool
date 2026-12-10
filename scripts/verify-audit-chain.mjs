@@ -109,34 +109,37 @@ function hexToBuffer(hex) {
 }
 
 // ---------------------------------------------------------------------------
-// DB access via psql Docker exec (no pg package dependency)
+// DB access via psql (reads DATABASE_URL directly or docker exec when PG_CONTAINER set)
 // ---------------------------------------------------------------------------
 function queryPsql(sql) {
   const selectSql = `SELECT json_agg(q) FROM (${sql.replace(/;\s*$/, '')}) q;`
-  const result = spawnSync(
-    'docker',
-    [
-      'exec',
-      '-i',
-      'nut-04-checkout-tool-postgres-1',
-      'psql',
-      '-U',
-      'postgres',
-      '-d',
-      'postgres',
-      '-t',
-      '-A',
-      '-v',
-      'ON_ERROR_STOP=1',
-      '-c',
-      selectSql,
-    ],
-    { encoding: 'utf8', timeout: 30000 },
-  )
+  const pgContainer = env.PG_CONTAINER || ''
+  const result = pgContainer
+    ? spawnSync(
+        'docker',
+        [
+          'exec',
+          '-i',
+          pgContainer,
+          'psql',
+          '-v',
+          'ON_ERROR_STOP=1',
+          '-t',
+          '-A',
+          DB_URL,
+          '-c',
+          selectSql,
+        ],
+        { encoding: 'utf8', timeout: 30000 },
+      )
+    : spawnSync('psql', ['-v', 'ON_ERROR_STOP=1', '-t', '-A', DB_URL, '-c', selectSql], {
+        encoding: 'utf8',
+        timeout: 30000,
+      })
   if (result.status !== 0) {
-    throw new Error(`psql failed: ${result.stderr || result.stdout}`)
+    throw new Error(`psql failed: ${result.stderr || result.stdout || result.error?.message}`)
   }
-  const out = result.stdout.trim()
+  const out = (result.stdout || '').trim()
   if (!out || out.toLowerCase() === 'null') return []
   return JSON.parse(out)
 }

@@ -17,9 +17,9 @@
 
 ## Next Three Actions
 
-1. **Wave 2 `T-2.1` (RB-10, RB-15):** Implement `hash_version` v1/v2 WORM audit verifier (`audit/verifier.mjs`, `pg-store.mjs`, `scripts/verify-audit-chain.mjs`), fail closed on missing `policy_*` or failed T0 read audit write, and normalize `SELF_COSIGN_FORBIDDEN` + 403 audit log across `store.mjs`/`pg-store.mjs`/`cad-routes.mjs`.
-2. **Wave 2 `T-2.2` (RB-05, RB-18):** Adapt `policy/{authz.rego, sod.rego, data.json, authz_test.rego}`, wire `opa:1.4.2` service in `compose.yaml`, wrap all routes with `services/api/src/bff/policy-middleware.mjs` (`SHIM-02` shadow -> `L11` diff log).
-3. **Wave 2 `T-2.3`:** Flip `OPA_ENFORCE_<GROUP>` route groups to enforce after 0 unexplained diffs in `L11`, enforce `check-route-coverage.mjs --enforce` in CI, and write `docs/adr/016-opa-pep-and-edge-auth.md`.
+1. **Wave 2 `T-2.2` (RB-05, RB-18):** Adapt `policy/{authz.rego, sod.rego, data.json, authz_test.rego}`, wire `opa:1.4.2` service in `compose.yaml`, build `services/api/src/bff/policy-middleware.mjs` (`enforce()`, `createOpaClient()`), wrap routes in shadow mode (`SHIM-02`), and populate `L11` (`shadow-diff.md`).
+2. **Wave 2 `T-2.3`:** Flip `OPA_ENFORCE_<GROUP>` route groups to enforce after 0 unexplained diffs in `L11`, enable `check-route-coverage.mjs --enforce` in CI, and write `docs/adr/016-opa-pep-and-edge-auth.md`.
+3. **Wave 3 `T-3.1`:** Build `config/rbac/registry.json` SSOT + `scripts/generate-rbac-artifacts.mjs` + `scripts/check-rbac-drift.mjs`.
 
 ---
 

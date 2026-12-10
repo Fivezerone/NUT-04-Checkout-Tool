@@ -281,6 +281,7 @@ describe('NUT-04 Objective Smoke Suite (S2-S10)', () => {
   it('S8: audit ledger verifies untampered chain and detects hash mutation (T-10)', () => {
     const store = new TelemetryStore()
     store.appendCadAudit('tenant-test-01', {
+      hash_version: 1,
       actor_id: 'clinician-test-01',
       actor_role: 'writing_clinician',
       action: 'CREATE_TARGET',
@@ -293,6 +294,10 @@ describe('NUT-04 Objective Smoke Suite (S2-S10)', () => {
       action: 'READ_DIGEST',
       resource_type: 'hospital_digests',
       reason: 'Clinical follow-up',
+      purpose: 'care',
+      policy_ver: 'nutriscore-rbac@2026-12-09',
+      policy_rule: 'allow_clinician_digest_read',
+      policy_decision: 'allow',
     })
 
     const rows = store.listCadAudit('tenant-test-01')

@@ -431,6 +431,19 @@ export class PostgresTelemetryStore {
   // --- Audit Ledger & Checkpoints ---
 
   async appendCadAudit(tenantId, entry) {
+    const hashVersion = entry.hash_version !== undefined ? Number(entry.hash_version) : 2
+    if (hashVersion === 2) {
+      if (!entry.policy_decision || !['allow', 'deny'].includes(String(entry.policy_decision))) {
+        throw new Error(
+          'AUDIT_MISSING_POLICY_DECISION: policy_decision (allow|deny) is mandatory for hash_version=2 audit rows',
+        )
+      }
+      if (!entry.policy_ver || !entry.policy_rule || !entry.purpose) {
+        throw new Error(
+          'AUDIT_MISSING_POLICY_ATTESTATION: policy_ver, policy_rule, and purpose are mandatory for hash_version=2 audit rows',
+        )
+      }
+    }
     const tId = String(tenantId || '00000000-0000-0000-0000-000000000000')
     const client = await this.pool.connect()
     try {
@@ -449,6 +462,7 @@ export class PostgresTelemetryStore {
 
       const payload = {
         seq,
+        hash_version: hashVersion,
         tenant_id: tId,
         occurred_at: occurredAt,
         actor_id: String(entry.actor_id),
@@ -460,6 +474,10 @@ export class PostgresTelemetryStore {
         resource_id: entry.resource_id ? String(entry.resource_id) : null,
         subject_ref: entry.subject_ref ? String(entry.subject_ref) : null,
         reason: String(entry.reason || ''),
+        purpose: entry.purpose || null,
+        policy_ver: entry.policy_ver || null,
+        policy_rule: entry.policy_rule || null,
+        policy_decision: entry.policy_decision || null,
         prev_hash: prevHash,
       }
       const rowHash = computeCadAuditRowHash(payload)
@@ -471,7 +489,8 @@ export class PostgresTelemetryStore {
            policy_ver, policy_rule, policy_decision, reason, prev_hash, row_hash
          ) VALUES ($1, $2, $3, $4::timestamptz, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
          RETURNING seq, chain_id, tenant_id, occurred_at, actor_ref AS actor_id, actor_role, action,
-                   resource_ref, subject_ref, reason, prev_hash, row_hash`,
+                   purpose, resource_ref, subject_ref, policy_ver, policy_rule, policy_decision,
+                   reason, prev_hash, row_hash`,
         [
           seq,
           entry.chain_id || 'platform',
@@ -480,22 +499,22 @@ export class PostgresTelemetryStore {
           payload.actor_id,
           payload.actor_role,
           entry.code_ver || 'api@1.0.0',
-          entry.purpose || 'care',
+          payload.purpose,
           payload.action,
           `${payload.resource_type}${payload.resource_id ? '/' + payload.resource_id : ''}`,
           payload.subject_ref,
           entry.before_hash || null,
           entry.after_hash || null,
-          entry.policy_ver || 'opa@2026-12',
-          entry.policy_rule || 'allow',
-          entry.policy_decision || 'allow',
+          payload.policy_ver,
+          payload.policy_rule,
+          payload.policy_decision,
           payload.reason,
           prevHash,
           rowHash,
         ],
       )
       await client.query('COMMIT')
-      return ins.rows[0]
+      return { ...ins.rows[0], hash_version: hashVersion }
     } catch (err) {
       await client.query('ROLLBACK')
       throw err
@@ -508,7 +527,8 @@ export class PostgresTelemetryStore {
     if (!tenantId || tenantId === 'all') {
       const res = await this.pool.query(
         `SELECT seq, chain_id, tenant_id, occurred_at, actor_ref AS actor_id, actor_role, action,
-                resource_ref, subject_ref, reason, prev_hash, row_hash
+                purpose, resource_ref, subject_ref, policy_ver, policy_rule, policy_decision,
+                reason, prev_hash, row_hash
          FROM audit.ledger ORDER BY seq DESC LIMIT $1`,
         [limit],
       )
@@ -516,7 +536,8 @@ export class PostgresTelemetryStore {
     }
     const res = await this.pool.query(
       `SELECT seq, chain_id, tenant_id, occurred_at, actor_ref AS actor_id, actor_role, action,
-              resource_ref, subject_ref, reason, prev_hash, row_hash
+              purpose, resource_ref, subject_ref, policy_ver, policy_rule, policy_decision,
+              reason, prev_hash, row_hash
        FROM audit.ledger WHERE tenant_id = $1 ORDER BY seq DESC LIMIT $2`,
       [String(tenantId), limit],
     )
@@ -526,7 +547,8 @@ export class PostgresTelemetryStore {
   async listAuditEntriesAfterSeq(afterSeq = 0, limit = 5000) {
     const res = await this.pool.query(
       `SELECT seq, chain_id, tenant_id, occurred_at, actor_ref, actor_role, action,
-              resource_ref, subject_ref, reason, prev_hash, row_hash
+              purpose, resource_ref, subject_ref, policy_ver, policy_rule, policy_decision,
+              reason, prev_hash, row_hash
        FROM audit.ledger WHERE seq > $1 ORDER BY seq ASC LIMIT $2`,
       [afterSeq, limit],
     )
