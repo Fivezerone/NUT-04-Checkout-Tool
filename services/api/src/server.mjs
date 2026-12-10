@@ -897,14 +897,14 @@ export function createApiApp(options = {}) {
           approvals: Array.isArray(body.approvals) ? body.approvals : [],
           purpose: 'admin',
           legacyEvaluator: async () => {
-            if (actor.app_role !== 'super_admin') {
+            if (actor.app_role !== 'role:platform_operator') {
               return {
                 allow: false,
                 status: 403,
                 code: 'FORBIDDEN_TENANT_SWITCH',
-                rule: 'deny_non_super_admin_tenant_switch',
+                rule: 'deny_non_platform_operator_tenant_switch',
                 policy_ver: DEFAULT_POLICY_VER,
-                reason: 'Only super_admin can switch active tenant context',
+                reason: 'Only dual-control role:platform_operator can switch active tenant context',
               }
             }
             const mfaCheck = sessionManager.validateMfaAssurance(actor)
@@ -1057,8 +1057,6 @@ export function createApiApp(options = {}) {
       if (!actor) return
 
       const clinicalDirectoryRoles = new Set([
-        'writing_clinician',
-        'viewing_dietician',
         'role:writing_clinician',
         'role:clinical_staff_dietitian',
         'role:clinical_lead',

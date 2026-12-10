@@ -61,7 +61,7 @@ describe('CAD Option 3 MFA: Email OTP & Persistent TOTP Enrollment', () => {
       userId: 'usr-clinician-mfa',
       email: 'clinician@example.test',
       tenantId: '00000000-0000-0000-0000-000000000001',
-      appRole: 'writing_clinician',
+      appRole: 'role:writing_clinician',
       licOk: true,
       acr: 1,
       amr: ['pwd'],
@@ -132,7 +132,7 @@ describe('CAD Option 3 MFA: Email OTP & Persistent TOTP Enrollment', () => {
       userId: 'usr-admin-totp',
       email: 'admin@example.test',
       tenantId: '00000000-0000-0000-0000-000000000001',
-      appRole: 'super_admin',
+      appRole: 'role:platform_operator',
       acr: 1,
       amr: ['pwd'],
     })

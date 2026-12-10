@@ -54,16 +54,6 @@ export const ORG_KINDS = [
 ] as const
 export type OrgKind = (typeof ORG_KINDS)[number]
 
-export const RETIRED_NO_SHIM_ROLES = ['super_admin', 'tenant_admin'] as const
-
-export const LEGACY_1TO1_ROLE_MAP: Readonly<Record<string, HumanRole>> = {
-  patient: 'role:patient',
-  writing_clinician: 'role:writing_clinician',
-  viewing_dietician: 'role:clinical_staff_dietitian',
-  compliance_auditor: 'role:hospital_compliance_admin',
-  commercial_stakeholder: 'role:retailer_enclave_consumer',
-}
-
 export const ORG_KIND_BY_ROLE: Readonly<Record<CanonicalRole, OrgKind>> = {
   'role:patient': 'hospital',
   'role:writing_clinician': 'hospital',

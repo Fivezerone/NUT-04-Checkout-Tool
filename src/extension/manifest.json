@@ -4,13 +4,14 @@
   "version": "1.1.0",
   "description": "Real-time NutriScore grades with personalized nutrient threshold advisories for Naivas, Carrefour Kenya, and Quickmart.",
   "minimum_chrome_version": "116",
-  "permissions": ["alarms", "storage", "scripting", "sidePanel"],
+  "permissions": ["alarms", "storage", "sidePanel"],
   "host_permissions": [
     "https://*.naivas.online/*",
     "https://*.naivas.co.ke/*",
     "https://*.carrefour.ke/*",
     "https://*.carrefourkenya.com/*",
-    "https://*.quickmart.co.ke/*"
+    "https://*.quickmart.co.ke/*",
+    "https://api.nutriscore.co.ke/*"
   ],
   "background": {
     "service_worker": "background.js"

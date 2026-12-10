@@ -186,7 +186,7 @@ describe('WP-16: Real-Time Hub & CAD Reducer (ns.sse, F-07, G-06)', () => {
         on: vi.fn(),
       } as any
 
-      const session = { tenant_id: 'tenant-01', app_role: 'writing_clinician' }
+      const session = { tenant_id: 'tenant-01', app_role: 'role:writing_clinician' }
       hub.handleSseConnection(mockReq, mockRes, session)
 
       expect(mockRes.writeHead).toHaveBeenCalledWith(200, expect.any(Object))
@@ -210,7 +210,7 @@ describe('WP-16: Real-Time Hub & CAD Reducer (ns.sse, F-07, G-06)', () => {
       } as any
 
       const mockReq = { headers: {}, url: '/v1/events', on: vi.fn() } as any
-      const session = { tenant_id: tenantId, app_role: 'writing_clinician' }
+      const session = { tenant_id: tenantId, app_role: 'role:writing_clinician' }
 
       hub.handleSseConnection(mockReq, mockRes, session)
 
@@ -241,7 +241,7 @@ describe('WP-16: Real-Time Hub & CAD Reducer (ns.sse, F-07, G-06)', () => {
         } as any
 
         const mockReq = { headers: {}, url: '/v1/events', on: vi.fn() } as any
-        const session = { tenant_id: 'tenant-01', app_role: 'writing_clinician' }
+        const session = { tenant_id: 'tenant-01', app_role: 'role:writing_clinician' }
 
         hub.handleSseConnection(mockReq, mockRes, session)
 
@@ -267,12 +267,12 @@ describe('WP-16: Real-Time Hub & CAD Reducer (ns.sse, F-07, G-06)', () => {
 
       hub.handleSseConnection({ headers: {}, url: '/v1/events', on: vi.fn() } as any, mockResA, {
         tenant_id: 'tenant-alpha',
-        app_role: 'writing_clinician',
+        app_role: 'role:writing_clinician',
       })
 
       hub.handleSseConnection({ headers: {}, url: '/v1/events', on: vi.fn() } as any, mockResB, {
         tenant_id: 'tenant-beta',
-        app_role: 'writing_clinician',
+        app_role: 'role:writing_clinician',
       })
 
       hub.publishEvent({
@@ -303,19 +303,19 @@ describe('WP-16: Real-Time Hub & CAD Reducer (ns.sse, F-07, G-06)', () => {
 
       hub.handleSseConnection({ headers: {}, url: '/v1/events', on: vi.fn() } as any, mockResClinician, {
         tenant_id: 'tenant-01',
-        app_role: 'writing_clinician',
+        app_role: 'role:writing_clinician',
       })
 
       hub.handleSseConnection({ headers: {}, url: '/v1/events', on: vi.fn() } as any, mockResDietician, {
         tenant_id: 'tenant-01',
-        app_role: 'viewing_dietician',
+        app_role: 'role:clinical_staff_dietitian',
       })
 
       hub.publishEvent({
         tenantId: 'tenant-01',
         eventType: 'prescription.sign',
         payload: { rxId: 'rx-1' },
-        audience: ['writing_clinician'],
+        audience: ['role:writing_clinician'],
       })
 
       expect(clinicianWrites.some((w) => w.includes('prescription.sign'))).toBe(true)
@@ -330,7 +330,7 @@ describe('WP-16: Real-Time Hub & CAD Reducer (ns.sse, F-07, G-06)', () => {
 
       const conn = {
         tenantId,
-        appRole: 'writing_clinician',
+        appRole: 'role:writing_clinician',
         scope: 'tenant',
         res: { write: vi.fn(), writableEnded: false },
         queue: [],
@@ -388,7 +388,7 @@ describe('WP-16: Real-Time Hub & CAD Reducer (ns.sse, F-07, G-06)', () => {
         url: '/v1/sync?since=1:1',
       } as any
 
-      hub.handlePollingSync(mockReq, mockRes, { tenant_id: tenantId, app_role: 'writing_clinician' })
+      hub.handlePollingSync(mockReq, mockRes, { tenant_id: tenantId, app_role: 'role:writing_clinician' })
 
       const parsed = JSON.parse(body)
       expect(parsed.resync_required).toBe(false)
@@ -416,7 +416,7 @@ describe('WP-16: Real-Time Hub & CAD Reducer (ns.sse, F-07, G-06)', () => {
       hub.handlePollingSync(
         { url: '/v1/sync?since=1:1' } as any,
         mockRes,
-        { tenant_id: tenantId, app_role: 'writing_clinician' },
+        { tenant_id: tenantId, app_role: 'role:writing_clinician' },
       )
 
       const parsed = JSON.parse(body)
@@ -441,7 +441,7 @@ describe('WP-16: Real-Time Hub & CAD Reducer (ns.sse, F-07, G-06)', () => {
       hub.handleSnapshot(
         { url: '/v1/sync/snapshot' } as any,
         mockRes,
-        { tenant_id: tenantId, app_role: 'writing_clinician' },
+        { tenant_id: tenantId, app_role: 'role:writing_clinician' },
       )
 
       const snapshot = JSON.parse(body)

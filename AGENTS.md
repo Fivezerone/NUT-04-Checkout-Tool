@@ -12,10 +12,10 @@ Every AI agent and human engineer modifying this repository MUST obey these 6 pr
 
 ### Rule 1: Strict Host Isolation (Rule R4)
 
-- **NEVER** run `node`, `npm`, `npx`, `python`, `psql`, or build scripts directly on the host machine.
+- **NEVER** run `node`, `npm`, `npx`, `python`, `psql`, or `opa` directly on the host machine.
 - The host machine runs **only** `git` and `docker`.
-- All executions (building, linting, testing, typechecking, database migrations) must run inside Docker:
-  - **Windows (PowerShell):** `.\bin\nut.ps1 <verb>` or `docker compose exec toolchain ...`
+- All executions (building, linting, testing, typechecking, OPA policy checks, database migrations) must run inside Docker:
+  - **Windows (PowerShell):** `.\bin\nut.ps1 <verb>` (e.g., `.\bin\nut.ps1 opa test policy/ -v`) or `docker compose exec toolchain ...`
   - **POSIX (Linux/macOS):** `./bin/nut <verb>` or `docker compose exec toolchain ...`
 - _Single Host Exception:_ Loading the unpacked extension in Chrome Developer Mode (`chrome://extensions` → `./dist/extension`).
 - _See:_ [ADR-002](docs/adr/002-docker-exclusive-build.md) & [Golden Path 6](docs/architecture/golden-paths.md).
@@ -65,18 +65,18 @@ Every AI agent and human engineer modifying this repository MUST obey these 6 pr
 
 When you are asked to touch a part of the codebase, consult these authoritative documents first:
 
-| Area of Codebase              | Target Directories                | Required Reading Before Editing                                                                                                                                                                       |
-| ----------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Chrome Extension Engine**   | `src/extension/`                  | [ADR-003](docs/adr/003-oidc-extension-signin.md), [ADR-004](docs/adr/004-side-panel-permission.md), [System Overview](docs/architecture/system-overview.md)                                           |
-| **Retailer Adapters**         | `src/extension/adapters/`         | [ADR-013](docs/adr/013-retailer-adapters-dom-resilience.md), [Golden Path 3](docs/architecture/golden-paths.md#golden-path-3-adding-or-updating-a-supermarket-retailer-adapter)                       |
-| **Shopper UI & Primitives**   | `src/ui/src/app/`                 | [ADR-011](docs/adr/011-three-tier-design-tokens-ui-separation.md), [Golden Path 4](docs/architecture/golden-paths.md#golden-path-4-creating-a-ui-component-or-cad-view)                               |
-| **Clinic Admin Dashboard**    | `src/ui/src/cad/`                 | [ADR-008](docs/adr/008-multi-tenant-cad-identity.md), [ADR-011](docs/adr/011-three-tier-design-tokens-ui-separation.md), [System Overview](docs/architecture/system-overview.md)                      |
-| **Shared Contracts & Crypto** | `src/shared/`                     | [ADR-010](docs/adr/010-dietary-profile-token-cryptography.md), [Data Flow](docs/architecture/data-flow.md)                                                                                            |
-| **Database & Migrations**     | `db/migrations/`, `db/seeds/`     | [ADR-005](docs/adr/005-retention-policy.md), [ADR-007](docs/adr/007-migration-tool-dbmate.md), [Golden Path 2](docs/architecture/golden-paths.md#golden-path-2-modifying-database-schemas-via-dbmate) |
-| **API Microservice**          | `services/api/`                   | [ADR-001](docs/adr/001-decommission-supabase.md), [Golden Path 1](docs/architecture/golden-paths.md#golden-path-1-adding-or-modifying-a-backend-api-endpoint)                                         |
-| **Gateway & Routing**         | `infra/caddy/`                    | [ADR-006](docs/adr/006-gateway-caddy.md), [System Overview](docs/architecture/system-overview.md)                                                                                                     |
-| **Identity & OIDC Realm**     | `infra/keycloak-realm.json`       | [ADR-003](docs/adr/003-oidc-extension-signin.md), [ADR-008](docs/adr/008-multi-tenant-cad-identity.md)                                                                                                |
-| **CI, Toolchain & Docker**    | `docker/`, `compose.yaml`, `bin/` | [ADR-002](docs/adr/002-docker-exclusive-build.md), [Environment Runbook](docs/operations/environment-runbook.md)                                                                                      |
+| Area of Codebase              | Target Directories                                     | Required Reading Before Editing                                                                                                                                                                                               |
+| ----------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Chrome Extension Engine**   | `src/extension/`                                       | [ADR-003](docs/adr/003-oidc-extension-signin.md), [ADR-004](docs/adr/004-side-panel-permission.md), [System Overview](docs/architecture/system-overview.md)                                                                   |
+| **Retailer Adapters**         | `src/extension/adapters/`                              | [ADR-013](docs/adr/013-retailer-adapters-dom-resilience.md), [Golden Path 3](docs/architecture/golden-paths.md#golden-path-3-adding-or-updating-a-supermarket-retailer-adapter)                                               |
+| **Shopper UI & Primitives**   | `src/ui/src/app/`                                      | [ADR-011](docs/adr/011-three-tier-design-tokens-ui-separation.md), [Golden Path 4](docs/architecture/golden-paths.md#golden-path-4-creating-a-ui-component-or-cad-view)                                                       |
+| **Clinic Admin Dashboard**    | `src/ui/src/cad/`                                      | [ADR-008](docs/adr/008-multi-tenant-cad-identity.md), [ADR-011](docs/adr/011-three-tier-design-tokens-ui-separation.md), [System Overview](docs/architecture/system-overview.md)                                              |
+| **Shared Contracts & Crypto** | `src/shared/`                                          | [ADR-010](docs/adr/010-dietary-profile-token-cryptography.md), [Data Flow](docs/architecture/data-flow.md)                                                                                                                    |
+| **Database & Migrations**     | `db/migrations/`, `db/seeds/`                          | [ADR-005](docs/adr/005-retention-policy.md), [ADR-007](docs/adr/007-migration-tool-dbmate.md), [Golden Path 2](docs/architecture/golden-paths.md#golden-path-2-modifying-database-schemas-via-dbmate)                         |
+| **API Microservice**          | `services/api/`                                        | [ADR-001](docs/adr/001-decommission-supabase.md), [Golden Path 1](docs/architecture/golden-paths.md#golden-path-1-adding-or-modifying-a-backend-api-endpoint)                                                                 |
+| **Gateway & Routing**         | `infra/caddy/`                                         | [ADR-006](docs/adr/006-gateway-caddy.md), [System Overview](docs/architecture/system-overview.md)                                                                                                                             |
+| **Identity, RBAC & Policy**   | `config/rbac/`, `policy/`, `infra/keycloak-realm.json` | [ADR-015](docs/adr/015-zero-trust-rbac-registry.md), [ADR-016](docs/adr/016-opa-pep-and-edge-auth.md), [ADR-017](docs/adr/017-break-glass-and-quorum-custody.md), [ADR-018](docs/adr/018-manifest-lock-and-zone-isolation.md) |
+| **CI, Toolchain & Docker**    | `docker/`, `compose.yaml`, `bin/`                      | [ADR-002](docs/adr/002-docker-exclusive-build.md), [Environment Runbook](docs/operations/environment-runbook.md)                                                                                                              |
 
 ---
 
@@ -92,20 +92,25 @@ Before you claim any task is complete or push a commit, you MUST execute the con
 ./bin/nut ci
 ```
 
-### The 15 Quality Gates That Must Exit Code 0:
+### The Automated Quality Gates That Must Exit Code 0:
 
 1. `node scripts/check-no-secrets-tracked.mjs` — Zero staged secrets.
 2. `node scripts/check-no-hardcoded-data.mjs` — Zero hardcoded patient/clinic data.
-3. `npm run check:manifest` — Manifest globals and permissions intact.
-4. `npm run check:cad-security` — CAD security verification passed.
-5. `npm run check:fallbacks` — Zero silent fallbacks or fail-open defaults on data paths.
-6. `node --check src/extension/content.js` — Syntax check passes.
-7. `npm run format:check` — Prettier code formatting verified.
-8. `npm run lint` — ESLint passes with 0 errors.
-9. `npm run typecheck` — TypeScript passes with 0 errors.
-10. `npm run test` — Vitest regression suite passes 100% (1,223 tests across 66 suites).
-11. `npm run build` — Clean Vite, DB, and extension compilation.
-12. `node scripts/check-no-fixtures-in-dist.mjs` — Zero fixtures or mock credentials in `./dist/`.
-13. `node scripts/check-dist.mjs` — Zero local endpoints (`localhost`, `127.0.0.1`) in `./dist/`.
-14. `npm run check:budget` — All eager gzip bundles within budget (Popup <= 40KB, Sidepanel <= 60KB, Dashboard <= 70KB, CAD <= 110KB).
-15. `npm run check:truncation` — Safe wrapping on all clinical and numeric metrics.
+3. `npm run check:tokens` — Three-tier design tokens check passes.
+4. `npm run check:manifest` — Manifest globals order intact.
+5. `npm run check:manifest-permissions` — Manifest MV3 permissions & hosts match signed lock (`compliance/manifest-permissions.lock.json`).
+6. `npm run check:residency` — Kenyan data residency egress verified (Zones 1–3).
+7. `npm run check:cad-security` — CAD security verification passed.
+8. `npm run check:fallbacks` — Zero silent fallbacks or fail-open defaults on data paths.
+9. `npm run check:rbac` — Zero drift from SSOT `config/rbac/registry.json` (`18` human + `11` `svc:*` roles, `18` SoD pairs, Keycloak realm).
+10. `npm run check:routes` — 100% route PEP coverage (`0` unguarded routes).
+11. `npm run check:rls` — `FORCE ROW LEVEL SECURITY` and `NOLOGIN NOBYPASSRLS` zone DB roles intact.
+12. `npm run check:census` — Zero retired legacy role slugs (`super_admin`, `tenant_admin`, etc.) in runtime/config surfaces.
+13. `npm run check:opa` — Pinned OPA `1.4.2` syntax check & `policy/` Rego test suite passes (`60/60`).
+14. `npm run check:syntax` — Extension & backend syntax checks pass.
+15. `npm run format:check` — Prettier code formatting verified.
+16. `npm run lint` — ESLint passes with 0 errors.
+17. `npm run typecheck` — TypeScript passes with 0 errors.
+18. `npm run build` — Clean Vite, DB, and extension compilation.
+19. `npm run test` — Full Vitest regression suite passes 100%.
+20. `npm run check:utilities`, `scripts/check-contrast.mjs --enforce`, `scripts/check-no-fixtures-in-dist.mjs`, `scripts/check-dist.mjs`, `npm run check:budget`, `npm run check:truncation` — UI contrast, clean `dist/`, bundle budgets (Popup <= 40KB, Sidepanel <= 60KB, Dashboard <= 70KB, CAD <= 110KB), and truncation safety pass.

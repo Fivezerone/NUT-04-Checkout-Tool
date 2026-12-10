@@ -190,8 +190,8 @@ describe('NUT-04 Objective Smoke Suite (S2-S10)', () => {
   })
 
   it('S5: synthetic CAD actor isolation separates capabilities and admin endpoints', async () => {
-    const patientCaps = computeCapabilitiesForSubject({ app_role: 'patient' })
-    const commercialCaps = computeCapabilitiesForSubject({ app_role: 'commercial_stakeholder' })
+    const patientCaps = computeCapabilitiesForSubject({ app_role: 'role:patient' })
+    const commercialCaps = computeCapabilitiesForSubject({ app_role: 'role:retailer_enclave_consumer' })
     expect(patientCaps.caps).not.toContain('staff.manage')
     expect(commercialCaps.caps).not.toContain('patients.targets.write')
 
@@ -203,7 +203,7 @@ describe('NUT-04 Objective Smoke Suite (S2-S10)', () => {
         sub: 'patient-test-01',
         email: 'patient1@example.test',
         tenant_id: 'tenant-test-01',
-        app_role: 'patient',
+        app_role: 'role:patient',
         lic_ok: false,
         acr: '1',
         amr: ['pwd'],

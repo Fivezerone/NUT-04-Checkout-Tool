@@ -13,18 +13,21 @@ All commands must execute inside Docker containers via `.\bin\nut.ps1` (PowerShe
 - **Reset Database Migrations:** `.\bin\nut.ps1 db-reset`
 - **Tail Container Logs:** `.\bin\nut.ps1 logs -f`
 - **Run Vitest Tests:** `docker compose exec toolchain npm run test`
+- **Run OPA Policy Tests:** `.\bin\nut.ps1 opa test policy/ -v`
+- **Verify RBAC Registry Parity:** `docker compose exec toolchain npm run check:rbac`
 - **Run Typecheck:** `docker compose exec toolchain npm run typecheck`
 - **Run Linter:** `docker compose exec toolchain npm run lint`
 
 ## Strict Anti-Patterns
 
-1. Never run `node`, `npm`, `python`, `psql` directly on the host (Rule R4).
+1. Never run `node`, `npm`, `python`, `psql`, or `opa` directly on the host (Rule R4).
 2. Never commit patient PII (`PAT-XXXX`, `pat-anon-XXXX`), clinician IDs, or real hospital names (Rule R5 & Stage B).
 3. Never re-introduce `@supabase/*` packages or Supabase URLs (ADR-001).
 4. Never put condition names in Dietary Profile Tokens (ADR-010).
 5. Never bypass Row Level Security or use `BYPASSRLS`.
 6. Never mutate or delete records in `audit.ledger` (ADR-012).
 7. Never exceed the 90-day device storage ceiling for shopping history (ADR-005).
+8. Never introduce legacy role slugs outside `role:*` / `svc:*` (enforced by `npm run check:census` & `npm run check:rbac`).
 
 ## Documentation Navigation
 

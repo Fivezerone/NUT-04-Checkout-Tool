@@ -131,7 +131,7 @@ describe('Phase P0: HSM, Split Keys, Merkle WORM, PDP & Strict Auth', () => {
     expect(denyUnauth.allow).toBe(false)
 
     const denyI4 = await pdp.evaluate({
-      actor: { app_role: 'commercial_stakeholder', tenant_id: 't1', acr: 2, amr: ['otp'] },
+      actor: { app_role: 'role:insurer_enclave_consumer', tenant_id: 't1', acr: 2, amr: ['otp'] },
       resource: 'enclave_payer',
       cohortEligibilityDecision: true,
     })

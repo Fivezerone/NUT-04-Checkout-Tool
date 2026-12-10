@@ -555,7 +555,7 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
       const pSess = await app.sessionManager.createSession({
         userId: 'patient-http-01',
         tenantId: 'tenant-http-01',
-        appRole: 'patient',
+        appRole: 'role:patient',
         acr: 1,
         amr: ['pwd'],
       })

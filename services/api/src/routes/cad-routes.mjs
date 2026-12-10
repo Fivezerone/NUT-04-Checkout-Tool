@@ -5,16 +5,10 @@
 import { sendProblem } from '../bff/errors.mjs'
 import { DEFAULT_POLICY_VER, recordPolicyAudit } from '../bff/audit-pep.mjs'
 import { maskObject } from '../bff/masks.mjs'
-import {
-  LEGACY_1TO1_ROLE_MAP,
-  SOD_CONFLICT_PAIRS,
-  VALID_HUMAN_ROLE_SET,
-} from '../bff/rbac-generated.mjs'
+import { SOD_CONFLICT_PAIRS, VALID_HUMAN_ROLE_SET } from '../bff/rbac-generated.mjs'
 
 function normalizeRoleSlug(role) {
-  return Object.prototype.hasOwnProperty.call(LEGACY_1TO1_ROLE_MAP, role)
-    ? LEGACY_1TO1_ROLE_MAP[role]
-    : role
+  return role
 }
 
 function hasSodConflict(existingRoles, candidateRole) {

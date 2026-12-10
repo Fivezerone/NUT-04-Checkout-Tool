@@ -8,7 +8,6 @@
 import { randomUUID, createHash } from 'node:crypto'
 import { sendProblem } from './errors.mjs'
 import { DEFAULT_POLICY_VER, enforcePdpWithAudit, recordPolicyAudit } from './audit-pep.mjs'
-import { LEGACY_1TO1_ROLE_MAP } from './rbac-generated.mjs'
 import { BoundedReplayCache, verifyDpopProof } from '../crypto/dpop-verifier.mjs'
 import { current90DayEpoch, deriveShopperId } from '../crypto/hsm-signer.mjs'
 import { ingestCanonicalClinicalData } from '../cia/fhir-mapper.mjs'
@@ -63,14 +62,11 @@ function sendJson(res, status, data) {
 }
 
 function isPatientActor(actor) {
-  return actor?.app_role === 'patient' || actor?.app_role === 'role:patient'
+  return actor?.app_role === 'role:patient'
 }
 
 function canonicalRoleOf(actor) {
-  const raw = actor?.app_role || ''
-  return Object.prototype.hasOwnProperty.call(LEGACY_1TO1_ROLE_MAP, raw)
-    ? LEGACY_1TO1_ROLE_MAP[raw]
-    : raw
+  return actor?.app_role || ''
 }
 
 function resolveConsentSubject(actor, requestedRef) {

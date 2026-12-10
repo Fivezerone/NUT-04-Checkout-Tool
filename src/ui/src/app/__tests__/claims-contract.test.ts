@@ -18,7 +18,7 @@ describe('canonical claims contract', () => {
         sub: '11111111-1111-1111-1111-111111111111',
         session_id: 'supabase-session',
         tenant_id: '22222222-2222-2222-2222-222222222222',
-        app_role: 'writing_clinician',
+        app_role: 'role:writing_clinician',
         lic_ok: true,
         aal: 'aal2',
         ver: CLAIM_SCHEMA_VERSION,
@@ -65,12 +65,12 @@ describe('canonical claims contract', () => {
 
   it('rejects a missing role, sid, or inappropriate auditor scope', () => {
     expect(canonicalizeClaims({ sub: 'user', sid: 'session', lic_ok: true })).toBeNull()
-    expect(canonicalizeClaims({ sub: 'user', app_role: 'patient', lic_ok: false })).toBeNull()
+    expect(canonicalizeClaims({ sub: 'user', app_role: 'role:patient', lic_ok: false })).toBeNull()
     expect(
       canonicalizeClaims({
         sub: 'user',
         sid: 'session',
-        app_role: 'patient',
+        app_role: 'role:patient',
         lic_ok: false,
         auditor_scope: 'tenant',
       }),

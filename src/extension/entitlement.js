@@ -269,11 +269,14 @@ self.NutriEntitlement = (() => {
         return (await resolveTier(null)).tier === 'premium' ? 'premium' : 'basic';
       }
 
+      // RB-16 / RB-20: Paid-tier Supabase /functions/v1/entitlement removed in Wave 5.
+      // Extension clinical thresholds use clinician-signed DPTs via /bff/edge/profile-token;
+      // retain BFF identity verification cleanly without legacy Supabase Edge Function calls.
       const res = await fetch(
-        `${NUTRI_CONFIG.API_URL}/functions/v1/entitlement`,
+        `${NUTRI_CONFIG.API_URL}/bff/edge/keys`,
         {
-          method: 'POST',
-          signal: AbortSignal.timeout(5000), // D-06: 5s timeout prevents indefinite hang
+          method: 'GET',
+          signal: AbortSignal.timeout(5000),
           headers: {
             'Authorization': `Bearer ${session.access_token}`,
             'Content-Type': 'application/json',
@@ -281,8 +284,6 @@ self.NutriEntitlement = (() => {
         }
       );
 
-      // A-05 / Blueprint §2.7:
-      // 401, 403, 410 -> Definitive revocation: purge token, emit token_revoked
       if (res.status === 401 || res.status === 403 || res.status === 410) {
         await clear();
         if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
@@ -294,23 +295,9 @@ self.NutriEntitlement = (() => {
         }
         return 'basic';
       }
-      if (res.status === 304) return 'unchanged';
-      // D-06: non-ok (429, 5xx, network) means a transient server error — keep whatever token we have
       if (!res.ok) return 'unchanged';
-
-      const data = await res.json();
-      await updateTimeGuard(data.server_now ? Date.parse(data.server_now) : null);
-
-      if (data.tier === 'premium' && data.token) {
-        await chrome.storage.local.set({ [STORAGE_KEY]: data.token });
-        return 'premium';
-      }
-      // Only an explicit 'basic' response revokes the token
-      if (data.tier === 'basic') {
-        await clear();
-        return 'basic';
-      }
-      return 'unchanged';
+      await clear();
+      return 'basic';
     } catch (e) {
       // D-06: catch means a network/abort error — do NOT wipe the token
       console.error('[NutriEntitlement] refresh error (token preserved):', e.message);

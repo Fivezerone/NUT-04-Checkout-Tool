@@ -40,31 +40,6 @@ export const DEFAULT_SETTINGS: Settings = {
 
 const SETTINGS_KEY = "warning-modules";
 
-async function verifyPremiumToken(token: any): Promise<boolean> {
-  if (typeof token !== 'string') return false;
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return false;
-
-    const payloadStr = atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'));
-    const payload = JSON.parse(payloadStr);
-    if (!payload.premium) return false;
-    if (payload.exp && Date.now() / 1000 > payload.exp) return false;
-
-    const publicJwk = {"key_ops":["verify"],"ext":true,"kty":"EC","x":"iGdGHv1MpFC6CvvScN9quisbaABLwgeCydOEF1Y1bxs","y":"WCv5cEgn5uLog39E6utrs6DZ-PLQmKAoFt7t0m685Xk","crv":"P-256"};
-    const key = await crypto.subtle.importKey('jwk', publicJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
-
-    const signatureStr = atob(parts[2].replace(/-/g, '+').replace(/_/g, '/'));
-    const signature = new Uint8Array(signatureStr.length);
-    for (let i = 0; i < signatureStr.length; i++) signature[i] = signatureStr.charCodeAt(i);
-
-    const dataToVerify = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
-    return await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, signature, dataToVerify);
-  } catch (_e) {
-    return false;
-  }
-}
-
 export async function getSettings(): Promise<Settings> {
   const db = await getDB();
   const tx = db.transaction("user_settings", "readonly");

@@ -11,7 +11,7 @@
 | `docs/architecture/Local Development Portability & Production Alignment.md` | References legacy Supabase CLI / `SUPABASE_URL` model | Already superseded by `ADR-001` (decommission Supabase); note historical status banner so no agent follows stale Supabase sections. | Add historical deprecation note in Wave 5. |
 | `docs/adr/008-multi-tenant-cad-identity.md` | Documents legacy 7 roles & `super_admin` RLS bypass exception | Superseded on role taxonomy & `super_admin` bypass (`RB-08`) by `ADR-015` and `ADR-017`. Multi-tenant `tenant_id` wall principle preserved. | Add `Superseded in part by ADR-015 & ADR-017` note + link. |
 | `docs/operations/environment-runbook.md` | Service table (missing OPA), extension permissions (`scripting` -> drop, gateway host -> add), CI test counts (`793+` stale) | Update with `opa` service, synthetic `@example.test` dev creds guide, updated CI counts & `dbmate` migrations. | Update in Wave 5. |
-| `AGENTS.md` & `CLAUDE.md` | Test counts (`1,223` / `66` stale vs `1,244` / `74`), CI check count (`15` vs `20+`), new `opa` tooling & role rules | Update counts, add OPA 1.4.2 host-isolation rule (R4), document SSOT registry (`config/rbac/registry.json`), update `ROLE` references. | Update in Wave 5. |
+| `AGENTS.md` & `CLAUDE.md` | Test counts (`1,223` / `66` stale vs `1,280+` / `80`), CI check count (`15` vs `25`), new `opa` tooling & role rules | Update counts, add OPA 1.4.2 host-isolation rule (R4), document SSOT registry (`config/rbac/registry.json`), update `ROLE` references. | **Done in Wave 5 (`T-5.4`).** |
 
 ---
 
@@ -19,8 +19,8 @@
 
 | File | Topic | Wave |
 |---|---|---|
-| `docs/adr/015-zero-trust-rbac-registry.md` | Single Source of Truth RBAC registry, 18 human + `svc:*` roles, SoD conflicts, DD-1..DD-3, DD-5..DD-8 | Wave 0 / Wave 3 |
-| `docs/adr/016-opa-pep-and-edge-auth.md` | Pin OPA `1.4.2` sidecar, PEP fail-closed middleware, `audit.ledger` `hash_version` v2, DD-9, DD-10, DD-11, I5 consent semantics | Wave 2 |
-| `docs/adr/017-break-glass-and-quorum-custody.md` | W3 2-of-3 custodian key ceremony (`K_ret`/`K_pay`), W5 break-glass (`<=4h`, `<=24h` review), `super_admin` retirement (`RB-08`) | Wave 4 |
-| `docs/adr/018-manifest-lock-and-zone-isolation.md` | Manifest permission lock resolution (`sidePanel`, drop `scripting`, gateway host), per-zone DB roles, residency & network policies, paid-tier removal | Wave 5 |
-| `docs/operations/rbac-operator-runbook.md` & `docs/operations/rollback-runbook.md` | Step-by-step W3 ceremony, W5 break-glass, W7 dual-control onboarding, OPA shadow->enforce rollback, `dbmate` rollback | Wave 5 |
+| `Docs/adr/015-zero-trust-rbac-registry.md` | Single Source of Truth RBAC registry, 18 human + `svc:*` roles, SoD conflicts, DD-1..DD-3, DD-5..DD-8 | **Done (Wave 0/3)** |
+| `Docs/adr/016-opa-pep-and-edge-auth.md` | Pin OPA `1.4.2` sidecar, PEP fail-closed middleware, `audit.ledger` `hash_version` v2, DD-9, DD-10, DD-11, I5 consent semantics | **Done (Wave 2)** |
+| `Docs/adr/017-break-glass-and-quorum-custody.md` | W3 2-of-3 custodian key ceremony (`K_ret`/`K_pay`), W5 break-glass (`<=4h`, `<=24h` review), `super_admin` retirement (`RB-08`) | **Done (Wave 4)** |
+| `Docs/adr/018-manifest-lock-and-zone-isolation.md` | Manifest permission lock resolution (`sidePanel`, drop `scripting`, gateway host), per-zone DB roles, residency & network policies, paid-tier removal | **Done (Wave 5)** |
+| `Docs/operations/BREAK_GLASS_AND_KEY_CEREMONY_RUNBOOK.md` & `Docs/operations/rollback-procedures.md` | Step-by-step W3 ceremony, W5 break-glass, OPA shadow rollback, `dbmate` rollback, `check:rls` verification | **Done (Waves 4–5)** |

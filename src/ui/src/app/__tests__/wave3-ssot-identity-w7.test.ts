@@ -156,7 +156,7 @@ describe('Wave 3 T-3.1..T-3.3: SSOT Registry, DD-7 Split & W7 Onboarding (RB-08,
       for (const retired of ['retiredSuperAdmin', 'retiredTenantAdmin', 'retiredPlatformAuditor']) {
         const res = await h.login(retired)
         expect(res.status).toBe(401)
-        expect(JSON.stringify(res.body)).toMatch(/RETIRED_ROLE_REPROVISION_REQUIRED/)
+        expect(JSON.stringify(res.body)).toMatch(/UNKNOWN_ROLE|RETIRED_ROLE_REPROVISION_REQUIRED/)
       }
     } finally {
       await h.close()

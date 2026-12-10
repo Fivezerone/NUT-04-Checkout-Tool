@@ -3,20 +3,6 @@
 // References: Spec §5.4 (Default-deny PEPs), §4.1 (I4 anti-discrimination).
 
 const ROLE_ACTION_ALLOW_MATRIX = {
-  super_admin: {
-    tenant: new Set(['read', 'write', 'create', 'update']),
-    staff: new Set(['read', 'write', 'invite', 'update']),
-    audit_meta: new Set(['read']),
-    canary: new Set(['read', 'write']),
-    platform: new Set(['read', 'write']),
-  },
-  compliance_auditor: {
-    audit: new Set(['read']),
-    audit_meta: new Set(['read']),
-    consent: new Set(['read']),
-    dsr: new Set(['read', 'write']),
-    staff: new Set(['read', 'invite', 'propose']),
-  },
   'role:hospital_compliance_admin': {
     audit: new Set(['read']),
     audit_meta: new Set(['read']),
@@ -97,36 +83,6 @@ const ROLE_ACTION_ALLOW_MATRIX = {
     audit: new Set(['read']),
     enclave_payer: new Set(['read']),
   },
-  tenant_admin: {
-    tenant: new Set(['read', 'write', 'update']),
-    staff: new Set(['read', 'invite', 'update']),
-    billing: new Set(['read', 'write', 'update']),
-    audit: new Set(['read']),
-    consent: new Set(['read']),
-    health_mode: new Set(['read']),
-  },
-  writing_clinician: {
-    clinical_profile: new Set([
-      'read',
-      'write',
-      'sign',
-      'compile',
-      'create',
-      'update',
-      'approve',
-      'propose',
-    ]),
-    clinical_ingestion: new Set(['read', 'write']),
-    clinical_digest: new Set(['read', 'export']),
-    patient_directory: new Set(['read']),
-    target: new Set(['read', 'write', 'create', 'cosign', 'approve']),
-    health_mode: new Set(['read', 'write']),
-    patient_link: new Set(['read', 'write', 'create']),
-    consent: new Set(['read', 'create', 'revoke']),
-    dsr: new Set(['read', 'write']),
-    adaptation_proposal: new Set(['read', 'write', 'propose', 'approve']),
-    care_log: new Set(['read', 'write']),
-  },
   'role:writing_clinician': {
     clinical_profile: new Set([
       'read',
@@ -149,17 +105,6 @@ const ROLE_ACTION_ALLOW_MATRIX = {
     adaptation_proposal: new Set(['read', 'write', 'propose', 'approve']),
     care_log: new Set(['read', 'write']),
   },
-  viewing_dietician: {
-    clinical_profile: new Set(['read', 'propose']),
-    clinical_digest: new Set(['read', 'export']),
-    patient_directory: new Set(['read']),
-    target: new Set(['read']),
-    health_mode: new Set(['read']),
-    patient_link: new Set(['read']),
-    consent: new Set(['read']),
-    care_log: new Set(['read', 'write']),
-    adaptation_proposal: new Set(['read', 'propose']),
-  },
   'role:clinical_staff_dietitian': {
     clinical_profile: new Set(['read', 'propose']),
     clinical_digest: new Set(['read', 'export']),
@@ -171,10 +116,6 @@ const ROLE_ACTION_ALLOW_MATRIX = {
     care_log: new Set(['read', 'write']),
     adaptation_proposal: new Set(['read', 'propose']),
   },
-  commercial_stakeholder: {
-    enclave_retail: new Set(['read']),
-    enclave_payer: new Set(['read']),
-  },
   'role:retailer_enclave_consumer': {
     enclave_retail: new Set(['read']),
   },
@@ -185,25 +126,12 @@ const ROLE_ACTION_ALLOW_MATRIX = {
     stage1_policy: new Set(['read', 'propose']),
     health_mode: new Set(['read', 'propose']),
   },
-  patient: {
-    consent: new Set(['read', 'create', 'revoke']),
-    dsr: new Set(['read', 'write']),
-    telemetry_viewer: new Set(['read']),
-    token_exchange: new Set(['write']),
-    patient_self: new Set(['read']),
-  },
   'role:patient': {
     consent: new Set(['read', 'create', 'revoke']),
     dsr: new Set(['read', 'write']),
     telemetry_viewer: new Set(['read']),
     token_exchange: new Set(['write']),
     patient_self: new Set(['read']),
-  },
-  service: {
-    telemetry_ingest: new Set(['write']),
-    token_exchange: new Set(['write']),
-    pipeline_etl: new Set(['read', 'write']),
-    audit_anchor: new Set(['read', 'write']),
   },
 }
 
@@ -360,9 +288,9 @@ export class PolicyDecisionPoint {
       }
     }
 
-    // Zone isolation: super_admin has zero clinical visibility
+    // Zone isolation: platform_operator has zero clinical visibility
     if (
-      actor.app_role === 'super_admin' &&
+      actor.app_role === 'role:platform_operator' &&
       [
         'clinical_profile',
         'clinical_ingestion',
@@ -373,9 +301,9 @@ export class PolicyDecisionPoint {
     ) {
       return {
         allow: false,
-        rule: 'deny_super_admin_clinical_isolation',
+        rule: 'deny_platform_clinical_isolation',
         policy_ver: this.policyVersion,
-        reason: 'Platform super_admin cannot access clinical records',
+        reason: 'Platform operator cannot access clinical records',
       }
     }
 
@@ -383,8 +311,8 @@ export class PolicyDecisionPoint {
     if (
       tenantId &&
       actor.tenant_id &&
-      actor.app_role !== 'super_admin' &&
-      actor.app_role !== 'service' &&
+      actor.app_role !== 'role:platform_operator' &&
+      !String(actor.app_role).startsWith('svc:') &&
       String(tenantId) !== String(actor.tenant_id)
     ) {
       return {
@@ -397,9 +325,7 @@ export class PolicyDecisionPoint {
 
     // MFA step-up for privileged non-patient actions
     if (
-      actor.app_role !== 'patient' &&
       actor.app_role !== 'role:patient' &&
-      actor.app_role !== 'service' &&
       !String(actor.app_role).startsWith('svc:') &&
       STEP_UP_REQUIRED_ACTIONS.has(action)
     ) {

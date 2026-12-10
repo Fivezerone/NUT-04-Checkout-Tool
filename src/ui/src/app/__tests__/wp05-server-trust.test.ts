@@ -13,16 +13,9 @@ import {
   ClaimsVerificationError,
   type CanonicalClaims,
 } from '../../../../shared/claims'
-import {
-  decide,
-  createPdp,
-  PERMISSIONS,
-  STEP_UP,
-  type Subject,
-  type Resource,
-  type DecisionAdapters,
-} from '../../../../shared/authz'
-import { requireRole } from '../../../../shared/rbac'
+import { PolicyDecisionPoint } from '../../../../../services/api/src/bff/pdp.mjs'
+import { createEnforcer, PolicyDeniedError } from '../../../../../services/api/src/bff/policy-middleware.mjs'
+import { ROLE_PERMISSION_MAP } from '../../../../../services/api/src/bff/rbac-generated.mjs'
 import {
   evaluatePatientVisibility,
   evaluateCohortSuppression,
@@ -72,7 +65,7 @@ describe('WP-05: Server Trust Boundary Fixes', () => {
       sub: '11111111-1111-1111-1111-111111111111',
       sid: 'session-alpha-123',
       tenant_id: '22222222-2222-2222-2222-222222222222',
-      app_role: 'writing_clinician',
+      app_role: 'role:writing_clinician',
       lic_ok: true,
       acr: 'loa2',
       iss: 'https://auth.nutriscore.test/realms/nutriscore',
@@ -108,7 +101,7 @@ describe('WP-05: Server Trust Boundary Fixes', () => {
 
     it('rejects alg: "none" attacks without evaluating claims', async () => {
       const hB64 = base64UrlEncode(JSON.stringify({ alg: 'none' }))
-      const pB64 = base64UrlEncode(JSON.stringify({ ...validPayload, app_role: 'super_admin' }))
+      const pB64 = base64UrlEncode(JSON.stringify({ ...validPayload, app_role: 'role:platform_operator' }))
       const noneJwt = `${hB64}.${pB64}.`
 
       await expect(claimsFromVerifiedToken(noneJwt, jwk)).rejects.toThrow(
@@ -171,109 +164,58 @@ describe('WP-05: Server Trust Boundary Fixes', () => {
   // ── 2. PDP Policy Engine & Least Privilege Fixes (X-03, X-04) ──────────────
   describe('2. PDP Policy Engine & Least Privilege Fixes (X-03, X-04)', () => {
     const tenantA = '11111111-1111-1111-1111-111111111111'
-    const validSubject: Subject = {
-      sub: 'user-01',
-      sid: 'sid-01',
-      role: 'writing_clinician',
-      tenantId: tenantA,
-      licenceVerified: true,
-      acr: 2,
-    }
+    const pdp = new PolicyDecisionPoint()
 
-    const validAdapters: DecisionAdapters = {
-      members: {
-        status: () => 'active',
-        licenceVerified: () => true,
-      },
-      denylist: {
-        has: () => false,
-      },
-      relationships: {
-        active: () => ({ canWrite: true }),
-      },
-    }
-
-    it('createPdp throws if members adapter is missing (fail-closed at start-up)', () => {
-      expect(() =>
-        createPdp({ denylist: { has: () => false } } as any),
-      ).toThrow(/members adapter is required/)
+    it('PEP enforcer fails closed without OPA in enforce mode', async () => {
+      const enforceNoOpa = createEnforcer({ opa: null, enforceGroups: { CLINICAL: 'enforce' } })
+      await expect(
+        enforceNoOpa({
+          actor: { user_id: 'user-01', app_role: 'role:writing_clinician', tenant_id: tenantA, lic_ok: true, acr: 2, amr: ['pwd', 'otp'] },
+          resource: 'clinical_profile',
+          action: 'read',
+          path: '/bff/clinical/profile',
+          tenantId: tenantA,
+        }),
+      ).rejects.toThrow(PolicyDeniedError)
     })
 
-    it('createPdp throws if denylist adapter is missing (fail-closed at start-up)', () => {
-      expect(() =>
-        createPdp({ members: { status: () => 'active', licenceVerified: () => true } } as any),
-      ).toThrow(/denylist adapter is required/)
+    it('denies cross-tenant clinical access (X-03b)', async () => {
+      const dec = await pdp.evaluate({
+        actor: { user_id: 'user-01', app_role: 'role:writing_clinician', tenant_id: tenantA, lic_ok: true, acr: 2, amr: ['pwd', 'otp'] },
+        resource: 'clinical_profile',
+        action: 'read',
+        tenantId: '22222222-2222-2222-2222-222222222222',
+      })
+      expect(dec.allow).toBe(false)
+      expect(dec.rule).toBe('deny_tenant_mismatch')
     })
 
-    it('decide() throws if tenantId is missing for PHI resources (X-03b)', async () => {
-      const badPhiResource: Resource = {
-        type: 'clinical_records',
-        class: 'PHI1',
-        patientId: 'patient-1',
-        // tenantId omitted!
-      }
-
-      await expect(decide(validSubject, 'read', badPhiResource, new Date(), validAdapters)).rejects.toThrow(
-        /TENANT_REQUIRED: tenantId is mandatory for PHI resources/,
-      )
-    })
-
-    it('enforces acrLevel enum mapping: "loa1" denies step-up, "loa2" allows step-up (X-03d)', async () => {
-      const sensitiveResource: Resource = {
-        type: 'target_bundles',
-        class: 'PHI1',
+    it('enforces acrLevel step-up: ACR 1 denies write, ACR 2 + MFA allows write (X-03d)', async () => {
+      const dec1 = await pdp.evaluate({
+        actor: { user_id: 'user-01', app_role: 'role:writing_clinician', tenant_id: tenantA, lic_ok: true, acr: 1, amr: ['pwd'] },
+        resource: 'clinical_profile',
+        action: 'write',
         tenantId: tenantA,
-        patientId: 'patient-1',
-      }
+      })
+      expect(dec1.allow).toBe(false)
+      expect(dec1.rule).toBe('deny_step_up_mfa_required')
 
-      // loa1 subject (password only, acrLevel = 1 < 2)
-      const loa1Subject: Subject = { ...validSubject, acr: 'loa1' }
-      const dec1 = await decide(loa1Subject, 'create', sensitiveResource, new Date(), validAdapters)
-      expect(dec1.allowed).toBe(false)
-      expect(dec1.reason).toBe('STEP_UP_REQUIRED')
-
-      // Non-numeric unrecognised acr string defaults to 0 and is denied
-      const bogusSubject: Subject = { ...validSubject, acr: 'password' }
-      const decBogus = await decide(bogusSubject, 'create', sensitiveResource, new Date(), validAdapters)
-      expect(decBogus.allowed).toBe(false)
-      expect(decBogus.reason).toBe('STEP_UP_REQUIRED')
-
-      // loa2 subject (MFA verified, acrLevel = 2 >= 2)
-      const loa2Subject: Subject = { ...validSubject, acr: 'loa2' }
-      const dec2 = await decide(loa2Subject, 'create', sensitiveResource, new Date(), validAdapters)
-      expect(dec2.allowed).toBe(true)
+      const dec2 = await pdp.evaluate({
+        actor: { user_id: 'user-01', app_role: 'role:writing_clinician', tenant_id: tenantA, lic_ok: true, acr: 2, amr: ['pwd', 'otp'] },
+        resource: 'clinical_profile',
+        action: 'write',
+        tenantId: tenantA,
+      })
+      expect(dec2.allow).toBe(true)
     })
 
-    it('STEP_UP includes accounts:create, consent_register:update, clinical_records:update, tenants:* (X-03e)', () => {
-      expect(STEP_UP.has('accounts:create')).toBe(true)
-      expect(STEP_UP.has('consent_register:update')).toBe(true)
-      expect(STEP_UP.has('clinical_records:update')).toBe(true)
-      expect(STEP_UP.has('tenants:create')).toBe(true)
-      expect(STEP_UP.has('tenants:read')).toBe(true)
-      expect(STEP_UP.has('tenants:update')).toBe(true)
-      expect(STEP_UP.has('tenants:delete')).toBe(true)
-    })
-
-    it('PERMISSIONS includes health_modes with least-privilege authoring (X-04)', () => {
-      // tenant_admin can propose and read health_modes, but not approve
-      expect(PERMISSIONS.tenant_admin.has('health_modes:propose')).toBe(true)
-      expect(PERMISSIONS.tenant_admin.has('health_modes:read')).toBe(true)
-      expect(PERMISSIONS.tenant_admin.has('health_modes:approve')).toBe(false)
-
-      // writing_clinician can approve, update and read health_modes
-      expect(PERMISSIONS.writing_clinician.has('health_modes:approve')).toBe(true)
-      expect(PERMISSIONS.writing_clinician.has('health_modes:update')).toBe(true)
-      expect(PERMISSIONS.writing_clinician.has('health_modes:read')).toBe(true)
-
-      // viewing_dietician can only read
-      expect(PERMISSIONS.viewing_dietician.has('health_modes:read')).toBe(true)
-      expect(PERMISSIONS.viewing_dietician.has('health_modes:approve')).toBe(false)
-
-      // super_admin has zero clinical writes and no health_modes write
-      expect(PERMISSIONS.super_admin.has('health_modes:approve')).toBe(false)
-      expect(PERMISSIONS.super_admin.has('health_modes:update')).toBe(false)
-      expect(PERMISSIONS.super_admin.has('clinical_records:create')).toBe(false)
-      expect(PERMISSIONS.super_admin.has('clinical_records:update')).toBe(false)
+    it('SSOT ROLE_PERMISSION_MAP enforces clinical vs admin least-privilege boundaries (X-04)', () => {
+      expect(ROLE_PERMISSION_MAP['role:clinical_lead']).toContain('stage1_policy:approve')
+      expect(ROLE_PERMISSION_MAP['role:writing_clinician']).toContain('clinical_profile:sign')
+      expect(ROLE_PERMISSION_MAP['role:clinical_staff_dietitian']).not.toContain('clinical_profile:sign')
+      expect(ROLE_PERMISSION_MAP['role:hospital_compliance_admin']).not.toContain('clinical_profile:read')
+      expect(ROLE_PERMISSION_MAP['role:hospital_billing_admin']).not.toContain('clinical_profile:read')
+      expect(ROLE_PERMISSION_MAP['role:platform_operator']).not.toContain('clinical_profile:sign')
     })
   })
 

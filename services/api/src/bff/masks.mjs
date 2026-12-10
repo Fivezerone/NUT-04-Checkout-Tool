@@ -2,8 +2,6 @@
 // Field Masking Engine (Blueprint §3.5, §4.1; Invariants T13, T26)
 // Default deny: any property not explicitly listed in the role allowlist is dropped.
 
-import { LEGACY_1TO1_ROLE_MAP } from './rbac-generated.mjs'
-
 export const K_RETAILER_OUTPUT = 20
 
 export const RESOURCE_FIELD_ALLOWLIST = {
@@ -109,10 +107,7 @@ export function maskObject(resourceType, role, data) {
     return data.map((item) => maskObject(resourceType, role, item)).filter(Boolean)
   }
 
-  const effectiveRole = Object.prototype.hasOwnProperty.call(LEGACY_1TO1_ROLE_MAP, role)
-    ? LEGACY_1TO1_ROLE_MAP[role]
-    : role
-  const allowlist = RESOURCE_FIELD_ALLOWLIST[resourceType]?.[effectiveRole]
+  const allowlist = RESOURCE_FIELD_ALLOWLIST[resourceType]?.[role]
   if (!allowlist || allowlist.length === 0) {
     return null
   }

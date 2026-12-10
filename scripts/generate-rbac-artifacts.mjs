@@ -70,10 +70,6 @@ export const ORG_KINDS = Object.freeze(${JSON.stringify(registry.org_kinds)})
 
 export const ORG_KIND_BY_ROLE = Object.freeze(${JSON.stringify(orgKindByRole, null, 2)})
 
-export const RETIRED_NO_SHIM_ROLES = Object.freeze(${JSON.stringify(registry.retired_no_shim_roles)})
-
-export const LEGACY_1TO1_ROLE_MAP = Object.freeze(${JSON.stringify(registry.legacy_1to1_map, null, 2)})
-
 export const SOD_CONFLICT_PAIRS = Object.freeze(${JSON.stringify(registry.sod_conflicts, null, 2)})
 
 export const ROLE_NAV_ITEMS = Object.freeze(${JSON.stringify(navByRole, null, 2)})
@@ -103,10 +99,6 @@ export type CanonicalRole = (typeof CANONICAL_ROLES)[number]
 
 export const ORG_KINDS = ${JSON.stringify(registry.org_kinds)} as const
 export type OrgKind = (typeof ORG_KINDS)[number]
-
-export const RETIRED_NO_SHIM_ROLES = ${JSON.stringify(registry.retired_no_shim_roles)} as const
-
-export const LEGACY_1TO1_ROLE_MAP: Readonly<Record<string, HumanRole>> = ${JSON.stringify(registry.legacy_1to1_map, null, 2)}
 
 export const ORG_KIND_BY_ROLE: Readonly<Record<CanonicalRole, OrgKind>> = ${JSON.stringify(orgKindByRole, null, 2)}
 

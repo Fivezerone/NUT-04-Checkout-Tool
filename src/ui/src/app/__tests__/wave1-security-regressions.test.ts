@@ -47,7 +47,7 @@ async function seedPatientProfile(
     userId: clinicianId,
     email: 'clinician1@example.test',
     tenantId: 'tenant-test-01',
-    appRole: 'writing_clinician',
+    appRole: 'role:writing_clinician',
     licOk: true,
     acr: 2,
     amr: ['pwd', 'otp'],
@@ -142,7 +142,7 @@ describe('Wave 1 T-1.1 (RB-01, DD-9): /bff/edge/profile-token authentication & c
         userId: 'patient-test-01',
         email: 'patient1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'patient',
+        appRole: 'role:patient',
         acr: 1,
         amr: ['pwd'],
       })
@@ -237,7 +237,7 @@ describe('Wave 1 T-1.1 (RB-01, DD-9): /bff/edge/profile-token authentication & c
         userId: 'patient-test-01',
         email: 'patient1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'patient',
+        appRole: 'role:patient',
         acr: 1,
         amr: ['pwd'],
       })
@@ -279,7 +279,7 @@ describe('Wave 1 T-1.2 (RB-02): Session-derived subject binding on /bff/consent/
         userId: 'patient-test-01',
         email: 'patient1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'patient',
+        appRole: 'role:patient',
         acr: 1,
         amr: ['pwd'],
       })
@@ -287,7 +287,7 @@ describe('Wave 1 T-1.2 (RB-02): Session-derived subject binding on /bff/consent/
         userId: 'retail-test-01',
         email: 'retail1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'commercial_stakeholder',
+        appRole: 'role:retailer_enclave_consumer',
         acr: 2,
         amr: ['pwd', 'otp'],
       })
@@ -365,7 +365,7 @@ describe('Wave 1 T-1.2 (RB-02): Session-derived subject binding on /bff/consent/
         userId: 'patient-test-01',
         email: 'patient1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'patient',
+        appRole: 'role:patient',
         acr: 1,
         amr: ['pwd'],
       })
@@ -447,7 +447,7 @@ describe('Wave 1 T-1.3 (RB-03, RB-17, DD-11): C1-C4 taxonomy, I5 revocation & ex
         userId: 'patient-test-01',
         email: 'patient1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'patient',
+        appRole: 'role:patient',
         acr: 1,
         amr: ['pwd'],
       })
@@ -537,7 +537,7 @@ describe('Wave 1 T-1.3 (RB-03, RB-17, DD-11): C1-C4 taxonomy, I5 revocation & ex
         userId: 'patient-test-01',
         email: 'patient1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'patient',
+        appRole: 'role:patient',
         acr: 1,
         amr: ['pwd'],
       })
@@ -614,7 +614,7 @@ describe('Wave 1 T-1.3 (RB-03, RB-17, DD-11): C1-C4 taxonomy, I5 revocation & ex
         userId: 'patient-test-01',
         email: 'patient1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'patient',
+        appRole: 'role:patient',
         acr: 1,
         amr: ['pwd'],
       })
@@ -758,7 +758,7 @@ describe('Wave 1 T-1.4 (RB-04): Action-aware PDP, licensed profile signing, mand
         userId: 'diet-test-01',
         email: 'diet1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'viewing_dietician',
+        appRole: 'role:clinical_staff_dietitian',
         acr: 2,
         amr: ['pwd', 'otp'],
       })
@@ -766,7 +766,7 @@ describe('Wave 1 T-1.4 (RB-04): Action-aware PDP, licensed profile signing, mand
         userId: 'doc-unlic-01',
         email: 'unlic@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'writing_clinician',
+        appRole: 'role:writing_clinician',
         licOk: false,
         acr: 2,
         amr: ['pwd', 'otp'],
@@ -852,7 +852,7 @@ describe('Wave 1 T-1.4 (RB-04): Action-aware PDP, licensed profile signing, mand
         userId: 'clinician-test-01',
         email: 'clinician1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'writing_clinician',
+        appRole: 'role:writing_clinician',
         licOk: true,
         acr: 2,
         amr: ['pwd', 'otp'],
@@ -918,7 +918,7 @@ describe('Wave 1 T-1.4 (RB-04): Action-aware PDP, licensed profile signing, mand
       const pdp = new PolicyDecisionPoint({ opaUrl: '' })
       await expect(
         pdp.evaluate({
-          actor: { user_id: 'doc-1', app_role: 'writing_clinician', lic_ok: true, acr: 2, amr: ['otp'] },
+          actor: { user_id: 'doc-1', app_role: 'role:writing_clinician', lic_ok: true, acr: 2, amr: ['otp'] },
           resource: 'clinical_profile',
           action: 'read',
         }),
@@ -939,7 +939,7 @@ describe('Wave 1 T-1.5 (RB-06, RB-12, RB-18): Fail-closed claims, remove /v1/aut
         userId: 'clinician-test-01',
         email: 'clinician1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'writing_clinician',
+        appRole: 'role:writing_clinician',
         licOk: true,
         acr: 2,
         amr: ['pwd', 'otp'],
@@ -948,7 +948,7 @@ describe('Wave 1 T-1.5 (RB-06, RB-12, RB-18): Fail-closed claims, remove /v1/aut
         userId: 'patient-test-01',
         email: 'patient1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'patient',
+        appRole: 'role:patient',
         acr: 1,
         amr: ['pwd'],
       })
@@ -956,7 +956,7 @@ describe('Wave 1 T-1.5 (RB-06, RB-12, RB-18): Fail-closed claims, remove /v1/aut
         userId: 'admin-test-01',
         email: 'admin1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'tenant_admin',
+        appRole: 'role:hospital_billing_admin',
         acr: 2,
         amr: ['pwd', 'otp'],
       })
@@ -964,7 +964,7 @@ describe('Wave 1 T-1.5 (RB-06, RB-12, RB-18): Fail-closed claims, remove /v1/aut
         userId: 'auditor-test-01',
         email: 'auditor1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'compliance_auditor',
+        appRole: 'role:hospital_compliance_admin',
         acr: 2,
         amr: ['pwd', 'otp'],
       })
@@ -1087,7 +1087,7 @@ describe('Wave 1 T-1.5 (RB-06, RB-12, RB-18): Fail-closed claims, remove /v1/aut
         userId: 'patient-test-01',
         email: 'patient1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'patient',
+        appRole: 'role:patient',
         acr: 1,
         amr: ['pwd'],
       })

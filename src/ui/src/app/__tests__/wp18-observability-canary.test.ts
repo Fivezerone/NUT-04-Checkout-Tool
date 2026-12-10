@@ -483,7 +483,7 @@ describe('WP-18: Observability Stack, SLOs & Closed-Loop Controller', () => {
       const admin = await app.sessionManager.createSession({
         userId: 'plat-admin-01',
         tenantId: '00000000-0000-0000-0000-000000000000',
-        appRole: 'super_admin',
+        appRole: 'role:platform_operator',
         acr: 2,
         amr: ['pwd', 'otp'],
       })
@@ -529,7 +529,7 @@ describe('WP-18: Observability Stack, SLOs & Closed-Loop Controller', () => {
       const admin = await app.sessionManager.createSession({
         userId: 'plat-admin-01',
         tenantId: '00000000-0000-0000-0000-000000000000',
-        appRole: 'super_admin',
+        appRole: 'role:platform_operator',
         acr: 2,
         amr: ['pwd', 'otp'],
       })

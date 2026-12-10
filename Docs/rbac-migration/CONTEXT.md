@@ -1,15 +1,16 @@
 # L0 `CONTEXT.md` — RBAC Zero-Trust Migration Handoff
 
-> **Last updated:** 2026-12-10 · **Phase:** Wave 4 Exit (`T-4.1`–`T-4.3` complete: `RB-07, RB-09, RB-13, DD-3, DD-4, DD-8, P-16, P-18` enforced) / Wave 5 Entry · **Branch:** `rbac/zero-trust-roles`
+> **Last updated:** 2026-12-10 · **Phase:** Programme Complete — Waves 0–5 Verified (`RB-01`–`RB-20` verified) · **Branch:** `rbac/zero-trust-roles`
 
 ---
 
-## State of the World (Wave 4 Exit Summary)
+## State of the World (Programme Complete — Wave 5 Exit Summary)
 
-- **Waves 0–4 Complete:**
-  - **Enclaves, Catalogue & Clinical Lead Veto (`T-4.1`):** Enclave T4/T5 endpoints (`router.mjs`) strictly reject caller-supplied `cohort_records`/`category_stats`/`report` and compute from server-persisted enclave snapshots (`k>=20`, `orders>=10`, `linkage_risk<=0.09`). Non-reviewers fail `P12_WALL` (`403`), `HIGH_CONFIDENCE` requires dual distinct `role:catalogue_reviewer` (`DD-8`), unverified SKUs cannot receive sponsorship slots (`S10`), and `role:clinical_lead` exercises veto authority (`DD-3`).
-  - **Postgres Persistence & Care Timelog Integrity (`T-4.2`):** Applied & rollback-verified `db/migrations/0012_enclave_breakglass_quorum_persistence.sql` (`up`/`rollback`/`up` on Postgres 16); `revoked_jtis`, `dsr_requests`, `care_logs` (P-16 `channel`, `duration_minutes`, `realtime_ts`, passive-telemetry block), `break_glass_grants`, and `key_ceremonies` persist via `store.mjs`/`pg-store.mjs`.
-  - **2-of-3 Quorum Key Custody & Break-Glass (`T-4.3`):** `HsmSigner` enforces `KEY_PARTITION_COLLISION` separation between `K_ret`/`K_pay` and 2-of-3 distinct custodian-seat rotation via `/bff/admin/key-ceremonies/*` (`iam.enforce_quorum()`). Break-glass routes enforce `<=4h` TTL, immediate DPO/Compliance audit alert, four-eyes approval (`FOUR_EYES_VIOLATION`), `P18_BREAK_GLASS_READ_ONLY`, and post-review (`Docs/adr/017-break-glass-and-quorum-custody.md`, `Docs/operations/BREAK_GLASS_AND_KEY_CEREMONY_RUNBOOK.md`).
+- **Waves 0–5 Complete (`RB-01`–`RB-20` `verified`):**
+  - **Wave 5 Contraction (`T-5.1`–`T-5.4`):**
+    - Removed `SHIM-01` (`LEGACY_1TO1_ROLE_MAP` & `RETIRED_NO_SHIM_ROLES`) across `oidc.mjs`, `claims.ts`, `capabilities.mjs`, `masks.mjs`, `router.mjs`, `cad-routes.mjs`, `policy-middleware.mjs`, `pdp.mjs`, `server.mjs`, `AuthContext.tsx`, `config/rbac/registry.json`, and `generate-rbac-artifacts.mjs`; deleted `src/shared/authz.ts` + `src/shared/rbac.ts` (`SHIM-06`), migrated all test suites to canonical `role:*`, fixed `session.mjs` `role:patient` MFA exemption, and added CI gate `npm run check:census` (`0` retired slugs across 176 runtime/config files).
+    - Applied & rollback/db-reset verified `db/migrations/0013_contract_harden_zones_and_retire_premium.sql` (purged suspended quarantined rows, added `tenant_members_role_canonical`, `FORCE ROW LEVEL SECURITY` on core multi-tenant tables, retired `public.payments`/`public.catalog_premium`/`public.users.is_premium`, provisioned `zone1_clinical_rw`..`zone4_enclave_ro` `NOLOGIN NOBYPASSRLS`), repaired `scripts/check-rls-policies.mjs` (`npm run check:rls`).
+    - Aligned `src/extension/manifest.json` & `compliance/manifest-permissions.lock.json` (`sidePanel`, dropped unused `scripting`, added `https://api.nutriscore.co.ke/*`), extended `infra/network-policies.yaml` with `enclave` + `opa-policy` policies, removed `/functions/v1/entitlement` calls (`entitlement.js`), wrote `Docs/adr/018-manifest-lock-and-zone-isolation.md`, and updated `AGENTS.md`, `CLAUDE.md`, `README.md`, `Docs/operations/rollback-procedures.md`, and `Docs/rbac-migration/*`.
 - **Working tree note:** Uncommitted pre-existing `Docs/` reorganization + `src/extension.rar` on `rbac/zero-trust-roles` — kept untouched.
 - **Deployment context (confirmed):** Local dev/CI only (no live pilot DB, no production Keycloak users or consent rows yet).
 
@@ -17,9 +18,9 @@
 
 ## Next Three Actions
 
-1. **Wave 5 `T-5.1` (Contraction — Shims & Dead Authz Modules):** Remove `SHIM-01` (`LEGACY_1TO1_ROLE_MAP` & fallback branches), delete `src/shared/authz.ts` + `src/shared/rbac.ts` (`SHIM-06`) & `LegacyCadRole`, and migrate legacy role test imports (`cad-blueprint-phase4`, `cad-phase2-multitenant`, `wp05-server-trust`).
-2. **Wave 5 `T-5.2` (DB `0013` Zone Roles, RLS Checker & Premium Drop — `RB-14, RB-16, RB-19`):** Add & `db-reset`-test `0013_contract_harden_zones_and_retire_premium.sql`, repair `scripts/check-rls-policies.mjs` and wire it + `verify-audit-chain` into CI.
-3. **Wave 5 `T-5.3`–`T-5.4` (Manifest Lock, Network Policies, Final Census & Docs — `RB-14, RB-16, RB-20`):** Align `manifest.json` + `manifest-permissions.lock.json` (`ADR-018`), update `infra/network-policies.yaml`, remove `/functions/v1/entitlement` & `is_premium`, add legacy-slug census CI check (`L2`), update `AGENTS.md`/`CLAUDE.md`/`README.md`/`CHANGELOG.md`/`ROLLBACK_RUNBOOK.md`, run final `.\bin\nut.ps1 ci`.
+1. Code review & merge `rbac/zero-trust-roles` when ready (`.\bin\nut.ps1 ci` & `.\bin\nut.ps1 extension` verified green).
+2. During staging/production rollout, provision initial human seats (`platform_operator` pair, `clinical_lead`, `hospital_compliance_admin`, `key_custodian` seats) before minting tokens.
+3. Monitor `audit.ledger` v2 rows & OPA decision logs per `Docs/operations/BREAK_GLASS_AND_KEY_CEREMONY_RUNBOOK.md`.
 
 ---
 

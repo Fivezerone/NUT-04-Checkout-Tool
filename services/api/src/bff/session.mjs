@@ -190,7 +190,7 @@ export class SessionManager {
    * All non-patient roles require server assurance acr >= 2 and amr containing otp or webauthn.
    */
   validateMfaAssurance(session) {
-    if (session.app_role === 'patient') {
+    if (session.app_role === 'role:patient') {
       return { valid: true }
     }
 

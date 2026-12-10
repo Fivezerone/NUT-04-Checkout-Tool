@@ -7,7 +7,7 @@ import { createContext } from 'preact'
 import { useContext, useEffect, useState, useMemo, useCallback } from 'preact/hooks'
 import type { CadRole, Tenant } from '../types'
 import { claimsFromAccessToken, type CanonicalClaims } from '../../../../shared/claims'
-import { HUMAN_ROLES, LEGACY_1TO1_ROLE_MAP } from '../../../../shared/rbac-generated'
+import { HUMAN_ROLES } from '../../../../shared/rbac-generated'
 import { OidcCodePkceProvider } from '../../../../shared/auth-provider'
 import { isCadFlagEnabled } from '../flags'
 import { defaultBffClient } from '../api/bff-client'
@@ -130,9 +130,8 @@ export const CadAuthProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
           const roles = (payload.realm_access?.roles || []) as string[]
           const rawCandidate = (payload.app_role as string | undefined) || roles[0] || ''
-          const normalized = LEGACY_1TO1_ROLE_MAP[rawCandidate] || rawCandidate
-          const matchedRole = (HUMAN_ROLES as readonly string[]).includes(normalized)
-            ? (normalized as CadRole)
+          const matchedRole = (HUMAN_ROLES as readonly string[]).includes(rawCandidate)
+            ? (rawCandidate as CadRole)
             : undefined
           if (matchedRole || payload.sub) {
             return {

@@ -144,7 +144,7 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
     const clinicianSession = await app.sessionManager.createSession({
       userId: 'doc-test-01',
       tenantId,
-      appRole: 'writing_clinician',
+      appRole: 'role:writing_clinician',
       licOk: true,
       acr: 2,
       amr: ['otp'],
@@ -152,7 +152,7 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
     const commercialSession = await app.sessionManager.createSession({
       userId: 'payer-test-01',
       tenantId,
-      appRole: 'commercial_stakeholder',
+      appRole: 'role:retailer_enclave_consumer',
       acr: 2,
       amr: ['otp'],
     })

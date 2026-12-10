@@ -6,29 +6,27 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { readFileSync, readdirSync } from 'fs'
-import { resolve, join } from 'path'
-import { extractClaims, requireRole } from '../../../../shared/rbac'
+import { readFileSync } from 'fs'
+import { join } from 'path'
+import { unsafeDecodeClaimsForUi } from '../../../../shared/claims'
+import { PolicyDecisionPoint } from '../../../../../services/api/src/bff/pdp.mjs'
 
 const ROOT = process.cwd().replace(/[/\\]src[/\\]ui$/, '')
 const MIGRATIONS_DIR = join(ROOT, 'db', 'migrations')
+const testPdp = new PolicyDecisionPoint()
 
 describe('T10: Cross-Tenant Isolation & JWT Claim Tamper Protection', () => {
-  it('extractClaims maps Supabase claim aliases to the canonical contract', () => {
+  it('canonicalizes verified claim structure to SSOT role:* contract', () => {
     const payload = {
       sub: 'user-clinician-123',
       tenant_id: '11111111-1111-1111-1111-111111111111',
-      app_role: 'writing_clinician',
+      app_role: 'role:writing_clinician',
       lic_ok: true,
       session_id: 'session-clinician-123',
       ver: 1,
     }
     const token = 'header.' + btoa(JSON.stringify(payload)) + '.signature'
-    const req = new Request('https://admin.nutriscore.co.ke/api/targets', {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-
-    const claims = extractClaims(req)
+    const claims = unsafeDecodeClaimsForUi(token)
     expect(claims).not.toBeNull()
     expect(claims?.sub).toBe('user-clinician-123')
     expect(claims?.tenantId).toBe('11111111-1111-1111-1111-111111111111')
@@ -37,27 +35,30 @@ describe('T10: Cross-Tenant Isolation & JWT Claim Tamper Protection', () => {
     expect(claims?.sid).toBe('session-clinician-123')
   })
 
-  it('rejects tampered or malformed Authorization header with 401 unauthorized', () => {
-    const req = new Request('https://admin.nutriscore.co.ke/api/targets', {
-      headers: { Authorization: 'Bearer bad.token' },
-    })
-
-    const res = requireRole(req, ['writing_clinician'])
-    expect('errorResponse' in res).toBe(true)
-    if ('errorResponse' in res) {
-      expect(res.errorResponse.status).toBe(401)
-    }
+  it('rejects tampered or malformed Authorization token claims fail-closed', () => {
+    expect(unsafeDecodeClaimsForUi('bad.token')).toBeNull()
   })
 
-  it('enforces tenant_id isolation filter preventing Tenant A from querying Tenant B', () => {
+  it('enforces tenant_id isolation filter preventing Tenant A from querying Tenant B', async () => {
     const tenantA = '11111111-1111-1111-1111-111111111111'
     const tenantB = '22222222-2222-2222-2222-222222222222'
 
-    // Isolation predicate matching RLS: tenant_id = (auth.jwt() ->> 'tenant_id')::uuid
-    const rlsFilter = (rowTenantId: string, jwtTenantId: string) => rowTenantId === jwtTenantId
+    const sameDec = await testPdp.evaluate({
+      actor: { user_id: 'doc-1', app_role: 'role:writing_clinician', tenant_id: tenantA, lic_ok: true, acr: 2, amr: ['pwd', 'otp'] },
+      resource: 'clinical_profile',
+      action: 'read',
+      tenantId: tenantA,
+    })
+    expect(sameDec.allow).toBe(true)
 
-    expect(rlsFilter(tenantA, tenantA)).toBe(true)
-    expect(rlsFilter(tenantB, tenantA)).toBe(false)
+    const crossDec = await testPdp.evaluate({
+      actor: { user_id: 'doc-1', app_role: 'role:writing_clinician', tenant_id: tenantA, lic_ok: true, acr: 2, amr: ['pwd', 'otp'] },
+      resource: 'clinical_profile',
+      action: 'read',
+      tenantId: tenantB,
+    })
+    expect(crossDec.allow).toBe(false)
+    expect(crossDec.rule).toBe('deny_tenant_mismatch')
   })
 })
 
@@ -75,72 +76,36 @@ describe('T11: Table RLS Enforcement Gate (CI Check)', () => {
 })
 
 describe('T12: RBAC Role Matrix & Direct API Breach Guard', () => {
-  it('viewing_dietician calling target-edit API directly receives 403 forbidden', async () => {
-    const dieticianPayload = {
-      sub: 'user-dietician-456',
-      tenant_id: '11111111-1111-1111-1111-111111111111',
-      app_role: 'viewing_dietician',
-      sid: 'session-dietician-456',
-      lic_ok: false,
-      ver: 1,
-    }
-    const token = 'header.' + btoa(JSON.stringify(dieticianPayload)) + '.sig'
-    const req = new Request('https://admin.nutriscore.co.ke/api/targets', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
+  it('role:clinical_staff_dietitian calling target-write PDP receives deny', async () => {
+    const dec = await testPdp.evaluate({
+      actor: { user_id: 'user-dietitian-456', tenant_id: '11111111-1111-1111-1111-111111111111', app_role: 'role:clinical_staff_dietitian', sid: 's1', lic_ok: false, acr: 2, amr: ['pwd', 'otp'] },
+      resource: 'clinical_profile',
+      action: 'sign',
+      tenantId: '11111111-1111-1111-1111-111111111111',
     })
-
-    const res = requireRole(req, ['writing_clinician', 'super_admin'])
-    expect('errorResponse' in res).toBe(true)
-    if ('errorResponse' in res) {
-      expect(res.errorResponse.status).toBe(403)
-      const body = await res.errorResponse.json()
-      expect(body.error).toBe('forbidden')
-      expect(body.message).toBe('Forbidden')
-    }
+    expect(dec.allow).toBe(false)
   })
 
-  it('unverified writing_clinician is blocked when licence verification is required', async () => {
-    const unverifiedClinician = {
-      sub: 'user-clinician-789',
-      tenant_id: '11111111-1111-1111-1111-111111111111',
-      app_role: 'writing_clinician',
-      sid: 'session-clinician-789',
-      lic_ok: false,
-      ver: 1,
-    }
-    const token = 'header.' + btoa(JSON.stringify(unverifiedClinician)) + '.sig'
-    const req = new Request('https://admin.nutriscore.co.ke/api/targets/critical', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
+  it('unverified role:writing_clinician is blocked from signing targets when lic_ok=false', async () => {
+    const dec = await testPdp.evaluate({
+      actor: { user_id: 'user-clinician-789', tenant_id: '11111111-1111-1111-1111-111111111111', app_role: 'role:writing_clinician', sid: 's2', lic_ok: false, acr: 2, amr: ['pwd', 'otp'] },
+      resource: 'clinical_profile',
+      action: 'sign',
+      requireLicence: true,
+      tenantId: '11111111-1111-1111-1111-111111111111',
     })
-
-    const res = requireRole(req, ['writing_clinician'], { requireLicence: true })
-    expect('errorResponse' in res).toBe(true)
-    if ('errorResponse' in res) {
-      expect(res.errorResponse.status).toBe(403)
-      const body = await res.errorResponse.json()
-      expect(body.error).toBe('forbidden')
-    }
+    expect(dec.allow).toBe(false)
   })
 
-  it('verified writing_clinician is authorized to prescribe targets', () => {
-    const verifiedClinician = {
-      sub: 'user-clinician-001',
-      tenant_id: '11111111-1111-1111-1111-111111111111',
-      app_role: 'writing_clinician',
-      sid: 'session-clinician-001',
-      lic_ok: true,
-      ver: 1,
-    }
-    const token = 'header.' + btoa(JSON.stringify(verifiedClinician)) + '.sig'
-    const req = new Request('https://admin.nutriscore.co.ke/api/targets', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
+  it('verified role:writing_clinician is authorized to prescribe targets', async () => {
+    const dec = await testPdp.evaluate({
+      actor: { user_id: 'user-clinician-001', tenant_id: '11111111-1111-1111-1111-111111111111', app_role: 'role:writing_clinician', sid: 's3', lic_ok: true, acr: 2, amr: ['pwd', 'otp'] },
+      resource: 'clinical_profile',
+      action: 'sign',
+      requireLicence: true,
+      tenantId: '11111111-1111-1111-1111-111111111111',
     })
-
-    const res = requireRole(req, ['writing_clinician'], { requireLicence: true })
-    expect('claims' in res).toBe(true)
+    expect(dec.allow).toBe(true)
   })
 })
 
@@ -171,24 +136,14 @@ describe('T13: Small-Cell Privacy Suppression (Commercial Stakeholder Guard)', (
     expect(filtered[1].avgSodium).toBeNull()
   })
 
-  it('commercial_stakeholder role cannot access patient-level target records', () => {
-    const commercialUser = {
-      sub: 'usr-commercial-99',
-      app_role: 'commercial_stakeholder',
-      sid: 'session-commercial-99',
-      lic_ok: false,
-      ver: 1,
-    }
-    const token = 'header.' + btoa(JSON.stringify(commercialUser)) + '.sig'
-    const req = new Request('https://admin.nutriscore.co.ke/api/patient-records', {
-      headers: { Authorization: `Bearer ${token}` },
+  it('role:retailer_enclave_consumer cannot access patient-level target records', async () => {
+    const dec = await testPdp.evaluate({
+      actor: { user_id: 'usr-retail-99', app_role: 'role:retailer_enclave_consumer', tenant_id: 't1', acr: 2, amr: ['pwd', 'otp'] },
+      resource: 'clinical_profile',
+      action: 'read',
+      tenantId: 't1',
     })
-
-    const res = requireRole(req, ['writing_clinician', 'viewing_dietician', 'tenant_admin'])
-    expect('errorResponse' in res).toBe(true)
-    if ('errorResponse' in res) {
-      expect(res.errorResponse.status).toBe(403)
-    }
+    expect(dec.allow).toBe(false)
   })
 })
 

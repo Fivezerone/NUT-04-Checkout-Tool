@@ -10,14 +10,6 @@
     "independent",
     "platform"
   ],
-  "retired_no_shim_roles": ["super_admin", "tenant_admin"],
-  "legacy_1to1_map": {
-    "patient": "role:patient",
-    "writing_clinician": "role:writing_clinician",
-    "viewing_dietician": "role:clinical_staff_dietitian",
-    "compliance_auditor": "role:hospital_compliance_admin",
-    "commercial_stakeholder": "role:retailer_enclave_consumer"
-  },
   "resources": {
     "identity_vault": { "zone": 1, "tier": "T0", "consent_gate": "C1" },
     "clinical_profile": { "zone": 1, "tier": "T0", "consent_gate": "C1" },

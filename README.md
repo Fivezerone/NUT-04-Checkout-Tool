@@ -1,6 +1,6 @@
 # NUT-04 Checkout Tool — NutriScore Kenya Shopping Assistant & CAD Platform
 
-[![CI Quality Gate](<https://img.shields.io/badge/CI-Passing%20(1%2C223%20tests)-success>)](.github/workflows/ci.yml)
+[![CI Quality Gate](https://img.shields.io/badge/CI-Zero%20Trust%20Verified-success)](.github/workflows/ci.yml)
 [![Architecture](https://img.shields.io/badge/Architecture-4--Tier%20Consolidated-blue)](docs/README.md)
 [![Security Policy](<https://img.shields.io/badge/Security-Host%20Isolated%20(Rule%20R4)-red>)](AGENTS.md)
 [![License](https://img.shields.io/badge/License-Proprietary-lightgrey)](NUT-04_Release_Documentation/LICENSE)
@@ -14,7 +14,7 @@ The **NUT-04 Checkout Tool** is an enterprise-grade digital health nutrition pla
 All technical documentation, architecture blueprints, decision records, and operational runbooks are organized under the unified [docs/](docs/README.md) directory:
 
 - 🧭 **[Master Documentation Index (docs/README.md)](docs/README.md)** — Master routing table with the _"Read This Before You Code"_ matrix.
-- 🏛️ **[Architecture Decision Records (docs/adr/)](docs/adr/)** — Numbered records (`001` through `014`) documenting all historical architectural choices.
+- 🏛️ **[Architecture Decision Records (docs/adr/)](docs/adr/)** — Numbered records (`001` through `018`) documenting all historical and zero-trust architectural choices.
 - 📐 **[Living Architectural Blueprints (docs/architecture/)](docs/architecture/)** — System overview, data flows, golden path implementation guides, and banned anti-patterns.
 - 🛡️ **[Production Guardrails & Runbooks (docs/operations/)](docs/operations/)** — Pre-flight checklists, blast radius maps, rollback runbooks, and developer environment guides.
 - 🤖 **[AI Agent & Developer Mandate (AGENTS.md)](AGENTS.md)** — Binding operational rules (Rule R4 Host Isolation, Rule R5 Zero Hardcoded Data, ADR-001 Supabase Decommission).
@@ -42,7 +42,7 @@ Under **Rule R4**, developers never run `node`, `npm`, `python`, or `psql` direc
 .\bin\nut.ps1 ci
 ```
 
-> Runs 15 automated containerized quality checks (secret scans, zero hardcoded patient data, manifest checks, CAD security, fail-closed data paths, format, lint, typecheck, 1,223 Vitest tests, dual distribution builds, dist leak-proofing, gzip payload budgets, truncation safety, and WORM audit hash verification).
+> Runs the full containerized CI quality gate suite (secret/PII scans, manifest lock & residency checks, CAD security, fail-closed checks, SSOT RBAC parity, 100% route PEP coverage, RLS & legacy-slug census checks, OPA `1.4.2` Rego policy tests, format/lint/typecheck, Vitest suites, dual distribution builds, dist leak-proofing, gzip payload budgets, and truncation safety).
 
 ### 3. Build the Unpacked Chrome Extension
 

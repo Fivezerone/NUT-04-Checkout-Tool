@@ -37,14 +37,14 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
       const session = await sessionManager.createSession({
         userId: 'user-001',
         tenantId: 'tenant-001',
-        appRole: 'writing_clinician',
+        appRole: 'role:writing_clinician',
         acr: 2,
         amr: ['otp'],
       })
 
       expect(session.sid).toMatch(/^ns_sid_[0-9a-f]{48}$/)
       expect(session.user_id).toBe('user-001')
-      expect(session.app_role).toBe('writing_clinician')
+      expect(session.app_role).toBe('role:writing_clinician')
       expect(session.csrf_secret).toBeTruthy()
 
       const setCookie = sessionManager.createSetCookieHeader(session.sid)
@@ -65,7 +65,7 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
       const session = await sessionManager.createSession({
         userId: 'user-001',
         tenantId: 'tenant-001',
-        appRole: 'tenant_admin',
+        appRole: 'role:hospital_compliance_admin',
       })
 
       const fetched = await sessionManager.getSession(session.sid)
@@ -77,7 +77,7 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
       const session = await sessionManager.createSession({
         userId: 'user-001',
         tenantId: 'tenant-001',
-        appRole: 'patient',
+        appRole: 'role:patient',
       })
 
       await sessionManager.revokeSession(session.sid)
@@ -93,7 +93,7 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
       const session = await sessionManager.createSession({
         userId: 'user-001',
         tenantId: 't-01',
-        appRole: 'patient',
+        appRole: 'role:patient',
       })
 
       const req = { method: 'GET', headers: {} } as any
@@ -105,7 +105,7 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
       const session = await sessionManager.createSession({
         userId: 'user-001',
         tenantId: 't-01',
-        appRole: 'writing_clinician',
+        appRole: 'role:writing_clinician',
       })
 
       const req = {
@@ -124,7 +124,7 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
       const session = await sessionManager.createSession({
         userId: 'user-001',
         tenantId: 't-01',
-        appRole: 'writing_clinician',
+        appRole: 'role:writing_clinician',
       })
 
       const req = {
@@ -144,7 +144,7 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
       const session = await sessionManager.createSession({
         userId: 'user-001',
         tenantId: 't-01',
-        appRole: 'writing_clinician',
+        appRole: 'role:writing_clinician',
       })
 
       const req = {
@@ -165,7 +165,7 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
   describe('3. MFA Assurance Enforcement (F-01, F-02, Blueprint §3.5)', () => {
     it('rejects non-patient role with acr < 2 as STEP_UP_REQUIRED', () => {
       const session = {
-        app_role: 'writing_clinician',
+        app_role: 'role:writing_clinician',
         acr: 1, // password only
         amr: ['password'],
       }
@@ -177,7 +177,7 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
 
     it('rejects non-patient role with acr >= 2 if amr lacks otp or webauthn', () => {
       const session = {
-        app_role: 'tenant_admin',
+        app_role: 'role:hospital_compliance_admin',
         acr: 2,
         amr: ['password', 'pin'],
       }
@@ -189,7 +189,7 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
 
     it('accepts non-patient role with acr >= 2 and valid amr (otp/webauthn)', () => {
       const session = {
-        app_role: 'writing_clinician',
+        app_role: 'role:writing_clinician',
         acr: 2,
         amr: ['password', 'otp'],
       }
@@ -200,7 +200,7 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
 
     it('exempts patient role from acr >= 2 requirement', () => {
       const session = {
-        app_role: 'patient',
+        app_role: 'role:patient',
         acr: 1,
         amr: ['password'],
       }
@@ -277,20 +277,20 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
     }
 
     it('allows writing_clinician to view clinical targets, notes, and care team', () => {
-      const masked = maskObject('patient_directory', 'writing_clinician', rawPatient)
+      const masked = maskObject('patient_directory', 'role:writing_clinician', rawPatient)
       expect(masked.patient_ref).toBe('pat-001')
       expect(masked.display_name).toBe('Patient Alpha')
       expect(masked.active_targets).toEqual({ sodium_max: 2000 })
       expect(masked.internal_notes).toBeUndefined() // dropped (default deny)
     })
 
-    it('denies tenant_admin on patient_directory (RB-06)', () => {
-      const masked = maskObject('patient_directory', 'tenant_admin', rawPatient)
+    it('denies hospital_compliance_admin on patient_directory (RB-06)', () => {
+      const masked = maskObject('patient_directory', 'role:hospital_compliance_admin', rawPatient)
       expect(masked).toBeNull()
     })
 
-    it('returns null for super_admin on patient_directory (Delta D-4)', () => {
-      const masked = maskObject('patient_directory', 'super_admin', rawPatient)
+    it('returns null for platform_operator on patient_directory (Delta D-4)', () => {
+      const masked = maskObject('patient_directory', 'role:platform_operator', rawPatient)
       expect(masked).toBeNull()
     })
 
@@ -303,14 +303,14 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
         unscored_share: 0.1,
       }
 
-      const masked = maskObject('commercial_aggregates', 'commercial_stakeholder', smallCohort)
+      const masked = maskObject('commercial_aggregates', 'role:retailer_enclave_consumer', smallCohort)
       expect(masked.is_suppressed).toBe(true)
       expect(masked.total_orders).toBeNull()
       expect(masked.aggregate_grade_distribution).toBeNull()
       expect(masked.suppression_reason).toContain(`k >= ${K_RETAILER_OUTPUT}`)
 
       const largeCohort = { ...smallCohort, total_orders: 45 }
-      const largeMasked = maskObject('commercial_aggregates', 'commercial_stakeholder', largeCohort)
+      const largeMasked = maskObject('commercial_aggregates', 'role:retailer_enclave_consumer', largeCohort)
       expect(largeMasked.is_suppressed).toBe(false)
       expect(largeMasked.total_orders).toBe(45)
     })
@@ -430,7 +430,7 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
           sub: 'clinician-wp14-01',
           email: 'clinician1@example.test',
           tenant_id: 'tenant-test-01',
-          app_role: 'writing_clinician',
+          app_role: 'role:writing_clinician',
           lic_ok: true,
           acr: 2,
           amr: ['otp'],

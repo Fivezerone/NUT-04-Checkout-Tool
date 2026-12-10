@@ -72,10 +72,13 @@ docker compose run --rm migrate down
 > **What This Does:** `dbmate down` reads the most recent applied migration from `schema_migrations`, locates its matching `NNNN_name.rollback.sql` companion, executes the inverse DDL inside a transaction, and decrements the migration counter.
 
 ### Step 2: Verify Schema State
-Inspect the database schema and confirm that all RLS policies are active:
+Inspect the database schema and confirm that all RLS policies and zone roles are active:
 ```powershell
-docker compose exec toolchain node scripts/check-rls-policies.mjs
+docker compose exec toolchain npm run check:rls
 ```
+
+### Step 2B: Emergency Zero-Trust Policy / Key Rollback
+If an OPA policy bundle or key rotation triggers authorization regressions, temporarily switch an affected route group back to shadow mode via `OPA_ENFORCE_<GROUP>=shadow` (logged to `Docs/rbac-migration/shadow-diff.md`) and consult [BREAK_GLASS_AND_KEY_CEREMONY_RUNBOOK.md](BREAK_GLASS_AND_KEY_CEREMONY_RUNBOOK.md).
 
 ### Step 3: Restart Dependent Microservices
 Restart PostgREST and the API service to clear cached schema connections:

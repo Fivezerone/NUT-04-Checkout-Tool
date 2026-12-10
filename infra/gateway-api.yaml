@@ -85,9 +85,9 @@ spec:
               - name: app_role
                 valueType: String
                 values:
-                  - writing_clinician
-                  - viewing_dietician
-                  - patient
+                  - role:writing_clinician
+                  - role:clinical_staff_dietitian
+                  - role:patient
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: BackendTrafficPolicy

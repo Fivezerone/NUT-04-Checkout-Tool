@@ -25,6 +25,8 @@
     "generate:rbac": "node scripts/generate-rbac-artifacts.mjs",
     "check:opa": "opa check policy/ && opa test policy/",
     "check:routes": "node scripts/check-route-coverage.mjs --enforce --pep-only",
+    "check:rls": "node scripts/check-rls-policies.mjs",
+    "check:census": "node scripts/check-legacy-role-census.mjs",
     "verify:audit": "node scripts/verify-audit-chain.mjs",
     "check:syntax": "node --check src/extension/content.js && find services/api/src scripts -type f \\( -name '*.mjs' -o -name '*.js' \\) -print0 | xargs -0 -n1 node --check",
     "dev": "vite --config vite.cad.config.ts",
@@ -36,7 +38,7 @@
     "format:check": "prettier --check .",
     "enrich:quickmart": "node scripts/enrich_quickmart.mjs",
     "release:check": "node scripts/release-gate.mjs",
-    "ci": "node scripts/check-no-secrets-tracked.mjs && node scripts/check-no-hardcoded-data.mjs && npm run check:tokens && npm run check:manifest && npm run check:manifest-permissions && npm run check:residency && npm run check:cad-security && npm run check:fallbacks && npm run check:rbac && npm run check:routes && npm run check:opa && npm run check:syntax && npm run format:check && npm run lint && npm run typecheck && npm run build && npm run test && npm run check:utilities && node scripts/check-contrast.mjs --enforce && node scripts/check-no-fixtures-in-dist.mjs && node scripts/check-dist.mjs && npm run check:budget && npm run check:truncation",
+    "ci": "node scripts/check-no-secrets-tracked.mjs && node scripts/check-no-hardcoded-data.mjs && npm run check:tokens && npm run check:manifest && npm run check:manifest-permissions && npm run check:residency && npm run check:cad-security && npm run check:fallbacks && npm run check:rbac && npm run check:routes && npm run check:rls && npm run check:census && npm run check:opa && npm run check:syntax && npm run format:check && npm run lint && npm run typecheck && npm run build && npm run test && npm run check:utilities && node scripts/check-contrast.mjs --enforce && node scripts/check-no-fixtures-in-dist.mjs && node scripts/check-dist.mjs && npm run check:budget && npm run check:truncation",
     "prepare": "node -e \"if(!process.env.CI){require('node:child_process').execSync('git config core.hooksPath .githooks',{stdio:'inherit'})}\""
   },
   "dependencies": {

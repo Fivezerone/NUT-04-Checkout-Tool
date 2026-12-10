@@ -70,7 +70,7 @@ test_patient_own_read if authz.allow with input as {
 
 # legacy role slug has no permissions
 test_legacy_super_admin_denied if not authz.allow with input as {
-	"actor": object.union({"user_id": "u", "app_role": "super_admin", "tenant_id": "t1"}, mfa),
+	"actor": object.union({"user_id": "u", "app_role": "retired_legacy_role", "tenant_id": "t1"}, mfa),
 	"resource": "clinical_profile", "action": "read", "zone": 1, "network": {"region": "KE"},
 }
 

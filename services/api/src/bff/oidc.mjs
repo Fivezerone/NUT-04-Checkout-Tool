@@ -3,12 +3,7 @@
 // Uses Node.js 22 built-in crypto & fetch (zero external deps).
 
 import { createHash, createHmac, createPublicKey, verify } from 'node:crypto'
-import {
-  VALID_CANONICAL_ROLE_SET,
-  LEGACY_1TO1_ROLE_MAP,
-  RETIRED_NO_SHIM_ROLES,
-  ORG_KIND_BY_ROLE,
-} from './rbac-generated.mjs'
+import { VALID_CANONICAL_ROLE_SET, ORG_KIND_BY_ROLE } from './rbac-generated.mjs'
 
 const jwksCache = {
   issuerUrl: '',
@@ -132,17 +127,8 @@ export async function verifyKeycloakJwt(token, customVerifier) {
 }
 
 export function normalizeVerifiedClaims(payload) {
-  const retiredSet = new Set(RETIRED_NO_SHIM_ROLES)
   const realmRoles = Array.isArray(payload?.realm_access?.roles) ? payload.realm_access.roles : []
-  const rawRole =
-    payload?.app_role ||
-    realmRoles.find(
-      (r) =>
-        VALID_CANONICAL_ROLE_SET.has(r) ||
-        Object.prototype.hasOwnProperty.call(LEGACY_1TO1_ROLE_MAP, r) ||
-        retiredSet.has(r),
-    ) ||
-    ''
+  const rawRole = payload?.app_role || realmRoles.find((r) => VALID_CANONICAL_ROLE_SET.has(r)) || ''
 
   if (!rawRole) {
     const err = new Error('UNKNOWN_ROLE: Verified token lacks a recognized role claim (empty)')
@@ -151,29 +137,16 @@ export function normalizeVerifiedClaims(payload) {
     throw err
   }
 
-  // Retired roles with NO 1:1 translation shim MUST fail closed (RB-08, DD-7).
-  if (
-    retiredSet.has(rawRole) ||
-    (rawRole === 'compliance_auditor' && payload?.auditor_scope === 'platform')
-  ) {
+  // SHIM-01 contracted (Wave 5 T-5.1): strictly require canonical role:* / svc:* identity.
+  if (!VALID_CANONICAL_ROLE_SET.has(rawRole)) {
     const err = new Error(
-      `RETIRED_ROLE_REPROVISION_REQUIRED: Legacy role '${rawRole}' has no 1:1 translation shim; re-provision under canonical role:* via W7`,
+      `UNKNOWN_ROLE: Verified token lacks a canonical role:* or svc:* claim (${rawRole})`,
     )
-    err.code = 'RETIRED_ROLE_REPROVISION_REQUIRED'
-    err.statusCode = 403
-    throw err
-  }
-
-  let appRole = rawRole
-  if (Object.prototype.hasOwnProperty.call(LEGACY_1TO1_ROLE_MAP, rawRole)) {
-    // SHIM-01 (dated Wave 3/4): translates only the five 1:1 legacy slugs -> canonical role:*
-    appRole = LEGACY_1TO1_ROLE_MAP[rawRole]
-  } else if (!VALID_CANONICAL_ROLE_SET.has(rawRole)) {
-    const err = new Error(`UNKNOWN_ROLE: Verified token lacks a recognized role claim (${rawRole})`)
     err.code = 'UNKNOWN_ROLE'
     err.statusCode = 403
     throw err
   }
+  const appRole = rawRole
 
   const orgKind = String(payload?.org_kind || ORG_KIND_BY_ROLE[appRole] || 'hospital')
   const orgId = payload?.org_id ? String(payload.org_id) : ''

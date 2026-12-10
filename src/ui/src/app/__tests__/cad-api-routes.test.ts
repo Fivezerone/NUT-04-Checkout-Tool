@@ -50,7 +50,10 @@ async function startTestApiServer(options: {
         sub,
         email,
         tenant_id: 'tenant-test-01',
-        app_role: sub === 'commercial-test-01' ? 'commercial_stakeholder' : 'writing_clinician',
+        app_role:
+          sub === 'commercial-test-01'
+            ? 'role:retailer_enclave_consumer'
+            : 'role:writing_clinician',
         lic_ok: true,
         acr: state.acr,
         amr: state.acr === '2' ? ['pwd', 'otp'] : ['pwd'],

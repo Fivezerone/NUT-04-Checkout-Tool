@@ -2,7 +2,7 @@
 // Capability Catalog & Engine for CAD Views (Blueprint §3.5, §4.1)
 
 import { createHash } from 'node:crypto'
-import { LEGACY_1TO1_ROLE_MAP, ROLE_NAV_ITEMS } from './rbac-generated.mjs'
+import { ROLE_NAV_ITEMS } from './rbac-generated.mjs'
 
 export const CAPABILITY_CATALOG = [
   {
@@ -202,11 +202,7 @@ export const CAPABILITY_CATALOG = [
 ]
 
 export function computeCapabilitiesForSubject(subject) {
-  const rawRole = subject.role || subject.app_role
-  // SHIM-01: only 5 1:1 legacy slugs translate; tenant_admin / super_admin produce empty caps
-  const role = Object.prototype.hasOwnProperty.call(LEGACY_1TO1_ROLE_MAP, rawRole)
-    ? LEGACY_1TO1_ROLE_MAP[rawRole]
-    : rawRole
+  const role = subject.role || subject.app_role
   const acr = Number(subject.acr || 1)
   const allowedCaps = []
   const stepUpRequired = []

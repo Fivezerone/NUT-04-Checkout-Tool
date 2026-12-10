@@ -340,7 +340,7 @@ self.NutriCatalogSync = (() => {
           retailer: row.retailer,
           product_id: row.product_id,
           record: table === "catalog_products" ? row.record : undefined,
-          assessments: table === "catalog_premium" ? row.assessments : undefined,
+          assessments: undefined,
           record_hash: row.record_hash,
           deleted: row.deleted
         });

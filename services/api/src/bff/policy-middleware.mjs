@@ -48,12 +48,7 @@ export const ZONE_OF = Object.freeze({
   platform: 0,
 })
 
-const CLINICAL_STAFF = new Set([
-  'role:writing_clinician',
-  'role:clinical_staff_dietitian',
-  'writing_clinician',
-  'viewing_dietician',
-])
+const CLINICAL_STAFF = new Set(['role:writing_clinician', 'role:clinical_staff_dietitian'])
 
 const T0_RESOURCES = new Set([
   'identity_vault',
@@ -68,14 +63,6 @@ const T0_RESOURCES = new Set([
   'hospital_digest',
   'clinical_digest',
 ])
-
-const LEGACY_TO_CANONICAL_FOR_SHADOW = Object.freeze({
-  patient: 'role:patient',
-  writing_clinician: 'role:writing_clinician',
-  viewing_dietician: 'role:clinical_staff_dietitian',
-  compliance_auditor: 'role:hospital_compliance_admin',
-  commercial_stakeholder: 'role:retailer_enclave_consumer',
-})
 
 const LEGACY_RESOURCE_TO_CANONICAL = Object.freeze({
   patient_directory: 'identity_vault',
@@ -180,12 +167,11 @@ function defaultOrgKind(role) {
       'role:catalogue_reviewer',
       'role:lead_data_scientist',
       'role:general_counsel',
-      'super_admin',
     ].includes(role)
   ) {
     return 'platform'
   }
-  if (['role:retailer_enclave_consumer', 'commercial_stakeholder'].includes(role)) return 'retailer'
+  if (role === 'role:retailer_enclave_consumer') return 'retailer'
   if (role === 'role:insurer_enclave_consumer') return 'insurer'
   if (role === 'role:cpg_brand_sponsor') return 'cpg'
   if (role === 'role:independent_evaluator') return 'evaluator'
@@ -275,9 +261,7 @@ export function createEnforcer({
     const mode = resolveGroupMode(group, enforceGroups)
 
     const canonicalResource = LEGACY_RESOURCE_TO_CANONICAL[resource] || resource
-    const rawRole = actor?.app_role || ''
-    const canonicalRole =
-      mode === 'enforce' ? rawRole : LEGACY_TO_CANONICAL_FOR_SHADOW[rawRole] || rawRole
+    const canonicalRole = actor?.app_role || ''
     const roles = actor?.roles?.length ? actor.roles : canonicalRole ? [canonicalRole] : []
     const isClinical = roles.some((r) => CLINICAL_STAFF.has(r))
 

@@ -85,16 +85,6 @@ export const ORG_KIND_BY_ROLE = Object.freeze({
   'svc:catalogue_signer': 'platform',
 })
 
-export const RETIRED_NO_SHIM_ROLES = Object.freeze(['super_admin', 'tenant_admin'])
-
-export const LEGACY_1TO1_ROLE_MAP = Object.freeze({
-  patient: 'role:patient',
-  writing_clinician: 'role:writing_clinician',
-  viewing_dietician: 'role:clinical_staff_dietitian',
-  compliance_auditor: 'role:hospital_compliance_admin',
-  commercial_stakeholder: 'role:retailer_enclave_consumer',
-})
-
 export const SOD_CONFLICT_PAIRS = Object.freeze([
   ['role:catalogue_reviewer', 'role:cpg_brand_sponsor'],
   ['role:catalogue_reviewer', 'role:retailer_enclave_consumer'],

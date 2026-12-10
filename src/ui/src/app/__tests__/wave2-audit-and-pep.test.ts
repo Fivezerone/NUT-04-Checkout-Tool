@@ -99,7 +99,7 @@ describe('Wave 2 T-2.1 (RB-10, RB-15): Audit v1/v2 versioning, T0 fail-closed & 
         userId: 'diet-test-01',
         email: 'diet1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'viewing_dietician',
+        appRole: 'role:clinical_staff_dietitian',
         acr: 2,
         amr: ['pwd', 'otp'],
       })
@@ -107,7 +107,7 @@ describe('Wave 2 T-2.1 (RB-10, RB-15): Audit v1/v2 versioning, T0 fail-closed & 
         userId: 'clinician-test-01',
         email: 'clinician1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'writing_clinician',
+        appRole: 'role:writing_clinician',
         licOk: true,
         acr: 2,
         amr: ['pwd', 'otp'],
@@ -158,7 +158,7 @@ describe('Wave 2 T-2.1 (RB-10, RB-15): Audit v1/v2 versioning, T0 fail-closed & 
         userId: 'clinician-test-01',
         email: 'clinician1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'writing_clinician',
+        appRole: 'role:writing_clinician',
         licOk: true,
         acr: 2,
         amr: ['pwd', 'otp'],
@@ -276,7 +276,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
         userId: 'patient-test-01',
         email: 'patient1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'patient',
+        appRole: 'role:patient',
         acr: 1,
         amr: ['pwd'],
       })
@@ -284,7 +284,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
         userId: 'clinician-test-01',
         email: 'clinician1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'writing_clinician',
+        appRole: 'role:writing_clinician',
         licOk: true,
         acr: 2,
         amr: ['pwd', 'otp'],
@@ -293,7 +293,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
         userId: 'auditor-test-01',
         email: 'auditor1@example.test',
         tenantId: 'tenant-test-01',
-        appRole: 'compliance_auditor',
+        appRole: 'role:hospital_compliance_admin',
         acr: 2,
         amr: ['pwd', 'otp'],
       })
@@ -348,7 +348,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
       )
       expect(unexpectedDiffs).toEqual([])
 
-      // 2. Legacy super_admin switch-tenant still works in shadow mode, but OPA logs an RB-08 diff
+      // 2. Contracted Wave 5: retired super_admin switch-tenant now denied fail-closed (403) in both legacy & OPA shadow checks
       const swRes = await fetch(`${h.baseUrl}/v1/auth/switch-tenant`, {
         method: 'POST',
         headers: {
@@ -359,13 +359,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
         },
         body: JSON.stringify({ tenantId: '00000000-0000-0000-0000-000000000000' }),
       })
-      expect(swRes.status).toBe(200)
-      expect(
-        h.app.shadowDiffs.some(
-          (d: any) =>
-            d.role === 'super_admin' && d.legacyAllow === true && d.opaAllow === false && /NO_PERMISSION/.test(d.opaRule),
-        ),
-      ).toBe(true)
+      expect(swRes.status).toBe(403)
     } finally {
       await h.close()
       await opa.close()

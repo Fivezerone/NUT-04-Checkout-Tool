@@ -2,10 +2,8 @@ import { CLAIM_SCHEMA_VERSION } from './constants'
 import { getCryptoProvider, decodeBase64Url, encodeBase64Url } from './crypto'
 import {
   HUMAN_ROLES,
-  LEGACY_1TO1_ROLE_MAP,
   ORG_KINDS,
   ORG_KIND_BY_ROLE,
-  RETIRED_NO_SHIM_ROLES,
   type HumanRole,
   type OrgKind,
 } from './rbac-generated'
@@ -13,15 +11,6 @@ import {
 export const CAD_ROLES = HUMAN_ROLES
 
 export type CadRole = HumanRole
-/** @deprecated SHIM-06 (removed Wave 5 T-5.3): legacy 7-role union retained only for transitional unit tests importing shared/authz.ts */
-export type LegacyCadRole =
-  | 'super_admin'
-  | 'tenant_admin'
-  | 'writing_clinician'
-  | 'viewing_dietician'
-  | 'compliance_auditor'
-  | 'commercial_stakeholder'
-  | 'patient'
 export type { OrgKind }
 export type AuditorScope = 'tenant' | 'platform'
 
@@ -93,13 +82,8 @@ function isRecord(value: unknown): value is RawClaims {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function resolveCadRole(rawRole: unknown, auditorScope?: AuditorScope): CadRole | null {
+function resolveCadRole(rawRole: unknown): CadRole | null {
   if (typeof rawRole !== 'string') return null
-  if ((RETIRED_NO_SHIM_ROLES as readonly string[]).includes(rawRole)) return null
-  if (rawRole === 'compliance_auditor' && auditorScope === 'platform') return null
-  if (Object.prototype.hasOwnProperty.call(LEGACY_1TO1_ROLE_MAP, rawRole)) {
-    return LEGACY_1TO1_ROLE_MAP[rawRole]
-  }
   if ((CAD_ROLES as readonly string[]).includes(rawRole)) {
     return rawRole as CadRole
   }
@@ -132,7 +116,7 @@ export function canonicalizeClaims(raw: unknown): CanonicalClaims | null {
     raw.auditor_scope === 'tenant' || raw.auditor_scope === 'platform'
       ? raw.auditor_scope
       : undefined
-  const appRole = resolveCadRole(raw.app_role, auditorScope)
+  const appRole = resolveCadRole(raw.app_role)
   if (!appRole) return null
 
   const sid =
@@ -144,7 +128,7 @@ export function canonicalizeClaims(raw: unknown): CanonicalClaims | null {
   if (!sid) return null
 
   const tenantId = typeof raw.tenant_id === 'string' ? raw.tenant_id : null
-  if (raw.app_role === 'patient' && auditorScope) return null
+  if (appRole === 'role:patient' && auditorScope) return null
 
   const rawOrgKind = typeof raw.org_kind === 'string' ? raw.org_kind : undefined
   const orgKind: OrgKind =
