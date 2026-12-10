@@ -47,13 +47,22 @@ export class Zone2TokenExchangeService {
     c2ConsentRef = null,
     deviceJkt = null,
     ttlSeconds = 30 * 24 * 60 * 60, // 30 days default (Spec §1.2)
-    nowSeconds = Math.floor(Date.now() / 1000),
+    nowSeconds = null,
   }) {
     if (!patientUuid || !retailerId || !semanticProjection) {
       throw new Error('patientUuid, retailerId, and semanticProjection are required')
     }
-    if (!c1ConsentRef || !(await this.consentService.hasActiveConsent(c1ConsentRef, 'C1'))) {
-      const err = new Error('Active C1 consent required to mint Dietary_Profile_Token')
+    const nowMs = nowSeconds !== null ? nowSeconds * 1000 : Date.now()
+    const issuedAtSec = nowSeconds !== null ? nowSeconds : Math.floor(nowMs / 1000)
+    if (
+      !c1ConsentRef ||
+      !(await this.consentService.hasActiveConsent(c1ConsentRef, 'C1', nowMs, {
+        subjectRef: patientUuid,
+      }))
+    ) {
+      const err = new Error(
+        'Active subject-bound C1 consent required to mint Dietary_Profile_Token',
+      )
       err.code = 'CONSENT_C1_REQUIRED'
       err.statusCode = 403
       throw err
@@ -61,9 +70,11 @@ export class Zone2TokenExchangeService {
 
     let telemetryEnabled = false
     if (c2ConsentRef) {
-      telemetryEnabled = await this.consentService.hasActiveConsent(c2ConsentRef, 'C2')
+      telemetryEnabled = await this.consentService.hasActiveConsent(c2ConsentRef, 'C2', nowMs, {
+        subjectRef: patientUuid,
+      })
       if (!telemetryEnabled) {
-        const err = new Error('C2 consent reference is revoked or expired')
+        const err = new Error('C2 consent reference is revoked, expired, or unbound to subject')
         err.code = 'CONSENT_C2_INACTIVE'
         err.statusCode = 403
         throw err
@@ -71,7 +82,7 @@ export class Zone2TokenExchangeService {
     }
 
     const r = String(retailerId).toLowerCase().trim()
-    const epoch = current90DayEpoch(nowSeconds * 1000)
+    const epoch = current90DayEpoch(nowMs)
     const shopperId = deriveShopperId(this.signer.masterRetailKey, patientUuid, r, epoch)
     const jti = `tok_${randomBytes(12).toString('hex')}`
 
@@ -79,9 +90,9 @@ export class Zone2TokenExchangeService {
       iss: this.issuer,
       sub: shopperId,
       aud: `ext:${r}`,
-      iat: nowSeconds,
-      nbf: nowSeconds,
-      exp: nowSeconds + ttlSeconds,
+      iat: issuedAtSec,
+      nbf: issuedAtSec,
+      exp: issuedAtSec + ttlSeconds,
       jti,
       profile_ver: Number(semanticProjection.profile_ver),
       ctr: semanticProjection.ctr,
@@ -123,7 +134,7 @@ export class Zone2TokenExchangeService {
       jti,
       shopper_id: shopperId,
       epoch,
-      expires_at: new Date((nowSeconds + ttlSeconds) * 1000).toISOString(),
+      expires_at: new Date((issuedAtSec + ttlSeconds) * 1000).toISOString(),
       claims,
     }
   }

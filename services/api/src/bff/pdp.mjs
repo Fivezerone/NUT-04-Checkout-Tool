@@ -66,6 +66,7 @@ export class PolicyDecisionPoint {
       tenantId = null,
       consentRef = null,
       requiredPurpose = null,
+      subjectRef = null,
       requireLicence = false,
       cohortEligibilityDecision = false,
     } = input || {}
@@ -230,7 +231,12 @@ export class PolicyDecisionPoint {
           reason: `Active consent for ${requiredPurpose} required`,
         }
       }
-      const active = await this.consentService.hasActiveConsent(consentRef, requiredPurpose)
+      const active = await this.consentService.hasActiveConsent(
+        consentRef,
+        requiredPurpose,
+        Date.now(),
+        subjectRef ? { subjectRef } : {},
+      )
       if (!active) {
         return {
           allow: false,

@@ -10,7 +10,8 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
+import { createDpopProof, type JwkPublicKey } from '../../../../shared/dpop'
 import { computeWeeklyAdherence, computeBasketHealthIndexBhi } from '../../../../../services/api/src/scoring/adherence-engine.mjs'
 import { classifyBiomarkerTrend, proposeAdaptation } from '../../../../../services/api/src/scoring/adaptation-engine.mjs'
 import { evaluateDailyDqGates, verifyGate0Streak } from '../../../../../services/api/src/pipelines/dq-gates.mjs'
@@ -156,7 +157,13 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
       amr: ['otp'],
     })
 
-    const call = async (path: string, method = 'GET', body?: any, sessionObj = clinicianSession) => {
+    const call = async (
+      path: string,
+      method = 'GET',
+      body?: any,
+      sessionObj: any = clinicianSession,
+      extraHeaders: Record<string, string> = {},
+    ) => {
       let status = 0
       let data = ''
       await app.requestListener(
@@ -165,8 +172,13 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
           method,
           headers: {
             host: 'localhost',
-            cookie: `__Host-ns_sid=${sessionObj.sid}`,
-            'x-ns-csrf': sessionObj.csrf_secret,
+            ...(sessionObj
+              ? {
+                  cookie: `__Host-ns_sid=${sessionObj.sid}`,
+                  'x-ns-csrf': sessionObj.csrf_secret,
+                }
+              : {}),
+            ...extraHeaders,
           },
           on: (ev: string, cb: any) => {
             if (ev === 'data' && body !== undefined) cb(JSON.stringify(body))
@@ -216,11 +228,31 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
     })
     expect(compileRes.status).toBe(200)
 
-    const tokenRes = await call('/api/bff/edge/profile-token', 'POST', {
-      patient_uuid: patientUuid,
-      retailer_id: 'naivas',
-      c1_consent_ref: 'cr_c1_p2',
+    const linkRes = await call('/api/v1/patient-links/generate', 'POST', {
+      patientRef: patientUuid,
     })
+    expect(linkRes.status).toBe(201)
+
+    const dpopKp = generateKeyPairSync('ed25519')
+    const dpopJwk = dpopKp.publicKey.export({ format: 'jwk' }) as JwkPublicKey
+    const dpopProof = createDpopProof(
+      dpopKp.privateKey,
+      dpopJwk,
+      'POST',
+      'http://localhost/api/bff/edge/profile-token',
+    )
+
+    const tokenRes = await call(
+      '/api/bff/edge/profile-token',
+      'POST',
+      {
+        link_code: linkRes.body.code,
+        retailer_id: 'naivas',
+        c1_consent_ref: 'cr_c1_p2',
+      },
+      null,
+      { DPoP: dpopProof },
+    )
     expect(tokenRes.status).toBe(200)
     expect(tokenRes.body.schema).toBe('nutriscore.edge_token_bundle/1.0')
     expect(JSON.stringify(tokenRes.body)).not.toContain(patientUuid)

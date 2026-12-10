@@ -322,6 +322,21 @@ export class PostgresTelemetryStore {
     return res.rows[0]
   }
 
+  async consumePatientLink(code) {
+    const normalizedCode = String(code || '').trim()
+    if (!normalizedCode) return null
+    const res = await this.pool.query(
+      `UPDATE public.patient_links
+       SET status = 'confirmed', confirmed_at = now()
+       WHERE code = $1 AND status = 'pending' AND expires_at > now()
+       RETURNING id, tenant_id AS "tenantId", code, patient_ref AS "patientRef",
+                 clinician_id AS "clinicianId", clinician_name AS "clinicianName",
+                 status, expires_at AS "expiresAt", confirmed_at AS "confirmedAt"`,
+      [normalizedCode],
+    )
+    return res.rows[0] || null
+  }
+
   async listTenantConsents(tenantId) {
     const res = await this.pool.query(
       `SELECT id, tenant_id, patient_id, patient_ref AS "patientRef", purpose, consent_version,

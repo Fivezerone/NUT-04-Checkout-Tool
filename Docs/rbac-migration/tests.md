@@ -45,6 +45,7 @@
 
 | Existing Test File | Reason Updated | Finding ID | Target Wave |
 |---|---|---|---|
+| `src/ui/src/app/__tests__/p2-scoring-adaptation-bff.test.ts` | Updated `/api/bff/edge/profile-token` call to use clinician-generated single-use `link_code` + Ed25519 DPoP proof per DD-9 (clinician session can no longer mint extension DPT directly) | `RB-01` | Wave 1 (`T-1.1`) |
 | `src/ui/src/app/__tests__/cad-blueprint-phase4.test.ts` | Tests legacy 7x12 matrix & `shared/authz.ts` (`super_admin` tenants/targets, `tenant_admin` patient_directory/health_modes) | `RB-05`, `RB-08` | Wave 3 / Wave 5 |
 | `src/ui/src/app/__tests__/wp05-server-trust.test.ts` | Imports `shared/authz.ts`, `shared/rbac.ts`, legacy `app_role` slugs | `RB-05`, `RB-12` | Wave 3 / Wave 5 |
 | `src/ui/src/app/__tests__/claims-contract.test.ts` | Tests `ver: 1`, `auditor_scope: 'platform'`, legacy 7 `app_role` slugs | `RB-05`, `RB-08`, `RB-12` | Wave 3 |

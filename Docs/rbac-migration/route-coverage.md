@@ -33,7 +33,7 @@ Audit status legend: `none | allow-only | real-decision`
 | Entry Point | Line | Current Guard | Target `resource:action` | Zone | Tier | Consent Gate | PEP Status | Audit Status |
 |---|---|---|---|---|---|---|---|---|
 | `GET /bff/edge/keys` | 98 | Public | Public JWKS + revocations | 2 | meta | — | `public-reviewed` | `none` |
-| `POST /bff/edge/profile-token` | 108 | **None** (RB-01) | `dietary_profile_token:issue` | 2 | derived | C1 (+C2 opt) | `none` | `none` |
+| `POST /bff/edge/profile-token` | 108 | Patient OIDC session OR single-use `link_code` + DPoP proof (DD-9) + subject-bound C1 | `dietary_profile_token:issue` | 2 | derived | C1 (+C2 opt) | `legacy` | `allow-only` |
 | `POST /bff/edge/telemetry` | 156 | Gateway C2 check only | `telemetry_event:create` | 3 | T1 | C2 | `legacy` | `none` |
 | `POST /bff/clinical/cia/ingest` | 177 | `pdp.evaluate('clinical_ingestion','write')` | `outcome_record:create` | 1 | T0 | C1 | `legacy` | `none` |
 | `POST /bff/clinical/profile/compile` | 215 | `pdp.evaluate('clinical_profile','write')` (RB-04) | `clinical_profile:sign` | 1 | T0 | C1 | `legacy` | `none` |

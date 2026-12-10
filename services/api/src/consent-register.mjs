@@ -71,15 +71,23 @@ export class ConsentRegisterService {
    * Throws if underlying store is unreachable (fail closed on 503).
    * Caches positive and negative results for 30 seconds.
    */
-  async hasActiveConsent(consentRef, requiredPurpose = 'C2', now = Date.now()) {
+  async hasActiveConsent(consentRef, requiredPurpose = 'C2', now = Date.now(), options = {}) {
     if (!consentRef || typeof consentRef !== 'string') {
       return false
     }
 
     const targetCategory = normalizePurpose(requiredPurpose) || requiredPurpose
+    const subjectRef = options?.subjectRef ? String(options.subjectRef) : null
+    const recipientRef = options?.recipientRef ? String(options.recipientRef) : null
 
     const cached = this.cache.get(consentRef)
-    if (cached && now - cached.cachedAt < this.CACHE_TTL_MS && cached.purpose === targetCategory) {
+    if (
+      cached &&
+      now - cached.cachedAt < this.CACHE_TTL_MS &&
+      cached.purpose === targetCategory &&
+      (!subjectRef || cached.patientRef === subjectRef) &&
+      (!recipientRef || cached.recipientRef === recipientRef)
+    ) {
       return cached.active
     }
 
@@ -87,33 +95,71 @@ export class ConsentRegisterService {
     const record = await this.store.getConsent(consentRef)
 
     if (!record) {
-      this.cache.set(consentRef, { active: false, cachedAt: now, purpose: targetCategory })
+      this.cache.set(consentRef, {
+        active: false,
+        cachedAt: now,
+        purpose: targetCategory,
+        patientRef: null,
+        recipientRef: null,
+      })
+      return false
+    }
+
+    if (subjectRef && record.patient_ref !== subjectRef) {
+      return false
+    }
+
+    if (recipientRef && record.recipient_ref !== recipientRef) {
       return false
     }
 
     if (record.revoked_at) {
-      this.cache.set(consentRef, { active: false, cachedAt: now, purpose: targetCategory })
+      this.cache.set(consentRef, {
+        active: false,
+        cachedAt: now,
+        purpose: targetCategory,
+        patientRef: record.patient_ref || null,
+        recipientRef: record.recipient_ref || null,
+      })
       return false
     }
 
     if (record.expires_at) {
       const expTime = new Date(record.expires_at).getTime()
       if (!Number.isNaN(expTime) && expTime <= now) {
-        this.cache.set(consentRef, { active: false, cachedAt: now, purpose: targetCategory })
+        this.cache.set(consentRef, {
+          active: false,
+          cachedAt: now,
+          purpose: targetCategory,
+          patientRef: record.patient_ref || null,
+          recipientRef: record.recipient_ref || null,
+        })
         return false
       }
     }
 
     const grantedTime = new Date(record.granted_at).getTime()
     if (!Number.isNaN(grantedTime) && grantedTime > now) {
-      this.cache.set(consentRef, { active: false, cachedAt: now, purpose: targetCategory })
+      this.cache.set(consentRef, {
+        active: false,
+        cachedAt: now,
+        purpose: targetCategory,
+        patientRef: record.patient_ref || null,
+        recipientRef: record.recipient_ref || null,
+      })
       return false
     }
 
     const entryCategory = normalizePurpose(record.purpose) || record.purpose
     const active = entryCategory === targetCategory
 
-    this.cache.set(consentRef, { active, cachedAt: now, purpose: targetCategory })
+    this.cache.set(consentRef, {
+      active,
+      cachedAt: now,
+      purpose: targetCategory,
+      patientRef: record.patient_ref || null,
+      recipientRef: record.recipient_ref || null,
+    })
     return active
   }
 }

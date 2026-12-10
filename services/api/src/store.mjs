@@ -276,6 +276,28 @@ export class TelemetryStore {
     return { ...item }
   }
 
+  consumePatientLink(code, nowMs = Date.now()) {
+    const normalizedCode = String(code || '').trim()
+    if (!normalizedCode) return null
+    for (const [tenantId, links] of this.patientLinks.entries()) {
+      const idx = links.findIndex((l) => l.code === normalizedCode)
+      if (idx < 0) continue
+      const candidate = links[idx]
+      if (candidate.status !== 'pending') return null
+      const expMs = candidate.expiresAt ? new Date(candidate.expiresAt).getTime() : 0
+      if (!Number.isFinite(expMs) || expMs <= nowMs) return null
+      const consumed = {
+        ...candidate,
+        tenantId,
+        status: 'confirmed',
+        confirmedAt: new Date(nowMs).toISOString(),
+      }
+      links[idx] = consumed
+      return { ...consumed }
+    }
+    return null
+  }
+
   listTenantConsents(tenantId) {
     return [...(this.consents.get(tenantId) || [])]
   }

@@ -7,6 +7,7 @@
 
 import { randomUUID, createHash } from 'node:crypto'
 import { sendProblem } from './errors.mjs'
+import { BoundedReplayCache, verifyDpopProof } from '../crypto/dpop-verifier.mjs'
 import { ingestCanonicalClinicalData } from '../cia/fhir-mapper.mjs'
 import { compileClinicalProfile, proposeGuidelineConstraints } from '../cia/profile-compiler.mjs'
 import { Zone2TokenExchangeService } from '../exchange/token-service.mjs'
@@ -56,6 +57,20 @@ function normalizePath(pathname) {
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify(data))
+}
+
+const dpopReplayCache = new BoundedReplayCache(10000)
+
+function resolveRequestUrl(req, url) {
+  const xfProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+  const proto = xfProto || (req.socket?.encrypted ? 'https' : 'http')
+  const xfHost = String(req.headers['x-forwarded-host'] || '')
+    .split(',')[0]
+    .trim()
+  const host = xfHost || req.headers.host || 'localhost'
+  return `${proto}://${host}${url.pathname}`
 }
 
 function ensureBffState(store) {
@@ -108,15 +123,109 @@ export async function handleBffRoutes({
   if (path === '/bff/edge/profile-token' && method === 'POST') {
     try {
       const body = await readJsonBody(req)
-      const patientUuid = body.patient_uuid
+      const dpopHeader = req.headers.dpop || req.headers.DPoP || ''
+      const hasSessionCreds = Boolean(req.headers.cookie || req.headers.authorization)
+
+      let patientUuid = null
+      let deviceJkt = null
+      let linkTenantId = null
+
+      if (hasSessionCreds) {
+        const actor = await resolveActorSession(req, res)
+        if (!actor) return true
+        if (actor.app_role !== 'patient' && actor.app_role !== 'role:patient') {
+          sendProblem(res, {
+            status: 403,
+            code: 'FORBIDDEN_ROLE',
+            detail:
+              'Only an authenticated patient session or single-use link_code with DPoP proof may issue an edge profile token',
+          })
+          return true
+        }
+        patientUuid = actor.user_id || actor.sub
+        linkTenantId = actor.tenant_id || null
+        if (body.patient_uuid && body.patient_uuid !== patientUuid) {
+          sendProblem(res, {
+            status: 403,
+            code: 'SUBJECT_MISMATCH',
+            detail: 'patient_uuid cannot override authenticated session subject',
+          })
+          return true
+        }
+        if (dpopHeader) {
+          const dpopRes = verifyDpopProof(
+            dpopHeader,
+            'POST',
+            resolveRequestUrl(req, url),
+            dpopReplayCache,
+          )
+          if (!dpopRes.valid) {
+            sendProblem(res, {
+              status: 401,
+              code: 'INVALID_DPOP_PROOF',
+              detail: dpopRes.error,
+            })
+            return true
+          }
+          deviceJkt = dpopRes.jkt
+        } else {
+          deviceJkt = body.device_jkt || null
+        }
+      } else {
+        const linkCode = String(body.link_code || '').trim()
+        if (!linkCode || !dpopHeader) {
+          sendProblem(res, {
+            status: 401,
+            code: 'UNAUTHENTICATED',
+            detail:
+              'Authenticated patient session or single-use link_code with DPoP proof required',
+          })
+          return true
+        }
+        const dpopRes = verifyDpopProof(
+          dpopHeader,
+          'POST',
+          resolveRequestUrl(req, url),
+          dpopReplayCache,
+        )
+        if (!dpopRes.valid) {
+          sendProblem(res, {
+            status: 401,
+            code: 'INVALID_DPOP_PROOF',
+            detail: dpopRes.error,
+          })
+          return true
+        }
+        if (body.device_jkt && body.device_jkt !== dpopRes.jkt) {
+          sendProblem(res, {
+            status: 403,
+            code: 'DPOP_BINDING_MISMATCH',
+            detail: 'device_jkt does not match verified DPoP key thumbprint',
+          })
+          return true
+        }
+        const link = await store.consumePatientLink?.(linkCode)
+        if (!link || !link.patientRef) {
+          sendProblem(res, {
+            status: 401,
+            code: 'INVALID_LINK_CODE',
+            detail: 'Patient link code is missing, already used, or expired',
+          })
+          return true
+        }
+        patientUuid = link.patientRef
+        linkTenantId = link.tenantId || null
+        deviceJkt = dpopRes.jkt
+      }
+
       const retailerId = body.retailer_id
       const profile = state.profiles.get(patientUuid)
-      const projection = body.semantic_projection || profile?.semanticProjection
+      const projection = profile?.semanticProjection
       if (!patientUuid || !retailerId || !projection) {
         sendProblem(res, {
           status: 400,
           code: 'INVALID_TOKEN_EXCHANGE',
-          detail: 'patient_uuid, retailer_id, and compiled profile required',
+          detail: 'Authenticated patientUuid, retailer_id, and compiled clinical profile required',
         })
         return true
       }
@@ -127,7 +236,7 @@ export async function handleBffRoutes({
         semanticProjection: projection,
         c1ConsentRef: body.c1_consent_ref,
         c2ConsentRef: body.c2_consent_ref || null,
-        deviceJkt: body.device_jkt || null,
+        deviceJkt,
       })
 
       const keyManifest = await signer.getSignedKeyManifest()
@@ -141,6 +250,19 @@ export async function handleBffRoutes({
       const list = state.revocationsByPatient.get(patientUuid) || []
       list.push(issued.jti)
       state.revocationsByPatient.set(patientUuid, list)
+
+      if (linkTenantId && typeof store.appendCadAudit === 'function') {
+        await store.appendCadAudit(linkTenantId, {
+          actor_id: patientUuid,
+          actor_role: hasSessionCreds ? 'patient' : 'edge_link_exchange',
+          action: 'ISSUE_EDGE_DPT',
+          mutation_type: 'create',
+          resource_type: 'dietary_profile_token',
+          resource_id: issued.jti,
+          subject_ref: patientUuid,
+          reason: `Issued DPT for retailer=${retailerId}`,
+        })
+      }
 
       sendJson(res, 200, dto)
     } catch (err) {
@@ -220,6 +342,7 @@ export async function handleBffRoutes({
       action: 'write',
       consentRef: body.c1_consent_ref || body.consent_ref || null,
       requiredPurpose: body.c1_consent_ref || body.consent_ref ? 'C1' : null,
+      subjectRef: body.patient_uuid || null,
       requireLicence: true,
     })
     if (!dec.allow) {
