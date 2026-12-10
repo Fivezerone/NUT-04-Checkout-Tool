@@ -276,11 +276,9 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
       expect(masked.internal_notes).toBeUndefined() // dropped (default deny)
     })
 
-    it('drops internal clinical notes and targets for tenant_admin', () => {
+    it('denies tenant_admin on patient_directory (RB-06)', () => {
       const masked = maskObject('patient_directory', 'tenant_admin', rawPatient)
-      expect(masked.patient_ref).toBe('pat-001')
-      expect(masked.active_targets).toBeUndefined()
-      expect(masked.display_name).toBeUndefined()
+      expect(masked).toBeNull()
     })
 
     it('returns null for super_admin on patient_directory (Delta D-4)', () => {
@@ -414,7 +412,22 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
     let app: ReturnType<typeof createApiApp>
 
     beforeEach(() => {
-      app = createApiApp({ sessionManager })
+      app = createApiApp({
+        sessionManager,
+        codeExchanger: async () => ({
+          access_token: 'mock-oidc-access-token',
+          refresh_token: 'mock-oidc-refresh-token',
+        }),
+        jwtVerifier: async () => ({
+          sub: 'clinician-wp14-01',
+          email: 'clinician1@example.test',
+          tenant_id: 'tenant-test-01',
+          app_role: 'writing_clinician',
+          lic_ok: true,
+          acr: 2,
+          amr: ['otp'],
+        }),
+      })
     })
 
     it('formats uniform RFC 9457 Problem Details', () => {
@@ -460,21 +473,19 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
       expect(parsed.code).toBe('UNAUTHORIZED')
     })
 
-    it('authenticates session via /v1/auth/session and serves /v1/capabilities with cookie', async () => {
-      // 1. Authenticate session
+    it('authenticates session via /v1/auth/pkce-callback and serves /v1/capabilities with cookie', async () => {
+      // 1. Authenticate session via OIDC PKCE callback (dev session mint removed in RB-12)
       const authReq = {
-        url: '/v1/auth/session',
+        url: '/v1/auth/pkce-callback',
         method: 'POST',
         headers: {},
         on: (event: string, cb: any) => {
           if (event === 'data') {
             cb(
               JSON.stringify({
-                user_id: 'dr-smith',
-                tenant_id: 'tenant-knh',
-                app_role: 'writing_clinician',
-                acr: 2,
-                amr: ['otp'],
+                code: 'pkce-code-wp14',
+                code_verifier: 'verifier-wp14',
+                redirect_uri: 'http://localhost:8080/callback',
               }),
             )
           }

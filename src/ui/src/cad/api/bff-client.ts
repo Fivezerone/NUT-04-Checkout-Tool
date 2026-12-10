@@ -135,17 +135,6 @@ export class BffClient {
     return this.request<CapabilitiesResponse>('/v1/capabilities', { method: 'GET' })
   }
 
-  async login(payload: Record<string, any>): Promise<{ ok: boolean; csrf_token?: string }> {
-    const res = await this.request<{ ok: boolean; csrf_token?: string }>('/v1/auth/session', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    })
-    if (res.csrf_token) {
-      this.setCsrfToken(res.csrf_token)
-    }
-    return res
-  }
-
   async pkceCallback(payload: {
     code: string
     code_verifier: string

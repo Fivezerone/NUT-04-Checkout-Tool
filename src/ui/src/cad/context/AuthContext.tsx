@@ -217,17 +217,8 @@ export const CadAuthProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (isCadFlagEnabled('ns.cad.bff_client')) {
           try {
             const capsRes = await defaultBffClient.getCapabilities()
-            if (mounted && capsRes?.user?.id && capsRes.tenant) {
-              const verifiedRole = (capsRes.user.role ||
-                (capsRes.caps.includes('platform.tenants.read')
-                  ? 'super_admin'
-                  : capsRes.caps.includes('patients.targets.write')
-                    ? 'writing_clinician'
-                    : capsRes.caps.includes('patients.targets.read')
-                      ? 'viewing_dietician'
-                      : capsRes.caps.includes('audit.verify')
-                        ? 'compliance_auditor'
-                        : 'tenant_admin')) as CadRole
+            if (mounted && capsRes?.user?.id && capsRes?.user?.role && capsRes.tenant) {
+              const verifiedRole = capsRes.user.role as CadRole
 
               setUser({ id: capsRes.user.id, email: capsRes.user.email })
               setClaims({

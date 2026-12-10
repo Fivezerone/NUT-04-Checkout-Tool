@@ -195,10 +195,26 @@ export async function handleCadRoutes({
   // --- Clinical Targets ---
   if (path === '/v1/targets' && method === 'GET') {
     const actor = await requireActor({
-      roles: ['writing_clinician', 'viewing_dietician', 'tenant_admin', 'patient'],
+      roles: [
+        'writing_clinician',
+        'viewing_dietician',
+        'patient',
+        'role:writing_clinician',
+        'role:clinical_staff_dietitian',
+        'role:patient',
+      ],
     })
     if (!actor) return true
-    sendJson(res, 200, await store.listTargets(actor.tenant_id))
+    const allTargets = await store.listTargets(actor.tenant_id)
+    if (actor.app_role === 'patient' || actor.app_role === 'role:patient') {
+      sendJson(
+        res,
+        200,
+        allTargets.filter((t) => String(t.subject_ref) === String(actor.user_id)),
+      )
+      return true
+    }
+    sendJson(res, 200, allTargets)
     return true
   }
 

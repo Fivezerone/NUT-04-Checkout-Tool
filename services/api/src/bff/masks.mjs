@@ -26,9 +26,9 @@ export const RESOURCE_FIELD_ALLOWLIST = {
       'care_team',
       'consent_status',
     ],
-    tenant_admin: ['id', 'patient_ref', 'created_at', 'consent_status'],
-    patient: ['id', 'patient_ref', 'display_name', 'created_at', 'active_targets'],
-    compliance_auditor: ['id', 'patient_ref', 'created_at', 'consent_status'],
+    tenant_admin: [],
+    patient: [],
+    compliance_auditor: [],
     super_admin: [], // Delta D-4: super_admin has zero clinical visibility
     commercial_stakeholder: [],
   },

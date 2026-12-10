@@ -157,8 +157,8 @@ describe('Phase P0: HSM, Split Keys, Merkle WORM, PDP & Strict Auth', () => {
     }
 
     const devSess = await callRoute('/v1/auth/session')
-    expect(devSess.status).toBe(403)
-    expect(devSess.body.code).toBe('DEV_SESSION_DISABLED')
+    expect(devSess.status).toBe(404)
+    expect(devSess.body.code).toBe('ROUTE_NOT_FOUND')
 
     const canaryEval = await callRoute('/v1/canary/evaluate')
     expect(canaryEval.status).toBe(401)

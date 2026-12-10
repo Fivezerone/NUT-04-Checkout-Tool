@@ -552,11 +552,23 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
     })
 
     it('handles consent registration, lookup and revocation over HTTP', async () => {
+      const pSess = await app.sessionManager.createSession({
+        userId: 'patient-http-01',
+        tenantId: 'tenant-http-01',
+        appRole: 'patient',
+        acr: 1,
+        amr: ['pwd'],
+      })
+      const authHeaders = {
+        cookie: `__Host-ns_sid=${pSess.sid}`,
+        'x-ns-csrf': pSess.csrf_secret,
+      }
+
       // 1. Register consent
       const regReq = {
         url: '/v1/consent/register',
         method: 'POST',
-        headers: {},
+        headers: { ...authHeaders },
         on: (event: string, cb: any) => {
           if (event === 'data') {
             cb(
@@ -591,7 +603,7 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
       const getReq = {
         url: '/v1/consent/http-consent-01',
         method: 'GET',
-        headers: {},
+        headers: { ...authHeaders },
       } as any
 
       await app.requestListener(getReq, mockRes)
@@ -604,7 +616,7 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
       const revokeReq = {
         url: '/v1/consent/revoke',
         method: 'POST',
-        headers: {},
+        headers: { ...authHeaders },
         on: (event: string, cb: any) => {
           if (event === 'data') {
             cb(JSON.stringify({ consent_ref: 'http-consent-01' }))

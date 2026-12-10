@@ -9,24 +9,24 @@ Audit status legend: `none | allow-only | real-decision`
 |---|---|---|---|---|---|---|---|---|---|
 | `GET /health`, `/healthz`, `/v1/health` | `server.mjs:106` | Public | Public health probe | — | — | — | `public-reviewed` | `none` | `p0-foundation` |
 | `GET /v1/config/public` | `server.mjs:119` | Public | Public OIDC config | — | — | — | `public-reviewed` | `none` | `cad-api-routes` |
-| `GET /v1/metrics` | `server.mjs:149` | **None** (RB-18) | `org_admin:read` (or internal svc) | admin | meta | — | `none` | `none` | — |
-| `POST /v1/telemetry/batch` | `server.mjs:166` | Consent check in gateway (no auth/device PEP) | `telemetry_event:create` | 3 | T1 | C2 | `legacy` | `none` | `wp13-gateway-bronze-ingest` |
-| `POST /v1/consent/register` | `server.mjs:207` | **None** (RB-18) | `consent_registry:create` | 2 | meta | — | `none` | `none` | `wp13-gateway-bronze-ingest` |
-| `POST /v1/consent/revoke` | `server.mjs:232` | **None** (RB-18) | `consent_registry:revoke` | 2 | meta | — | `none` | `none` | `wp13-gateway-bronze-ingest` |
-| `GET /v1/consent/:ref` | `server.mjs:262` | **None** (RB-18) | `consent_registry:read` | 2 | meta | — | `none` | `none` | `wp13-gateway-bronze-ingest` |
-| `POST /v1/auth/pkce-callback` | `server.mjs:288` | OIDC PKCE exchange + JWT verify | Public OIDC callback | 2 | meta | — | `public-reviewed` | `allow-only` | `cad-api-routes` |
-| `POST /v1/auth/session` | `server.mjs:397` | `strictAuth` only (RB-12) | **DELETE route** | — | — | — | `legacy` | `none` | `cad-api-routes` (migrate) |
-| `POST /v1/auth/logout` | `server.mjs:456` | Cookie session | Session termination | 2 | meta | — | `public-reviewed` | `allow-only` | — |
-| `POST /v1/auth/mfa/send-email` | `server.mjs:557` | Session | MFA step-up | 2 | meta | — | `public-reviewed` | `allow-only` | `mfa-totp-email-otp` |
-| `POST /v1/auth/mfa/totp/enroll` | `server.mjs:649` | Session | MFA step-up | 2 | meta | — | `public-reviewed` | `allow-only` | `mfa-totp-email-otp` |
-| `POST /v1/auth/mfa/verify` | `server.mjs:687` | Session | MFA step-up | 2 | meta | — | `public-reviewed` | `allow-only` | `mfa-totp-email-otp` |
-| `POST /v1/auth/switch-tenant` | `server.mjs:769` | Inline `super_admin` + MFA | **Eliminate** (or `org_admin:update` under JIT) | admin | meta | — | `legacy` | `allow-only` | `cad-api-routes` |
-| `GET /v1/capabilities` | `server.mjs:831` | Session only | `org_admin:read` (self caps) | admin | meta | — | `legacy` | `none` | `wp14-bff-auth-audit` |
-| `GET /v1/audit/verify` | `server.mjs:867` | Session only (no role check, RB-10) | `audit_log:read` | 2 | meta | — | `legacy` | `none` | `wp14-bff-auth-audit` |
-| `GET /v1/patients` | `server.mjs:886` | Inline exclusion + `maskObject` (RB-06) | `identity_vault:read` | 1 | T0 | C1 | `legacy` | `none` | `wp14-bff-auth-audit` |
-| `GET /v1/events`, `/v1/sync`, `/v1/sync/snapshot` | `server.mjs:942-964` | Session only | `hospital_digest:read` / `org_admin:read` | 1/4 | T0/meta | C1 | `legacy` | `none` | `wp16-realtime-hub` |
-| `GET /v1/canary/status`, `/manifest` | `server.mjs:970-985` | Public | Public signed flag manifest / status | 2 | meta | — | `public-reviewed` | `none` | `wp18-observability-canary` |
-| `POST /v1/canary/evaluate`, `/rollback`, `/cohort` | `server.mjs:988-1099` | `pdp.evaluate` **only if `strictAuth`** (RB-18) | `stage1_policy:update` / `org_admin:update` | 2 | config | — | `legacy` | `none` | `wp18-observability-canary` |
+| `GET /v1/metrics` | `server.mjs:215` | `resolveActorSession` + `pdp.evaluate('audit_meta','read')` (RB-18) | `org_admin:read` (or internal svc) | admin | meta | — | `enforced` | `none` | `wave1-security` |
+| `POST /v1/telemetry/batch` | `server.mjs:238` | Consent check in gateway (no auth/device PEP) | `telemetry_event:create` | 3 | T1 | C2 | `legacy` | `none` | `wp13-gateway-bronze-ingest` |
+| `POST /v1/consent/register` | `server.mjs:279` | `resolveActorSession` + `pdp.evaluate('consent','create')` + patient binding (RB-18) | `consent_registry:create` | 2 | meta | — | `enforced` | `none` | `wp13`, `wave1-security` |
+| `POST /v1/consent/revoke` | `server.mjs:330` | `resolveActorSession` + `pdp.evaluate('consent','revoke')` + owner/tenant check (RB-18) | `consent_registry:revoke` | 2 | meta | — | `enforced` | `none` | `wp13` |
+| `GET /v1/consent/:ref` | `server.mjs:397` | `resolveActorSession` + `pdp.evaluate('consent','read')` + owner check (RB-18) | `consent_registry:read` | 2 | meta | — | `enforced` | `none` | `wp13` |
+| `POST /v1/auth/pkce-callback` | `server.mjs:445` | OIDC PKCE exchange + JWT verify (`UNKNOWN_ROLE` fail-closed, RB-12) | Public OIDC callback | 2 | meta | — | `public-reviewed` | `allow-only` | `cad-api-routes`, `wp14` |
+| `POST /v1/auth/session` | — | **DELETED (`404 ROUTE_NOT_FOUND`, RB-12)** | Deleted route | — | — | — | `enforced` | `none` | `p0-foundation`, `wave1-security` |
+| `POST /v1/auth/logout` | `server.mjs:555` | Cookie session | Session termination | 2 | meta | — | `public-reviewed` | `allow-only` | — |
+| `POST /v1/auth/mfa/send-email` | `server.mjs:575` | Session | MFA step-up | 2 | meta | — | `public-reviewed` | `allow-only` | `mfa-totp-email-otp` |
+| `POST /bff/auth/mfa/totp/enroll` / `/v1/auth/mfa/totp/enroll` | `server.mjs:665` | Session | MFA step-up | 2 | meta | — | `public-reviewed` | `allow-only` | `mfa-totp-email-otp` |
+| `POST /v1/auth/mfa/verify` | `server.mjs:705` | Session | MFA step-up | 2 | meta | — | `public-reviewed` | `allow-only` | `mfa-totp-email-otp` |
+| `POST /v1/auth/switch-tenant` | `server.mjs:785` | Inline `super_admin` + MFA | **Eliminate** (or `org_admin:update` under JIT) | admin | meta | — | `legacy` | `allow-only` | `cad-api-routes` |
+| `GET /v1/capabilities` | `server.mjs:840` | `resolveActorSession` | `org_admin:read` (self caps) | admin | meta | — | `legacy` | `none` | `wp14-bff-auth-audit` |
+| `GET /v1/audit/verify` | `server.mjs:880` | Session only (role check in Wave 2 `T-2.1`) | `audit_log:read` | 2 | meta | — | `legacy` | `none` | `wp14-bff-auth-audit` |
+| `GET /v1/patients` | `server.mjs:900` | Clinical roles only (`RB-06`, blocks patient/tenant_admin/auditor) | `identity_vault:read` | 1 | T0 | C1 | `enforced` | `none` | `wave1-security` |
+| `GET /v1/events`, `/v1/sync`, `/v1/sync/snapshot` | `server.mjs:975-995` | `resolveActorSession` | `hospital_digest:read` / `org_admin:read` | 1/4 | T0/meta | C1 | `legacy` | `none` | `wp16-realtime-hub` |
+| `GET /v1/canary/status`, `/manifest` | `server.mjs:1005-1020` | Public | Public signed flag manifest / status | 2 | meta | — | `public-reviewed` | `none` | `wp18-observability-canary` |
+| `POST /v1/canary/evaluate`, `/rollback`, `/cohort` | `server.mjs:1025-1120` | Unconditional `resolveActorSession` + `pdp.evaluate('canary','write')` (RB-18) | `stage1_policy:update` / `org_admin:update` | 2 | config | — | `enforced` | `none` | `wp18`, `wave1-security` |
 
 ## 2. `services/api/src/bff/router.mjs`
 

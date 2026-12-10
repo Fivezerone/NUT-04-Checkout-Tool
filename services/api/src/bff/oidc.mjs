@@ -134,10 +134,36 @@ export function normalizeVerifiedClaims(payload) {
     'viewing_dietician',
     'commercial_stakeholder',
     'patient',
+    'role:patient',
+    'role:writing_clinician',
+    'role:clinical_staff_dietitian',
+    'role:clinical_lead',
+    'role:hospital_compliance_admin',
+    'role:hospital_billing_admin',
+    'role:hospital_dpo',
+    'role:retailer_enclave_consumer',
+    'role:insurer_enclave_consumer',
+    'role:cpg_brand_sponsor',
+    'role:catalogue_reviewer',
+    'role:regulator_auditor',
+    'role:platform_operator',
+    'role:security_privacy_lead',
+    'role:cto',
+    'role:clinical_board_member',
+    'role:hospital_system_custodian',
+    'role:general_counsel',
   ])
   const realmRoles = Array.isArray(payload?.realm_access?.roles) ? payload.realm_access.roles : []
   const rawRole = payload?.app_role || realmRoles.find((r) => VALID_ROLES.has(r)) || ''
-  const appRole = VALID_ROLES.has(rawRole) ? rawRole : 'patient'
+  if (!rawRole || !VALID_ROLES.has(rawRole)) {
+    const err = new Error(
+      `UNKNOWN_ROLE: Verified token lacks a recognized role claim (${rawRole || 'empty'})`,
+    )
+    err.code = 'UNKNOWN_ROLE'
+    err.statusCode = 403
+    throw err
+  }
+  const appRole = rawRole
 
   const rawAcr = String(payload?.acr ?? '1')
   const amr = Array.isArray(payload?.amr) ? payload.amr.map(String) : []
@@ -147,7 +173,7 @@ export function normalizeVerifiedClaims(payload) {
   return {
     userId: String(payload?.sub || ''),
     email: String(payload?.email || payload?.preferred_username || ''),
-    tenantId: String(payload?.tenant_id || '00000000-0000-0000-0000-000000000000'),
+    tenantId: payload?.tenant_id ? String(payload.tenant_id) : '',
     appRole,
     licOk: Boolean(payload?.lic_ok),
     acr: acrNumeric,

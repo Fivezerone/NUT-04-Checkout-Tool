@@ -479,14 +479,25 @@ describe('WP-18: Observability Stack, SLOs & Closed-Loop Controller', () => {
     })
 
     it('mounts POST /v1/canary/cohort to advance stage', async () => {
-      const { requestListener } = createApiApp({ canaryController: controller })
+      const app = createApiApp({ canaryController: controller })
+      const admin = await app.sessionManager.createSession({
+        userId: 'plat-admin-01',
+        tenantId: '00000000-0000-0000-0000-000000000000',
+        appRole: 'super_admin',
+        acr: 2,
+        amr: ['pwd', 'otp'],
+      })
       let statusCode = 0
       let responseBody = ''
 
       const req: any = {
         url: '/v1/canary/cohort',
         method: 'POST',
-        headers: { host: 'localhost' },
+        headers: {
+          host: 'localhost',
+          cookie: `__Host-ns_sid=${admin.sid}`,
+          'x-ns-csrf': admin.csrf_secret,
+        },
         on: (evt: string, cb: any) => {
           if (evt === 'data') {
             cb(JSON.stringify({ flag: 'ns.ledger.v2', stageIndex: 1, bypassCooldown: true }))
@@ -503,7 +514,7 @@ describe('WP-18: Observability Stack, SLOs & Closed-Loop Controller', () => {
         },
       }
 
-      await requestListener(req, res)
+      await app.requestListener(req, res)
       expect(statusCode).toBe(200)
 
       const result = JSON.parse(responseBody)
@@ -514,14 +525,25 @@ describe('WP-18: Observability Stack, SLOs & Closed-Loop Controller', () => {
     it('mounts POST /v1/canary/rollback for emergency rollback', async () => {
       controller.setFlagCohort('ns.ledger.v2', 2, 'setup', true)
 
-      const { requestListener } = createApiApp({ canaryController: controller })
+      const app = createApiApp({ canaryController: controller })
+      const admin = await app.sessionManager.createSession({
+        userId: 'plat-admin-01',
+        tenantId: '00000000-0000-0000-0000-000000000000',
+        appRole: 'super_admin',
+        acr: 2,
+        amr: ['pwd', 'otp'],
+      })
       let statusCode = 0
       let responseBody = ''
 
       const req: any = {
         url: '/v1/canary/rollback',
         method: 'POST',
-        headers: { host: 'localhost' },
+        headers: {
+          host: 'localhost',
+          cookie: `__Host-ns_sid=${admin.sid}`,
+          'x-ns-csrf': admin.csrf_secret,
+        },
         on: (evt: string, cb: any) => {
           if (evt === 'data') {
             cb(JSON.stringify({ flag: 'ns.ledger.v2', reason: 'Emergency drill' }))
@@ -538,7 +560,7 @@ describe('WP-18: Observability Stack, SLOs & Closed-Loop Controller', () => {
         },
       }
 
-      await requestListener(req, res)
+      await app.requestListener(req, res)
       expect(statusCode).toBe(200)
 
       const result = JSON.parse(responseBody)

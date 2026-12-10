@@ -15,6 +15,7 @@ import { createApiApp } from '../../../../../services/api/src/server.mjs'
 import { TelemetryStore } from '../../../../../services/api/src/store.mjs'
 import { ConsentRegisterService } from '../../../../../services/api/src/consent-register.mjs'
 import { PolicyDecisionPoint } from '../../../../../services/api/src/bff/pdp.mjs'
+import { normalizeVerifiedClaims } from '../../../../../services/api/src/bff/oidc.mjs'
 import { HsmSigner } from '../../../../../services/api/src/crypto/hsm-signer.mjs'
 import { computeJwkThumbprint, createDpopProof, type JwkPublicKey } from '../../../../shared/dpop'
 
@@ -926,6 +927,200 @@ describe('Wave 1 T-1.4 (RB-04): Action-aware PDP, licensed profile signing, mand
       if (prevEnv === undefined) delete process.env.NODE_ENV
       else process.env.NODE_ENV = prevEnv
       if (prevOpa !== undefined) process.env.OPA_URL = prevOpa
+    }
+  })
+})
+
+describe('Wave 1 T-1.5 (RB-06, RB-12, RB-18): Fail-closed claims, remove /v1/auth/session, target/patient scope & /v1/* auth', () => {
+  it('rb06-patient-cross-patient-directory-denied & rb06-admin-cannot-read-targets', async () => {
+    const h = await startTestApp()
+    try {
+      const c1 = await h.app.sessionManager.createSession({
+        userId: 'clinician-test-01',
+        email: 'clinician1@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'writing_clinician',
+        licOk: true,
+        acr: 2,
+        amr: ['pwd', 'otp'],
+      })
+      const p1 = await h.app.sessionManager.createSession({
+        userId: 'patient-test-01',
+        email: 'patient1@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'patient',
+        acr: 1,
+        amr: ['pwd'],
+      })
+      const ta = await h.app.sessionManager.createSession({
+        userId: 'admin-test-01',
+        email: 'admin1@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'tenant_admin',
+        acr: 2,
+        amr: ['pwd', 'otp'],
+      })
+      const ca = await h.app.sessionManager.createSession({
+        userId: 'auditor-test-01',
+        email: 'auditor1@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'compliance_auditor',
+        acr: 2,
+        amr: ['pwd', 'otp'],
+      })
+
+      // Seed targets for TWO different patients
+      await h.store.createTarget(
+        'tenant-test-01',
+        { subject_ref: 'patient-test-01', nutrient_code: 'SodiumMG', unit: 'mg', comparator: 'lte', value: 1500, reason: 'Own target' },
+        'clinician-test-01',
+      )
+      await h.store.createTarget(
+        'tenant-test-01',
+        { subject_ref: 'patient-test-02', nutrient_code: 'SodiumMG', unit: 'mg', comparator: 'lte', value: 1200, reason: 'Other patient target' },
+        'clinician-test-01',
+      )
+
+      // Patient, tenant_admin, and compliance_auditor must NOT read /v1/patients
+      for (const s of [p1, ta, ca]) {
+        const res = await fetch(`${h.baseUrl}/v1/patients`, {
+          headers: { Cookie: `__Host-ns_sid=${s.sid}`, Connection: 'close' },
+        })
+        expect(res.status).toBe(403)
+      }
+
+      // tenant_admin must NOT read /v1/targets
+      const taTargets = await fetch(`${h.baseUrl}/v1/targets`, {
+        headers: { Cookie: `__Host-ns_sid=${ta.sid}`, Connection: 'close' },
+      })
+      expect(taTargets.status).toBe(403)
+
+      // Patient reading /v1/targets sees ONLY own targets (patient-test-01), never patient-test-02
+      const p1Targets = await fetch(`${h.baseUrl}/v1/targets`, {
+        headers: { Cookie: `__Host-ns_sid=${p1.sid}`, Connection: 'close' },
+      })
+      expect(p1Targets.status).toBe(200)
+      const p1List = await p1Targets.json()
+      expect(p1List.map((t: any) => t.subject_ref)).toEqual(['patient-test-01'])
+
+      // Clinician sees both patients' targets cleanly
+      const c1Targets = await fetch(`${h.baseUrl}/v1/targets`, {
+        headers: { Cookie: `__Host-ns_sid=${c1.sid}`, Connection: 'close' },
+      })
+      expect(c1Targets.status).toBe(200)
+      expect((await c1Targets.json()).length).toBe(2)
+    } finally {
+      await h.close()
+    }
+  })
+
+  it('rb12-unknown-role-rejected & rb12-dev-session-mint-removed', async () => {
+    expect(() =>
+      normalizeVerifiedClaims({
+        sub: 'usr-unknown-1',
+        tenant_id: 'tenant-test-01',
+        app_role: 'unknown_rogue_role',
+      }),
+    ).toThrow(/UNKNOWN_ROLE/)
+
+    expect(() =>
+      normalizeVerifiedClaims({
+        sub: 'usr-missing-role',
+        tenant_id: 'tenant-test-01',
+      }),
+    ).toThrow(/UNKNOWN_ROLE/)
+
+    // Even when strictAuth is false (default dev/test), /v1/auth/session must NOT mint cookies
+    const h = await startTestApp({ strictAuth: false })
+    try {
+      const res = await fetch(`${h.baseUrl}/v1/auth/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Connection: 'close' },
+        body: JSON.stringify({
+          user_id: 'attacker',
+          tenant_id: 'tenant-test-01',
+          app_role: 'super_admin',
+          acr: 2,
+          amr: ['otp'],
+        }),
+      })
+      expect([404, 410]).toContain(res.status)
+      expect(res.headers.get('set-cookie')).toBeNull()
+    } finally {
+      await h.close()
+    }
+  })
+
+  it('rb18-v1-consent-and-canary-require-auth: /v1/consent/*, /v1/metrics, and /v1/canary/* enforce session + PDP regardless of strictAuth', async () => {
+    const h = await startTestApp({ strictAuth: false })
+    try {
+      const noticeHash = createHash('sha256').update('v1-notice').digest('hex')
+
+      // Unauthenticated /v1/consent/* must fail closed (401)
+      const unauthReg = await fetch(`${h.baseUrl}/v1/consent/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Connection: 'close' },
+        body: JSON.stringify({
+          consent_ref: 'cr_v1_unauth',
+          patient_ref: 'patient-test-01',
+          purpose: 'C2',
+          notice_hash: noticeHash,
+        }),
+      })
+      expect(unauthReg.status).toBe(401)
+
+      const unauthMetrics = await fetch(`${h.baseUrl}/v1/metrics`, {
+        headers: { Connection: 'close' },
+      })
+      expect(unauthMetrics.status).toBe(401)
+
+      // Unauthenticated /v1/canary/* even with strictAuth=false must return 401
+      const unauthCanary = await fetch(`${h.baseUrl}/v1/canary/evaluate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Connection: 'close' },
+        body: JSON.stringify({ flag: 'ns.ledger.v2' }),
+      })
+      expect(unauthCanary.status).toBe(401)
+
+      // Patient cannot trigger canary rollback or register consent for another patient
+      const p1 = await h.app.sessionManager.createSession({
+        userId: 'patient-test-01',
+        email: 'patient1@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'patient',
+        acr: 1,
+        amr: ['pwd'],
+      })
+      const p1Canary = await fetch(`${h.baseUrl}/v1/canary/rollback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `__Host-ns_sid=${p1.sid}`,
+          'x-ns-csrf': p1.csrf_secret,
+          Connection: 'close',
+        },
+        body: JSON.stringify({ flag: 'ns.ledger.v2' }),
+      })
+      expect(p1Canary.status).toBe(403)
+
+      const p1CrossReg = await fetch(`${h.baseUrl}/v1/consent/register`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `__Host-ns_sid=${p1.sid}`,
+          'x-ns-csrf': p1.csrf_secret,
+          Connection: 'close',
+        },
+        body: JSON.stringify({
+          consent_ref: 'cr_v1_cross',
+          patient_ref: 'patient-test-02',
+          purpose: 'C2',
+          notice_hash: noticeHash,
+        }),
+      })
+      expect(p1CrossReg.status).toBe(403)
+    } finally {
+      await h.close()
     }
   })
 })

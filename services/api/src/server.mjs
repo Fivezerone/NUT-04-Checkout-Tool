@@ -90,7 +90,6 @@ export function createApiApp(options = {}) {
   const realtimeHub = options.realtimeHub || new RealtimeHub()
   const canaryController =
     options.canaryController || new CanaryController(options.canaryOptions || {})
-  const strictAuth = Boolean(options.strictAuth || process.env.NODE_ENV === 'production')
 
   // In-memory audit entries for testing and verification
   const auditEntries = options.auditEntries || []
@@ -145,8 +144,75 @@ export function createApiApp(options = {}) {
       return
     }
 
-    // RED Metrics
+    // -------------------------------------------------------------------------
+    // Session Verification Middleware for Protected Routes
+    // -------------------------------------------------------------------------
+    const sid = sessionManager.parseSessionCookie(req.headers.cookie)
+    const currentSession = sid ? await sessionManager.getSession(sid) : null
+
+    const resolveActorSession = async (request = req, response = res) => {
+      if (currentSession) {
+        const csrfCheck = sessionManager.validateCsrf(request, currentSession)
+        if (!csrfCheck.valid) {
+          sendProblem(response, {
+            status: 403,
+            code: 'CSRF_INVALID',
+            title: 'Forbidden',
+            detail: csrfCheck.reason,
+          })
+          return null
+        }
+        return currentSession
+      }
+
+      const authHeader = request.headers.authorization || request.headers.Authorization || ''
+      if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+        const bearerToken = authHeader.slice(7).trim()
+        try {
+          const payload = await verifyKeycloakJwt(bearerToken, options.jwtVerifier)
+          const claims = normalizeVerifiedClaims(payload)
+          if (!claims.userId) {
+            throw new Error('Missing subject in bearer token')
+          }
+          return {
+            sid: payload.sid || 'bearer',
+            user_id: claims.userId,
+            email: claims.email,
+            tenant_id: claims.tenantId,
+            app_role: claims.appRole,
+            lic_ok: claims.licOk,
+            acr: claims.acr,
+            amr: claims.amr,
+          }
+        } catch (err) {
+          sendProblem(response, {
+            status: 401,
+            code: 'INVALID_BEARER_TOKEN',
+            title: 'Unauthorized',
+            detail: err.message,
+          })
+          return null
+        }
+      }
+
+      sendProblem(response, {
+        status: 401,
+        code: 'UNAUTHORIZED',
+        title: 'Unauthorized',
+        detail: 'Valid __Host-ns_sid session cookie or verified OIDC bearer token required',
+      })
+      return null
+    }
+
+    // RED Metrics (authenticated platform/compliance read)
     if (pathname === '/v1/metrics' || pathname === '/api/v1/metrics') {
+      const actor = await resolveActorSession(req, res)
+      if (!actor) return
+      const dec = await pdp.evaluate({ actor, resource: 'audit_meta', action: 'read' })
+      if (!dec.allow) {
+        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
+        return
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
         JSON.stringify({
@@ -201,12 +267,24 @@ export function createApiApp(options = {}) {
     }
 
     // -------------------------------------------------------------------------
-    // Consent Register Routes
+    // Consent Register Routes (Authenticated + PDP + Subject/Tenant Bound)
     // -------------------------------------------------------------------------
     if (
       (pathname === '/v1/consent/register' || pathname === '/api/v1/consent/register') &&
       req.method === 'POST'
     ) {
+      const actor = await resolveActorSession(req, res)
+      if (!actor) return
+      const dec = await pdp.evaluate({
+        actor,
+        resource: 'consent',
+        action: 'create',
+        tenantId: actor.tenant_id,
+      })
+      if (!dec.allow) {
+        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
+        return
+      }
       return new Promise((resolve) => {
         let rawBody = ''
         req.on('data', (chunk) => {
@@ -215,12 +293,29 @@ export function createApiApp(options = {}) {
         req.on('end', async () => {
           try {
             const body = JSON.parse(rawBody)
-            const registered = await consentService.registerConsent(body)
+            const isPatient = actor.app_role === 'patient' || actor.app_role === 'role:patient'
+            if (
+              isPatient &&
+              body.patient_ref &&
+              String(body.patient_ref) !== String(actor.user_id)
+            ) {
+              sendProblem(res, {
+                status: 403,
+                code: 'SUBJECT_MISMATCH',
+                detail: 'Patient cannot register consent for another subject',
+              })
+              return
+            }
+            const registered = await consentService.registerConsent({
+              ...body,
+              patient_ref: isPatient ? actor.user_id : body.patient_ref || actor.user_id,
+              tenant_id: actor.tenant_id || body.tenant_id || null,
+            })
             res.writeHead(200, { 'Content-Type': 'application/json' })
             res.end(JSON.stringify({ ok: true, consent: registered }))
           } catch (err) {
-            res.writeHead(400, { 'Content-Type': 'application/json' })
-            res.end(JSON.stringify({ error: err.message }))
+            res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: err.message, code: err.code || 'CONSENT_ERROR' }))
           } finally {
             resolve()
           }
@@ -232,6 +327,18 @@ export function createApiApp(options = {}) {
       (pathname === '/v1/consent/revoke' || pathname === '/api/v1/consent/revoke') &&
       req.method === 'POST'
     ) {
+      const actor = await resolveActorSession(req, res)
+      if (!actor) return
+      const dec = await pdp.evaluate({
+        actor,
+        resource: 'consent',
+        action: 'revoke',
+        tenantId: actor.tenant_id,
+      })
+      if (!dec.allow) {
+        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
+        return
+      }
       return new Promise((resolve) => {
         let rawBody = ''
         req.on('data', (chunk) => {
@@ -240,12 +347,35 @@ export function createApiApp(options = {}) {
         req.on('end', async () => {
           try {
             const body = JSON.parse(rawBody)
-            const revoked = await consentService.revokeConsent(body.consent_ref, body.revoked_at)
-            if (!revoked) {
+            const existing = await consentService.getConsent(body.consent_ref)
+            if (!existing) {
               res.writeHead(404, { 'Content-Type': 'application/json' })
               res.end(JSON.stringify({ error: 'Consent record not found' }))
               return
             }
+            const isPatient = actor.app_role === 'patient' || actor.app_role === 'role:patient'
+            if (isPatient && String(existing.patient_ref) !== String(actor.user_id)) {
+              sendProblem(res, {
+                status: 403,
+                code: 'SUBJECT_MISMATCH',
+                detail: 'Patient cannot revoke another subject consent record',
+              })
+              return
+            }
+            if (
+              !isPatient &&
+              existing.tenant_id &&
+              actor.tenant_id &&
+              String(existing.tenant_id) !== String(actor.tenant_id)
+            ) {
+              sendProblem(res, {
+                status: 403,
+                code: 'TENANT_MISMATCH',
+                detail: 'Cross-tenant consent revocation prohibited',
+              })
+              return
+            }
+            const revoked = await consentService.revokeConsent(body.consent_ref, body.revoked_at)
             res.writeHead(200, { 'Content-Type': 'application/json' })
             res.end(JSON.stringify({ ok: true, consent: revoked }))
           } catch (err) {
@@ -262,6 +392,18 @@ export function createApiApp(options = {}) {
       (pathname.startsWith('/v1/consent/') || pathname.startsWith('/api/v1/consent/')) &&
       req.method === 'GET'
     ) {
+      const actor = await resolveActorSession(req, res)
+      if (!actor) return
+      const dec = await pdp.evaluate({
+        actor,
+        resource: 'consent',
+        action: 'read',
+        tenantId: actor.tenant_id,
+      })
+      if (!dec.allow) {
+        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
+        return
+      }
       const parts = pathname.split('/')
       const consentRef = parts[parts.length - 1]
       try {
@@ -269,6 +411,15 @@ export function createApiApp(options = {}) {
         if (!consent) {
           res.writeHead(404, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ error: 'Consent record not found' }))
+          return
+        }
+        const isPatient = actor.app_role === 'patient' || actor.app_role === 'role:patient'
+        if (isPatient && String(consent.patient_ref) !== String(actor.user_id)) {
+          sendProblem(res, {
+            status: 403,
+            code: 'SUBJECT_MISMATCH',
+            detail: 'Patient cannot inspect another subject consent record',
+          })
           return
         }
         const active = await consentService.hasActiveConsent(consentRef, 'C2')
@@ -394,71 +545,12 @@ export function createApiApp(options = {}) {
     }
 
     if (
-      (pathname === '/v1/auth/session' || pathname === '/api/v1/auth/session') &&
-      req.method === 'POST'
-    ) {
-      if (strictAuth) {
-        sendProblem(res, {
-          status: 403,
-          code: 'DEV_SESSION_DISABLED',
-          title: 'Forbidden',
-          detail:
-            'Unauthenticated session minting is disabled in production; use OIDC PKCE callback',
-        })
-        return
-      }
-      return new Promise((resolve) => {
-        let rawBody = ''
-        req.on('data', (chunk) => {
-          rawBody += chunk
-        })
-        req.on('end', async () => {
-          try {
-            const body = JSON.parse(rawBody)
-            const session = await sessionManager.createSession({
-              userId: body.userId || body.user_id,
-              email: body.email || '',
-              tenantId: body.tenantId || body.tenant_id,
-              appRole: body.appRole || body.app_role,
-              licOk: Boolean(body.licOk ?? body.lic_ok ?? false),
-              acr: body.acr ?? 1,
-              amr: body.amr ?? [],
-              encryptedTokens: body.encryptedTokens ?? {},
-            })
-
-            const setCookie = sessionManager.createSetCookieHeader(session.sid)
-            res.writeHead(200, {
-              'Content-Type': 'application/json',
-              'Set-Cookie': setCookie,
-            })
-            res.end(
-              JSON.stringify({
-                ok: true,
-                csrf_token: session.csrf_secret,
-                role: session.app_role,
-                tenant_id: session.tenant_id,
-              }),
-            )
-          } catch (err) {
-            sendProblem(res, {
-              status: 400,
-              code: 'INVALID_CREDENTIALS',
-              detail: err.message,
-            })
-          } finally {
-            resolve()
-          }
-        })
-      })
-    }
-
-    if (
       (pathname === '/v1/auth/logout' || pathname === '/api/v1/auth/logout') &&
       req.method === 'POST'
     ) {
-      const sid = sessionManager.parseSessionCookie(req.headers.cookie)
-      if (sid) {
-        await sessionManager.revokeSession(sid)
+      const logoutSid = sessionManager.parseSessionCookie(req.headers.cookie)
+      if (logoutSid) {
+        await sessionManager.revokeSession(logoutSid)
       }
       res.writeHead(200, {
         'Content-Type': 'application/json',
@@ -466,91 +558,6 @@ export function createApiApp(options = {}) {
       })
       res.end(JSON.stringify({ ok: true, message: 'Session logged out' }))
       return
-    }
-
-    // -------------------------------------------------------------------------
-    // Session Verification Middleware for Protected Routes
-    // -------------------------------------------------------------------------
-    const sid = sessionManager.parseSessionCookie(req.headers.cookie)
-    const currentSession = sid ? await sessionManager.getSession(sid) : null
-
-    const resolveActorSession = async (request = req, response = res) => {
-      if (currentSession) {
-        const csrfCheck = sessionManager.validateCsrf(request, currentSession)
-        if (!csrfCheck.valid) {
-          sendProblem(response, {
-            status: 403,
-            code: 'CSRF_INVALID',
-            title: 'Forbidden',
-            detail: csrfCheck.reason,
-          })
-          return null
-        }
-        return currentSession
-      }
-
-      const authHeader = request.headers.authorization || request.headers.Authorization || ''
-      if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-        const bearerToken = authHeader.slice(7).trim()
-        try {
-          const payload = await verifyKeycloakJwt(bearerToken, options.jwtVerifier)
-          const claims = normalizeVerifiedClaims(payload)
-          if (!claims.userId) {
-            throw new Error('Missing subject in bearer token')
-          }
-          return {
-            sid: payload.sid || 'bearer',
-            user_id: claims.userId,
-            email: claims.email,
-            tenant_id: claims.tenantId,
-            app_role: claims.appRole,
-            lic_ok: claims.licOk,
-            acr: claims.acr,
-            amr: claims.amr,
-          }
-        } catch (err) {
-          sendProblem(response, {
-            status: 401,
-            code: 'INVALID_BEARER_TOKEN',
-            title: 'Unauthorized',
-            detail: err.message,
-          })
-          return null
-        }
-      }
-
-      sendProblem(response, {
-        status: 401,
-        code: 'UNAUTHORIZED',
-        title: 'Unauthorized',
-        detail: 'Valid __Host-ns_sid session cookie or verified OIDC bearer token required',
-      })
-      return null
-    }
-
-    // Helper: Require authenticated BFF session
-    const requireBffSession = () => {
-      if (!currentSession) {
-        sendProblem(res, {
-          status: 401,
-          code: 'UNAUTHORIZED',
-          title: 'Unauthorized',
-          detail: 'Valid __Host-ns_sid session cookie required',
-        })
-        return null
-      }
-      // CSRF check on state-mutating methods
-      const csrfCheck = sessionManager.validateCsrf(req, currentSession)
-      if (!csrfCheck.valid) {
-        sendProblem(res, {
-          status: 403,
-          code: 'CSRF_INVALID',
-          title: 'Forbidden',
-          detail: csrfCheck.reason,
-        })
-        return null
-      }
-      return currentSession
     }
 
     if (
@@ -831,7 +838,7 @@ export function createApiApp(options = {}) {
       (pathname === '/v1/capabilities' || pathname === '/api/v1/capabilities') &&
       req.method === 'GET'
     ) {
-      const session = requireBffSession()
+      const session = await resolveActorSession(req, res)
       if (!session) return
 
       const tenant = await store.ensureTenantRecord(session.tenant_id)
@@ -881,14 +888,20 @@ export function createApiApp(options = {}) {
     }
 
     // -------------------------------------------------------------------------
-    // Protected Resource: Patient Directory (with Field Masking)
+    // Protected Resource: Patient Directory (Clinical Staff Only — RB-06)
     // -------------------------------------------------------------------------
     if ((pathname === '/v1/patients' || pathname === '/api/v1/patients') && req.method === 'GET') {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
 
-      // Delta D-4: super_admin has zero clinical visibility
-      if (actor.app_role === 'super_admin' || actor.app_role === 'commercial_stakeholder') {
+      const clinicalDirectoryRoles = new Set([
+        'writing_clinician',
+        'viewing_dietician',
+        'role:writing_clinician',
+        'role:clinical_staff_dietitian',
+        'role:clinical_lead',
+      ])
+      if (!clinicalDirectoryRoles.has(actor.app_role)) {
         sendProblem(res, {
           status: 403,
           code: 'ACCESS_DENIED',
@@ -940,14 +953,14 @@ export function createApiApp(options = {}) {
     // Real-Time Hub & SSE Streaming Routes (N6, F-07, G-06; ADR-2)
     // -------------------------------------------------------------------------
     if ((pathname === '/v1/events' || pathname === '/api/v1/events') && req.method === 'GET') {
-      const session = requireBffSession()
+      const session = await resolveActorSession(req, res)
       if (!session) return
       realtimeHub.handleSseConnection(req, res, session)
       return
     }
 
     if ((pathname === '/v1/sync' || pathname === '/api/v1/sync') && req.method === 'GET') {
-      const session = requireBffSession()
+      const session = await resolveActorSession(req, res)
       if (!session) return
       realtimeHub.handlePollingSync(req, res, session)
       return
@@ -957,7 +970,7 @@ export function createApiApp(options = {}) {
       (pathname === '/v1/sync/snapshot' || pathname === '/api/v1/sync/snapshot') &&
       req.method === 'GET'
     ) {
-      const session = requireBffSession()
+      const session = await resolveActorSession(req, res)
       if (!session) return
       realtimeHub.handleSnapshot(req, res, session)
       return
@@ -988,14 +1001,12 @@ export function createApiApp(options = {}) {
       (pathname === '/v1/canary/evaluate' || pathname === '/api/v1/canary/evaluate') &&
       req.method === 'POST'
     ) {
-      if (strictAuth) {
-        const actor = await resolveActorSession(req, res)
-        if (!actor) return
-        const decision = await pdp.evaluate({ actor, resource: 'canary', action: 'write' })
-        if (!decision.allow) {
-          sendProblem(res, { status: 403, code: 'PDP_DENY', detail: decision.reason })
-          return
-        }
+      const actor = await resolveActorSession(req, res)
+      if (!actor) return
+      const decision = await pdp.evaluate({ actor, resource: 'canary', action: 'write' })
+      if (!decision.allow) {
+        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: decision.reason })
+        return
       }
       try {
         const body = await readJsonBody(req)
@@ -1017,14 +1028,12 @@ export function createApiApp(options = {}) {
       (pathname === '/v1/canary/rollback' || pathname === '/api/v1/canary/rollback') &&
       req.method === 'POST'
     ) {
-      if (strictAuth) {
-        const actor = await resolveActorSession(req, res)
-        if (!actor) return
-        const decision = await pdp.evaluate({ actor, resource: 'canary', action: 'write' })
-        if (!decision.allow) {
-          sendProblem(res, { status: 403, code: 'PDP_DENY', detail: decision.reason })
-          return
-        }
+      const actor = await resolveActorSession(req, res)
+      if (!actor) return
+      const decision = await pdp.evaluate({ actor, resource: 'canary', action: 'write' })
+      if (!decision.allow) {
+        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: decision.reason })
+        return
       }
       try {
         const body = await readJsonBody(req)
@@ -1059,14 +1068,12 @@ export function createApiApp(options = {}) {
       (pathname === '/v1/canary/cohort' || pathname === '/api/v1/canary/cohort') &&
       req.method === 'POST'
     ) {
-      if (strictAuth) {
-        const actor = await resolveActorSession(req, res)
-        if (!actor) return
-        const decision = await pdp.evaluate({ actor, resource: 'canary', action: 'write' })
-        if (!decision.allow) {
-          sendProblem(res, { status: 403, code: 'PDP_DENY', detail: decision.reason })
-          return
-        }
+      const actor = await resolveActorSession(req, res)
+      if (!actor) return
+      const decision = await pdp.evaluate({ actor, resource: 'canary', action: 'write' })
+      if (!decision.allow) {
+        sendProblem(res, { status: 403, code: 'PDP_DENY', detail: decision.reason })
+        return
       }
       try {
         const body = await readJsonBody(req)

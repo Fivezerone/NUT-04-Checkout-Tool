@@ -29,9 +29,13 @@ const REVIEWED_PUBLIC_ROUTES = new Set([
   '/health',
   '/healthz',
   '/v1/health',
+  '/api/v1/health',
   '/v1/config/public',
+  '/api/v1/config/public',
   '/v1/auth/pkce-callback',
+  '/api/v1/auth/pkce-callback',
   '/v1/auth/logout',
+  '/api/v1/auth/logout',
   '/bff/edge/keys',
 ])
 

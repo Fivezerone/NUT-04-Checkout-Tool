@@ -232,25 +232,28 @@ describe('WP-15: CAD Client Migration & Dynamic Capabilities', () => {
       expect(mockFetch).toHaveBeenCalledWith('/v1/capabilities', expect.objectContaining({ method: 'GET' }))
     })
 
-    it('handles login() and captures CSRF token from session response', async () => {
+    it('handles pkceCallback() and captures CSRF token from session response', async () => {
       const mockFetch = vi.fn().mockResolvedValue({
         ok: true,
         status: 200,
         json: async () => ({
           ok: true,
           csrf_token: 'new-session-csrf-999',
-          role: 'writing_clinician',
-          tenant_id: 'tenant-001',
+          user: { id: 'clinician-001', email: 'clinician1@example.test' },
+          claims: {
+            userId: 'clinician-001',
+            tenantId: 'tenant-001',
+            role: 'writing_clinician',
+            licenceVerified: true,
+          },
         }),
       } as unknown as Response)
 
       const client = new BffClient('', mockFetch)
-      const res = await client.login({
-        userId: 'clinician-001',
-        tenantId: 'tenant-001',
-        appRole: 'writing_clinician',
-        acr: 2,
-        amr: ['otp'],
+      const res = await client.pkceCallback({
+        code: 'code-123',
+        code_verifier: 'verifier-123',
+        redirect_uri: 'http://localhost/callback',
       })
 
       expect(res.ok).toBe(true)
