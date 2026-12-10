@@ -257,3 +257,176 @@ describe('Wave 1 T-1.1 (RB-01, DD-9): /bff/edge/profile-token authentication & c
     }
   })
 })
+
+describe('Wave 1 T-1.2 (RB-02): Session-derived subject binding on /bff/consent/*', () => {
+  it('rb02-consent-body-override-denied: rejects cross-subject overrides and unauthorized roles across /bff/consent/*', async () => {
+    const h = await startTestApp()
+    try {
+      await h.app.consentService.registerConsent({
+        consent_ref: 'cr_rb02_victim',
+        patient_ref: 'patient-test-02',
+        purpose: 'C1',
+        notice_hash: createHash('sha256').update('notice-c1').digest('hex'),
+      })
+
+      const p1 = await h.app.sessionManager.createSession({
+        userId: 'patient-test-01',
+        email: 'patient1@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'patient',
+        acr: 1,
+        amr: ['pwd'],
+      })
+      const comm = await h.app.sessionManager.createSession({
+        userId: 'retail-test-01',
+        email: 'retail1@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'commercial_stakeholder',
+        acr: 2,
+        amr: ['pwd', 'otp'],
+      })
+
+      const p1Headers = {
+        'Content-Type': 'application/json',
+        Cookie: `__Host-ns_sid=${p1.sid}`,
+        'x-ns-csrf': p1.csrf_secret,
+        Connection: 'close',
+      }
+
+      const stateRes = await fetch(`${h.baseUrl}/bff/consent/state?patient_ref=patient-test-02`, {
+        headers: p1Headers,
+      })
+      expect(stateRes.status).toBe(403)
+
+      const grantRes = await fetch(`${h.baseUrl}/bff/consent/grant`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({ purpose: 'C2', patient_ref: 'patient-test-02' }),
+      })
+      expect(grantRes.status).toBe(403)
+
+      const revokeRes = await fetch(`${h.baseUrl}/bff/consent/revoke`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({ consent_ref: 'cr_rb02_victim' }),
+      })
+      expect(revokeRes.status).toBe(403)
+      // Ensure victim C1 consent was NOT revoked
+      expect(
+        await h.app.consentService.hasActiveConsent('cr_rb02_victim', 'C1', Date.now(), {
+          subjectRef: 'patient-test-02',
+        }),
+      ).toBe(true)
+
+      const telRes = await fetch(`${h.baseUrl}/bff/consent/telemetry?shopper_ref=shp_victim_other`, {
+        headers: p1Headers,
+      })
+      expect(telRes.status).toBe(403)
+
+      const dsrPostRes = await fetch(`${h.baseUrl}/bff/consent/dsr`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({ request_type: 'access', patient_uuid: 'patient-test-02' }),
+      })
+      expect(dsrPostRes.status).toBe(403)
+
+      const dsrGetRes = await fetch(`${h.baseUrl}/bff/consent/dsr?patient_uuid=patient-test-02`, {
+        headers: p1Headers,
+      })
+      expect(dsrGetRes.status).toBe(403)
+
+      // Commercial role must be denied consent endpoints via PDP
+      const commGrant = await fetch(`${h.baseUrl}/bff/consent/grant`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `__Host-ns_sid=${comm.sid}`,
+          'x-ns-csrf': comm.csrf_secret,
+          Connection: 'close',
+        },
+        body: JSON.stringify({ purpose: 'C2' }),
+      })
+      expect(commGrant.status).toBe(403)
+    } finally {
+      await h.close()
+    }
+  })
+
+  it('rb02-legit-own-consent-state-and-telemetry: returns only session patient consents and derived telemetry events', async () => {
+    const h = await startTestApp()
+    try {
+      const p1 = await h.app.sessionManager.createSession({
+        userId: 'patient-test-01',
+        email: 'patient1@example.test',
+        tenantId: 'tenant-test-01',
+        appRole: 'patient',
+        acr: 1,
+        amr: ['pwd'],
+      })
+      const p1Headers = {
+        'Content-Type': 'application/json',
+        Cookie: `__Host-ns_sid=${p1.sid}`,
+        'x-ns-csrf': p1.csrf_secret,
+        Connection: 'close',
+      }
+
+      const grantRes = await fetch(`${h.baseUrl}/bff/consent/grant`, {
+        method: 'POST',
+        headers: p1Headers,
+        body: JSON.stringify({ purpose: 'C2' }),
+      })
+      expect(grantRes.status).toBe(201)
+      const { consent } = await grantRes.json()
+      expect(consent.patient_ref).toBe('patient-test-01')
+
+      // Register another patient's consent & bronze event
+      await h.app.consentService.registerConsent({
+        consent_ref: 'cr_rb02_other_c2',
+        patient_ref: 'patient-test-02',
+        purpose: 'C2',
+        notice_hash: createHash('sha256').update('notice-c2').digest('hex'),
+      })
+      await h.store.ingestBatch([
+        {
+          event_id: 'evt-p1-001',
+          occurred_at: new Date().toISOString(),
+          shopper_ref: 'shp_own_placeholder',
+          retailer: 'naivas',
+          type: 'checkout_impression',
+          consent_ref: consent.consent_ref,
+          client_seq: 1,
+          schema: 'nutriscore.telemetry/1.1',
+          payload: { reason_class: 'sodium_cap' },
+        },
+        {
+          event_id: 'evt-p2-001',
+          occurred_at: new Date().toISOString(),
+          shopper_ref: 'shp_other_placeholder',
+          retailer: 'naivas',
+          type: 'checkout_impression',
+          consent_ref: 'cr_rb02_other_c2',
+          client_seq: 1,
+          schema: 'nutriscore.telemetry/1.1',
+          payload: { reason_class: 'sugar_cap' },
+        },
+      ])
+
+      const stateRes = await fetch(`${h.baseUrl}/bff/consent/state?lang=en`, {
+        headers: p1Headers,
+      })
+      expect(stateRes.status).toBe(200)
+      const stateDto = await stateRes.json()
+      expect(stateDto.purposes.C2.active).toBe(true)
+      expect(stateDto.purposes.C2.consent_ref).toBe(consent.consent_ref)
+
+      const telRes = await fetch(`${h.baseUrl}/bff/consent/telemetry?limit=15`, {
+        headers: p1Headers,
+      })
+      expect(telRes.status).toBe(200)
+      const telDto = await telRes.json()
+      expect(telDto.items.map((i: any) => i.event_id)).toEqual(['evt-p1-001'])
+    } finally {
+      await h.close()
+    }
+  })
+})

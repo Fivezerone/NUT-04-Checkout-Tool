@@ -42,12 +42,12 @@ Audit status legend: `none | allow-only | real-decision`
 | `GET /bff/clinical/care-logs` | 357 | `pdp.evaluate('care_log','read')` | `care_timelog:read` | 1 | T0 | C1 | `legacy` | `none` |
 | `POST /bff/clinical/adaptation/evaluate` | 375 | `pdp.evaluate('adaptation_proposal','write')` | `clinical_profile:propose` | 1 | T0 | C1 | `legacy` | `none` |
 | `POST /bff/clinical/adaptation/decide` | 395 | `pdp.evaluate('adaptation_proposal','write')` | `clinical_profile:approve` | 1 | T0 | C1 | `legacy` | `allow-only` |
-| `GET /bff/consent/notices` | 430 | Authenticated session | `consent_registry:read` (notices) | 2 | meta | — | `public-reviewed` | `none` |
-| `GET /bff/consent/state` | 436 | Session only (body/query override RB-02) | `consent_registry:read` | 2 | meta | — | `none` | `none` |
-| `POST /bff/consent/grant` | 449 | Session only (no PDP, RB-02) | `consent_registry:create` | 2 | meta | — | `none` | `none` |
-| `POST /bff/consent/revoke` | 469 | Session only (no PDP, breaks I5, RB-02/03) | `consent_registry:revoke` | 2 | meta | — | `none` | `none` |
-| `GET /bff/consent/telemetry` | 491 | Session only (query override RB-02) | `telemetry_event:read` | 3 | T1 | — | `none` | `none` |
-| `POST/GET /bff/consent/dsr` | 502, 531 | Session only (body/query override RB-02) | `consent_registry:create` / `:read` | 2 | meta | — | `none` | `none` |
+| `GET /bff/consent/notices` | 553 | Authenticated session | `consent_registry:read` (notices) | 2 | meta | — | `public-reviewed` | `none` |
+| `GET /bff/consent/state` | 559 | `pdp.evaluate('consent','read')` + session subject binding (RB-02) | `consent_registry:read` | 2 | meta | — | `legacy` | `none` |
+| `POST /bff/consent/grant` | 590 | `pdp.evaluate('consent','create')` + session subject binding (RB-02) | `consent_registry:create` | 2 | meta | — | `legacy` | `allow-only` |
+| `POST /bff/consent/revoke` | 645 | `pdp.evaluate('consent','revoke')` + owner/tenant check (RB-02) | `consent_registry:revoke` | 2 | meta | — | `legacy` | `allow-only` |
+| `GET /bff/consent/telemetry` | 708 | `pdp.evaluate('telemetry_viewer','read')` + derived pseudonyms (RB-02) | `telemetry_event:read` | 3 | T1 | — | `legacy` | `none` |
+| `POST/GET /bff/consent/dsr` | 750, 792 | `pdp.evaluate('dsr','write'/'read')` + session subject binding (RB-02) | `consent_registry:create` / `:read` | 2 | meta | — | `legacy` | `none` |
 | `POST /bff/enclave/t4/outcomes` | 543 | `pdp.evaluate('enclave_payer','read')` (caller cohorts RB-07) | `payer_report:read` | 4 | T4 | C3/C4 | `legacy` | `none` |
 | `POST /bff/enclave/t5/retail-insights` | 573 | `pdp.evaluate('enclave_retail','read')` (caller stats RB-07) | `retail_report:read` | 4 | T5 | C4 | `legacy` | `none` |
 

@@ -8,6 +8,7 @@
 import { randomUUID, createHash } from 'node:crypto'
 import { sendProblem } from './errors.mjs'
 import { BoundedReplayCache, verifyDpopProof } from '../crypto/dpop-verifier.mjs'
+import { current90DayEpoch, deriveShopperId } from '../crypto/hsm-signer.mjs'
 import { ingestCanonicalClinicalData } from '../cia/fhir-mapper.mjs'
 import { compileClinicalProfile, proposeGuidelineConstraints } from '../cia/profile-compiler.mjs'
 import { Zone2TokenExchangeService } from '../exchange/token-service.mjs'
@@ -57,6 +58,27 @@ function normalizePath(pathname) {
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify(data))
+}
+
+function isPatientActor(actor) {
+  return actor?.app_role === 'patient' || actor?.app_role === 'role:patient'
+}
+
+function resolveConsentSubject(actor, requestedRef) {
+  const actorSubject = actor?.user_id || actor?.sub
+  if (isPatientActor(actor)) {
+    if (requestedRef && String(requestedRef) !== String(actorSubject)) {
+      return {
+        error: {
+          status: 403,
+          code: 'SUBJECT_MISMATCH',
+          detail: 'Authenticated patient cannot override subject identifier',
+        },
+      }
+    }
+    return { subjectRef: actorSubject }
+  }
+  return { subjectRef: requestedRef || actorSubject }
 }
 
 const dpopReplayCache = new BoundedReplayCache(10000)
@@ -557,42 +579,115 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/state' && method === 'GET') {
-    const patientRef = url.searchParams.get('patient_ref') || actor.user_id || actor.sub
-    const lang = url.searchParams.get('lang') === 'sw' ? 'sw' : 'en'
-    const records = []
-    if (store.consents instanceof Map) {
-      for (const r of store.consents.values()) {
-        if (r.patient_ref === patientRef) records.push(r)
-      }
+    const dec = await pdp.evaluate({
+      actor,
+      resource: 'consent',
+      action: 'read',
+      tenantId: actor.tenant_id,
+    })
+    if (!dec.allow) {
+      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
+      return true
     }
+    const requestedSubject =
+      url.searchParams.get('patient_ref') || url.searchParams.get('patient_uuid')
+    const { subjectRef, error } = resolveConsentSubject(actor, requestedSubject)
+    if (error) {
+      sendProblem(res, error)
+      return true
+    }
+    const lang = url.searchParams.get('lang') === 'sw' ? 'sw' : 'en'
+    const allForSubject =
+      typeof store.listConsentsByPatient === 'function'
+        ? await store.listConsentsByPatient(subjectRef)
+        : []
+    const records = isPatientActor(actor)
+      ? allForSubject
+      : allForSubject.filter(
+          (r) => !r.tenant_id || !actor.tenant_id || r.tenant_id === actor.tenant_id,
+        )
     sendJson(res, 200, projectConsentStateDto(records, BILINGUAL_NOTICES[lang]))
     return true
   }
 
   if (path === '/bff/consent/grant' && method === 'POST') {
+    const dec = await pdp.evaluate({
+      actor,
+      resource: 'consent',
+      action: 'create',
+      tenantId: actor.tenant_id,
+    })
+    if (!dec.allow) {
+      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
+      return true
+    }
     const body = await readJsonBody(req)
+    const { subjectRef, error } = resolveConsentSubject(
+      actor,
+      body.patient_ref || body.patient_uuid,
+    )
+    if (error) {
+      sendProblem(res, error)
+      return true
+    }
     const lang = body.language === 'sw' ? 'sw' : 'en'
     const noticeHash = createHash('sha256')
       .update(JSON.stringify(BILINGUAL_NOTICES[lang]))
       .digest('hex')
-    const consent = await consentService.registerConsent({
-      consent_ref: body.consent_ref || `cr_${randomUUID()}`,
-      patient_ref: body.patient_ref || actor.user_id || actor.sub,
-      purpose: body.purpose,
-      language: lang,
-      method: body.method || 'app',
-      witness_staff_id: body.witness_staff_id || null,
-      guardian_ref: body.guardian_ref || null,
-      notice_hash: body.notice_hash || noticeHash,
-    })
-    sendJson(res, 201, { ok: true, consent })
+    try {
+      const consent = await consentService.registerConsent({
+        consent_ref: body.consent_ref || `cr_${randomUUID()}`,
+        patient_ref: subjectRef,
+        tenant_id: actor.tenant_id || null,
+        purpose: body.purpose,
+        language: lang,
+        method: body.method || 'app',
+        witness_staff_id: isPatientActor(actor)
+          ? null
+          : body.witness_staff_id || actor.user_id || actor.sub || null,
+        guardian_ref: body.guardian_ref || null,
+        recipient_ref: body.recipient_ref || null,
+        recipients: Array.isArray(body.recipients) ? body.recipients : undefined,
+        expires_at: body.expires_at || null,
+        notice_hash: body.notice_hash || noticeHash,
+      })
+      if (actor.tenant_id && typeof store.appendCadAudit === 'function') {
+        await store.appendCadAudit(actor.tenant_id, {
+          actor_id: actor.user_id || actor.sub,
+          actor_role: actor.app_role,
+          action: 'CONSENT_GRANTED',
+          mutation_type: 'create',
+          resource_type: 'consent_register',
+          resource_id: consent.consent_ref,
+          subject_ref: subjectRef,
+          reason: `Granted ${consent.purpose}`,
+        })
+      }
+      sendJson(res, 201, { ok: true, consent })
+    } catch (err) {
+      sendProblem(res, {
+        status: err.statusCode || 400,
+        code: err.code || 'CONSENT_GRANT_INVALID',
+        detail: err.message,
+      })
+    }
     return true
   }
 
   if (path === '/bff/consent/revoke' && method === 'POST') {
+    const dec = await pdp.evaluate({
+      actor,
+      resource: 'consent',
+      action: 'revoke',
+      tenantId: actor.tenant_id,
+    })
+    if (!dec.allow) {
+      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
+      return true
+    }
     const body = await readJsonBody(req)
-    const revoked = await consentService.revokeConsent(body.consent_ref, new Date().toISOString())
-    if (!revoked) {
+    const existing = await consentService.getConsent(body.consent_ref)
+    if (!existing) {
       sendProblem(res, {
         status: 404,
         code: 'CONSENT_NOT_FOUND',
@@ -600,8 +695,50 @@ export async function handleBffRoutes({
       })
       return true
     }
+    if (isPatientActor(actor) && existing.patient_ref !== (actor.user_id || actor.sub)) {
+      sendProblem(res, {
+        status: 403,
+        code: 'SUBJECT_MISMATCH',
+        detail: 'Authenticated patient cannot revoke another subject consent record',
+      })
+      return true
+    }
+    if (body.patient_ref && String(body.patient_ref) !== String(existing.patient_ref)) {
+      sendProblem(res, {
+        status: 403,
+        code: 'SUBJECT_MISMATCH',
+        detail: 'patient_ref does not match consent subject',
+      })
+      return true
+    }
+    if (
+      !isPatientActor(actor) &&
+      existing.tenant_id &&
+      actor.tenant_id &&
+      String(existing.tenant_id) !== String(actor.tenant_id)
+    ) {
+      sendProblem(res, {
+        status: 403,
+        code: 'TENANT_MISMATCH',
+        detail: 'Cross-tenant consent revocation prohibited',
+      })
+      return true
+    }
+    const revoked = await consentService.revokeConsent(body.consent_ref, new Date().toISOString())
     const patientJtis = state.revocationsByPatient.get(revoked.patient_ref) || []
     for (const jti of patientJtis) state.revokedJtis.add(jti)
+    if (actor.tenant_id && typeof store.appendCadAudit === 'function') {
+      await store.appendCadAudit(actor.tenant_id, {
+        actor_id: actor.user_id || actor.sub,
+        actor_role: actor.app_role,
+        action: 'CONSENT_REVOKED',
+        mutation_type: 'update',
+        resource_type: 'consent_register',
+        resource_id: revoked.consent_ref,
+        subject_ref: revoked.patient_ref,
+        reason: `Revoked ${revoked.purpose}`,
+      })
+    }
     sendJson(res, 200, {
       ok: true,
       consent: revoked,
@@ -612,18 +749,77 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/telemetry' && method === 'GET') {
-    const shopperRef = url.searchParams.get('shopper_ref') || actor.user_id || actor.sub
+    const dec = await pdp.evaluate({
+      actor,
+      resource: 'telemetry_viewer',
+      action: 'read',
+      tenantId: actor.tenant_id,
+    })
+    if (!dec.allow) {
+      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
+      return true
+    }
+    if (url.searchParams.get('shopper_ref')) {
+      sendProblem(res, {
+        status: 403,
+        code: 'SUBJECT_MISMATCH',
+        detail:
+          'shopper_ref query override prohibited; viewer derives subject pseudonyms from session',
+      })
+      return true
+    }
+    const requestedSubject =
+      url.searchParams.get('patient_ref') || url.searchParams.get('patient_uuid')
+    const { subjectRef, error } = resolveConsentSubject(actor, requestedSubject)
+    if (error) {
+      sendProblem(res, error)
+      return true
+    }
     const cursor = url.searchParams.get('cursor') || '0'
     const limit = Number(url.searchParams.get('limit') || 25)
-    const allEvents = Array.isArray(store.bronzeEvents)
-      ? store.bronzeEvents.filter((e) => e.shopper_ref === shopperRef)
-      : []
+    const consents =
+      typeof store.listConsentsByPatient === 'function'
+        ? await store.listConsentsByPatient(subjectRef)
+        : []
+    const consentRefs = consents.map((c) => c.consent_ref)
+    const shopperIds = []
+    if (signer?.masterRetailKey && subjectRef) {
+      const nowMs = Date.now()
+      const epochs = [current90DayEpoch(nowMs), current90DayEpoch(nowMs - 90 * 24 * 60 * 60 * 1000)]
+      for (const retailerId of ['naivas', 'carrefour', 'quickmart', 'chandarana']) {
+        for (const ep of epochs) {
+          shopperIds.push(deriveShopperId(signer.masterRetailKey, subjectRef, retailerId, ep))
+        }
+      }
+    }
+    const allEvents =
+      typeof store.listPatientTelemetry === 'function'
+        ? await store.listPatientTelemetry({ consentRefs, shopperIds })
+        : []
     sendJson(res, 200, projectPatientTelemetryViewer(allEvents, { cursor, limit }))
     return true
   }
 
   if (path === '/bff/consent/dsr' && method === 'POST') {
+    const dec = await pdp.evaluate({
+      actor,
+      resource: 'dsr',
+      action: 'write',
+      tenantId: actor.tenant_id,
+    })
+    if (!dec.allow) {
+      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
+      return true
+    }
     const body = await readJsonBody(req)
+    const { subjectRef, error } = resolveConsentSubject(
+      actor,
+      body.patient_uuid || body.patient_ref,
+    )
+    if (error) {
+      sendProblem(res, error)
+      return true
+    }
     const allowedTypes = new Set([
       'access',
       'rectification',
@@ -640,7 +836,8 @@ export async function handleBffRoutes({
     const dueAt = new Date(Date.now() + 7 * 86400000).toISOString() // <=7d SLA
     const rec = {
       dsr_id: dsrId,
-      patient_uuid: body.patient_uuid || actor.user_id || actor.sub,
+      tenant_id: actor.tenant_id || null,
+      patient_uuid: subjectRef,
       request_type: body.request_type,
       status: 'received',
       sla_due_at: dueAt,
@@ -652,9 +849,30 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/dsr' && method === 'GET') {
-    const patientUuid = url.searchParams.get('patient_uuid') || actor.user_id || actor.sub
+    const dec = await pdp.evaluate({
+      actor,
+      resource: 'dsr',
+      action: 'read',
+      tenantId: actor.tenant_id,
+    })
+    if (!dec.allow) {
+      sendProblem(res, { status: 403, code: 'PDP_DENY', detail: dec.reason })
+      return true
+    }
+    const requestedSubject =
+      url.searchParams.get('patient_uuid') || url.searchParams.get('patient_ref')
+    const { subjectRef, error } = resolveConsentSubject(actor, requestedSubject)
+    if (error) {
+      sendProblem(res, error)
+      return true
+    }
     const items = Array.from(state.dsrRequests.values()).filter(
-      (d) => d.patient_uuid === patientUuid,
+      (d) =>
+        d.patient_uuid === subjectRef &&
+        (isPatientActor(actor) ||
+          !d.tenant_id ||
+          !actor.tenant_id ||
+          d.tenant_id === actor.tenant_id),
     )
     sendJson(res, 200, { items })
     return true

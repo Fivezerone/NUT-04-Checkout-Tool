@@ -547,6 +547,12 @@ export class TelemetryStore {
       tenant_id: entry.tenant_id ? String(entry.tenant_id) : null,
       purpose: String(entry.purpose),
       scope: entry.scope ? String(entry.scope) : null,
+      language: entry.language === 'sw' ? 'sw' : 'en',
+      method: entry.method ? String(entry.method) : 'self',
+      witness_staff_id: entry.witness_staff_id ? String(entry.witness_staff_id) : null,
+      guardian_ref: entry.guardian_ref ? String(entry.guardian_ref) : null,
+      recipient_ref: entry.recipient_ref ? String(entry.recipient_ref) : null,
+      recipients: Array.isArray(entry.recipients) ? [...entry.recipients] : [],
       notice_hash: String(entry.notice_hash),
       granted_at: entry.granted_at || new Date().toISOString(),
       expires_at: entry.expires_at || null,
@@ -556,6 +562,29 @@ export class TelemetryStore {
     }
     this.consentRegister.set(record.consent_ref, record)
     return { ...record }
+  }
+
+  async listConsentsByPatient(patientRef) {
+    if (!this.healthy) {
+      throw new Error('Database connection failed: Consent store unreachable')
+    }
+    const target = String(patientRef || '')
+    const items = []
+    for (const r of this.consentRegister.values()) {
+      if (r.patient_ref === target) items.push({ ...r })
+    }
+    return items
+  }
+
+  async listPatientTelemetry({ consentRefs = [], shopperIds = [] } = {}) {
+    if (!this.healthy) {
+      throw new Error('Database connection failed: Telemetry store unreachable')
+    }
+    const consentSet = new Set(consentRefs)
+    const shopperSet = new Set(shopperIds)
+    return this.bronze.filter(
+      (ev) => consentSet.has(ev.consent_ref) || shopperSet.has(ev.shopper_ref),
+    )
   }
 
   async getConsent(consentRef) {

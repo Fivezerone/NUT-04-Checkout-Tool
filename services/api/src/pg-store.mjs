@@ -705,6 +705,29 @@ export class PostgresTelemetryStore {
     return res.rows[0] || null
   }
 
+  async listConsentsByPatient(patientRef) {
+    const res = await this.pool.query(
+      'SELECT * FROM public.consent_register WHERE patient_ref = $1 ORDER BY granted_at DESC',
+      [String(patientRef || '')],
+    )
+    return res.rows
+  }
+
+  async listPatientTelemetry({ consentRefs = [], shopperIds = [] } = {}) {
+    const cArr = Array.isArray(consentRefs) ? consentRefs : []
+    const sArr = Array.isArray(shopperIds) ? shopperIds : []
+    if (cArr.length === 0 && sArr.length === 0) return []
+    const res = await this.pool.query(
+      `SELECT * FROM public.telemetry_bronze
+       WHERE (cardinality($1::text[]) > 0 AND consent_ref = ANY($1::text[]))
+          OR (cardinality($2::text[]) > 0 AND shopper_ref = ANY($2::text[]))
+       ORDER BY occurred_at DESC
+       LIMIT 500`,
+      [cArr, sArr],
+    )
+    return res.rows
+  }
+
   async revokeConsent(consentRef, revokedAt = new Date().toISOString()) {
     const res = await this.pool.query(
       `UPDATE public.consent_register
