@@ -1,0 +1,82 @@
+# L3 `route-coverage.md` — Entry Point & PEP Coverage Inventory
+
+PEP status legend: `none | legacy | shadow | enforced | public-reviewed`
+Audit status legend: `none | allow-only | real-decision`
+
+## 1. `services/api/src/server.mjs`
+
+| Entry Point | Location | Current Guard | Target `resource:action` | Zone | Tier | Consent Gate | PEP Status | Audit Status | Tests |
+|---|---|---|---|---|---|---|---|---|---|
+| `GET /health`, `/healthz`, `/v1/health` | `server.mjs:106` | Public | Public health probe | — | — | — | `public-reviewed` | `none` | `p0-foundation` |
+| `GET /v1/config/public` | `server.mjs:119` | Public | Public OIDC config | — | — | — | `public-reviewed` | `none` | `cad-api-routes` |
+| `GET /v1/metrics` | `server.mjs:149` | **None** (RB-18) | `org_admin:read` (or internal svc) | admin | meta | — | `none` | `none` | — |
+| `POST /v1/telemetry/batch` | `server.mjs:166` | Consent check in gateway (no auth/device PEP) | `telemetry_event:create` | 3 | T1 | C2 | `legacy` | `none` | `wp13-gateway-bronze-ingest` |
+| `POST /v1/consent/register` | `server.mjs:207` | **None** (RB-18) | `consent_registry:create` | 2 | meta | — | `none` | `none` | `wp13-gateway-bronze-ingest` |
+| `POST /v1/consent/revoke` | `server.mjs:232` | **None** (RB-18) | `consent_registry:revoke` | 2 | meta | — | `none` | `none` | `wp13-gateway-bronze-ingest` |
+| `GET /v1/consent/:ref` | `server.mjs:262` | **None** (RB-18) | `consent_registry:read` | 2 | meta | — | `none` | `none` | `wp13-gateway-bronze-ingest` |
+| `POST /v1/auth/pkce-callback` | `server.mjs:288` | OIDC PKCE exchange + JWT verify | Public OIDC callback | 2 | meta | — | `public-reviewed` | `allow-only` | `cad-api-routes` |
+| `POST /v1/auth/session` | `server.mjs:397` | `strictAuth` only (RB-12) | **DELETE route** | — | — | — | `legacy` | `none` | `cad-api-routes` (migrate) |
+| `POST /v1/auth/logout` | `server.mjs:456` | Cookie session | Session termination | 2 | meta | — | `public-reviewed` | `allow-only` | — |
+| `POST /v1/auth/mfa/send-email` | `server.mjs:557` | Session | MFA step-up | 2 | meta | — | `public-reviewed` | `allow-only` | `mfa-totp-email-otp` |
+| `POST /v1/auth/mfa/totp/enroll` | `server.mjs:649` | Session | MFA step-up | 2 | meta | — | `public-reviewed` | `allow-only` | `mfa-totp-email-otp` |
+| `POST /v1/auth/mfa/verify` | `server.mjs:687` | Session | MFA step-up | 2 | meta | — | `public-reviewed` | `allow-only` | `mfa-totp-email-otp` |
+| `POST /v1/auth/switch-tenant` | `server.mjs:769` | Inline `super_admin` + MFA | **Eliminate** (or `org_admin:update` under JIT) | admin | meta | — | `legacy` | `allow-only` | `cad-api-routes` |
+| `GET /v1/capabilities` | `server.mjs:831` | Session only | `org_admin:read` (self caps) | admin | meta | — | `legacy` | `none` | `wp14-bff-auth-audit` |
+| `GET /v1/audit/verify` | `server.mjs:867` | Session only (no role check, RB-10) | `audit_log:read` | 2 | meta | — | `legacy` | `none` | `wp14-bff-auth-audit` |
+| `GET /v1/patients` | `server.mjs:886` | Inline exclusion + `maskObject` (RB-06) | `identity_vault:read` | 1 | T0 | C1 | `legacy` | `none` | `wp14-bff-auth-audit` |
+| `GET /v1/events`, `/v1/sync`, `/v1/sync/snapshot` | `server.mjs:942-964` | Session only | `hospital_digest:read` / `org_admin:read` | 1/4 | T0/meta | C1 | `legacy` | `none` | `wp16-realtime-hub` |
+| `GET /v1/canary/status`, `/manifest` | `server.mjs:970-985` | Public | Public signed flag manifest / status | 2 | meta | — | `public-reviewed` | `none` | `wp18-observability-canary` |
+| `POST /v1/canary/evaluate`, `/rollback`, `/cohort` | `server.mjs:988-1099` | `pdp.evaluate` **only if `strictAuth`** (RB-18) | `stage1_policy:update` / `org_admin:update` | 2 | config | — | `legacy` | `none` | `wp18-observability-canary` |
+
+## 2. `services/api/src/bff/router.mjs`
+
+| Entry Point | Line | Current Guard | Target `resource:action` | Zone | Tier | Consent Gate | PEP Status | Audit Status |
+|---|---|---|---|---|---|---|---|---|
+| `GET /bff/edge/keys` | 98 | Public | Public JWKS + revocations | 2 | meta | — | `public-reviewed` | `none` |
+| `POST /bff/edge/profile-token` | 108 | **None** (RB-01) | `dietary_profile_token:issue` | 2 | derived | C1 (+C2 opt) | `none` | `none` |
+| `POST /bff/edge/telemetry` | 156 | Gateway C2 check only | `telemetry_event:create` | 3 | T1 | C2 | `legacy` | `none` |
+| `POST /bff/clinical/cia/ingest` | 177 | `pdp.evaluate('clinical_ingestion','write')` | `outcome_record:create` | 1 | T0 | C1 | `legacy` | `none` |
+| `POST /bff/clinical/profile/compile` | 215 | `pdp.evaluate('clinical_profile','write')` (RB-04) | `clinical_profile:sign` | 1 | T0 | C1 | `legacy` | `none` |
+| `GET/POST /bff/clinical/digest` | 258 | `pdp.evaluate('clinical_digest','read')` | `hospital_digest:read` (or `:export` if fhir) | 4 | T0 | C1 | `legacy` | `none` |
+| `POST /bff/clinical/care-logs` | 334 | `pdp.evaluate('care_log','write')` | `care_timelog:create` | 1 | T0 | C1 | `legacy` | `none` |
+| `GET /bff/clinical/care-logs` | 357 | `pdp.evaluate('care_log','read')` | `care_timelog:read` | 1 | T0 | C1 | `legacy` | `none` |
+| `POST /bff/clinical/adaptation/evaluate` | 375 | `pdp.evaluate('adaptation_proposal','write')` | `clinical_profile:propose` | 1 | T0 | C1 | `legacy` | `none` |
+| `POST /bff/clinical/adaptation/decide` | 395 | `pdp.evaluate('adaptation_proposal','write')` | `clinical_profile:approve` | 1 | T0 | C1 | `legacy` | `allow-only` |
+| `GET /bff/consent/notices` | 430 | Authenticated session | `consent_registry:read` (notices) | 2 | meta | — | `public-reviewed` | `none` |
+| `GET /bff/consent/state` | 436 | Session only (body/query override RB-02) | `consent_registry:read` | 2 | meta | — | `none` | `none` |
+| `POST /bff/consent/grant` | 449 | Session only (no PDP, RB-02) | `consent_registry:create` | 2 | meta | — | `none` | `none` |
+| `POST /bff/consent/revoke` | 469 | Session only (no PDP, breaks I5, RB-02/03) | `consent_registry:revoke` | 2 | meta | — | `none` | `none` |
+| `GET /bff/consent/telemetry` | 491 | Session only (query override RB-02) | `telemetry_event:read` | 3 | T1 | — | `none` | `none` |
+| `POST/GET /bff/consent/dsr` | 502, 531 | Session only (body/query override RB-02) | `consent_registry:create` / `:read` | 2 | meta | — | `none` | `none` |
+| `POST /bff/enclave/t4/outcomes` | 543 | `pdp.evaluate('enclave_payer','read')` (caller cohorts RB-07) | `payer_report:read` | 4 | T4 | C3/C4 | `legacy` | `none` |
+| `POST /bff/enclave/t5/retail-insights` | 573 | `pdp.evaluate('enclave_retail','read')` (caller stats RB-07) | `retail_report:read` | 4 | T5 | C4 | `legacy` | `none` |
+
+## 3. `services/api/src/routes/cad-routes.mjs`
+
+| Entry Point | Line | Current Guard | Target `resource:action` | Zone | Tier | Consent Gate | PEP Status | Audit Status |
+|---|---|---|---|---|---|---|---|---|
+| `GET /v1/tenants` | 72 | `requireActor()` | `org_admin:read` | admin | meta | — | `legacy` | `none` |
+| `GET/PATCH /v1/tenant/settings` | 84 | `requireActor({roles:['super_admin','tenant_admin']})` | `org_admin:read` / `:update` | admin | meta | — | `legacy` | `allow-only` (PATCH) |
+| `GET /v1/staff` | 112 | `requireActor({roles:['super_admin','tenant_admin','compliance_auditor']})` | `org_admin:read` | admin | meta | — | `legacy` | `none` |
+| `POST /v1/staff/invite` | 123 | `requireActor({roles:['super_admin','tenant_admin']})` | `org_admin:propose` / `:update` (W7) | admin | meta | — | `legacy` | `allow-only` |
+| `PATCH /v1/staff/:id` | 166 | `requireActor({roles:['super_admin','tenant_admin']})` | `org_admin:update` (W7; attestation DD-2) | admin | meta | — | `legacy` | `allow-only` |
+| `GET /v1/targets` | 196 | `requireActor({roles:[wc,vd,ta,pt]})` (RB-06) | `outcome_record:read` / `clinical_profile:read` | 1 | T0 | C1 | `legacy` | `none` |
+| `POST /v1/targets` | 205 | `requireActor({roles:['writing_clinician'], mfa, lic})` | `clinical_profile:create` | 1 | T0 | C1 | `legacy` | `allow-only` |
+| `POST /v1/targets/:id/cosign` | 246 | `requireActor({roles:['writing_clinician'], mfa, lic})` (RB-15) | `clinical_profile:approve` | 1 | T0 | C1 | `legacy` | `allow-only` |
+| `GET /v1/health-modes` | 283 | `requireActor({roles:[wc,vd,ta]})` | `stage1_policy:read` | 1 | config | — | `legacy` | `none` |
+| `POST /v1/health-modes`, `PATCH /v1/health-modes/:id` | 293 | `requireActor({roles:[wc,ta]})` (RB-05) | `stage1_policy:propose` / `:approve` | 1 | config | — | `legacy` | `allow-only` |
+| `GET /v1/patient-links` | 321 | `requireActor({roles:[wc,vd,ta,ca]})` | `consent_registry:read` | 2 | meta | — | `legacy` | `none` |
+| `POST /v1/patient-links/generate` | 333 | `requireActor({roles:['writing_clinician'], mfa, lic})` | `consent_registry:create` | 2 | meta | — | `legacy` | `allow-only` |
+| `POST /v1/consents/revoke` | 360 | `requireActor({roles:[wc,ta,pt]})` | `consent_registry:revoke` | 2 | meta | — | `legacy` | `allow-only` |
+| `POST /v1/patients/crypto-shred` | 389 | `requireActor({roles:[wc,ta]})` (RB-05) | `identity_vault:delete` (DPO + dual control) | 1 | T0 | — | `legacy` | `allow-only` |
+| `GET /v1/audit` | 420 | `requireActor({roles:[sa,ca,ta,wc]})` (RB-10) | `audit_log:read` | 2 | meta | — | `legacy` | `none` |
+| `GET /v1/billing/subscription` | 436 | `requireActor({roles:[sa,ta,ca]})` | `billing_account:read` | admin | meta | — | `legacy` | `none` |
+| `POST /v1/billing/stk-push` | 445 | `requireActor({roles:[sa,ta]})` | `billing_account:update` | admin | meta | — | `legacy` | `allow-only` |
+| `GET /v1/overview` | 475 | `requireActor()` | `org_admin:read` (role-scoped) | admin | meta | — | `legacy` | `none` |
+| `GET /v1/insights/commercial` | 482 | `requireActor({roles:[cs,ta,sa]})` (RB-07) | `retail_report:read` | 4 | T5 | C4 | `legacy` | `none` |
+| `GET /v1/insights/dietician` | 501 | `requireActor({roles:[vd,wc]})` (RB-07) | `telemetry_event:read` (relationship + C2) | 4 | T1 | C2 | `legacy` | `none` |
+
+## 4. Extension & New Endpoints Needed in Waves 3–4
+
+- `src/extension/background.js:500-742` (`chrome.runtime.onMessage`: `OPEN_SIDE_PANEL_SWAPS`, `SYNC_CART_NOW`, `CHECK_PRODUCT_SCORE`, `CHECK_PRODUCT_SCORES_BATCH`, `LOG_CART_ADD`, `SYNC_CART_STATE`, `REMOVE_CART_ITEM`, `CART_CLEARED`, `ORDER_PLACED`, `C2_REVOKED`/`token_revoked`): internal extension handlers; must validate sender (`sender.id === chrome.runtime.id`) and never conflate `C2_REVOKED` with C1 DPT deletion (RB-17).
+- **New routes (Waves 3–4):** W7 staff provisioning (`/v1/staff/requests`, `/attest`, `/approve`), break-glass (`/v1/break-glass/*`), key ceremonies (`/v1/keys/ceremonies/*`), safety events (`/v1/safety-events/*`), catalogue review & sponsorship (`/v1/catalogue/*`, `/v1/sponsorship/*`), guideline library sign-off (`/v1/guidelines/*`).

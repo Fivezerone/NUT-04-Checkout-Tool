@@ -1,0 +1,51 @@
+# L12 `tests.md` — Test Baseline, Characterization Suite, Security Suite & Legacy Test Log
+
+## 1. Verified Wave 0 Baseline (`9245ef7a` via `.\bin\nut.ps1 ci`)
+
+- **Unchanged Repo Vitest Baseline:** **74 test files passed (74), 1,244 tests passed (1,244)** (`src/ui/src/app/__tests__/*.test.ts`).
+- **Wave 0 Tests-Only Vitest Total (`A7` complete):** **76 test files passed (76), 1,258 tests passed (1,258)** (+`smoke-zero-trust.test.ts` [8 tests, S2–S10] + `char-legacy-roles.test.ts` [6 tests, 7 legacy roles]).
+- **OPA bundle (`docs/rbac-migration/bundle/nutriscore_rbac_bundle/policy/authz_test.rego`):** **55/55 Rego tests PASSED** on pinned `openpolicyagent/opa:1.4.2` inside `toolchain` (`.\bin\nut.ps1 opa test ... -v`).
+- **CI script checks (20 total in `package.json` `"ci"`):** All **20/20 PASSED** (exit code 0). Budgets: popup 35.7 KB (≤40), sidepanel 36.47 KB (≤60), dashboard 63.78 KB (≤70), cad 88.53 KB (≤110).
+  - Route-coverage scanner baseline (`scripts/check-route-coverage.mjs`): 52 route branches (`PEP-guarded: 12 | Legacy-guarded: 23 | Public-reviewed: 5 | Unguarded: 12`).
+  - Note: `scripts/check-rls-policies.mjs` and `scripts/verify-audit-chain.mjs` exist outside `"ci"` (repaired and wired in Wave 2 / Wave 5).
+
+---
+
+## 2. Planned Golden-Master Characterization Tests (Wave 0 `A7` — Written Against Unchanged Code)
+
+| Test ID | Legacy Role / Component | Legitimate Flow Captured | Must Stay Green After Cutover? | Target Canonical Role |
+|---|---|---|---|---|
+| `char-writing-clinician-compile-sign` | `writing_clinician` | Create/update patient target, co-sign potassium target (distinct clinician), compile & sign clinical profile with `lic_ok=true`, grant C1 clinical link | Yes | `role:writing_clinician` |
+| `char-viewing-dietician-care` | `viewing_dietician` | Read patient directory, read clinical advice/targets, read/write dietary tags, log care contact | Yes | `role:clinical_staff_dietitian` |
+| `char-patient-own-record-consent` | `patient` | Read own nutrition profile / thresholds, grant/revoke C1–C4 consents, onboard extension DPT | Yes | `role:patient` |
+| `char-compliance-auditor-read` | `compliance_auditor` | Read tenant audit ledger, run audit chain verification, read consent register (no clinical notes) | Yes (tenant audit / metadata) | `role:hospital_compliance_admin` / `role:security_privacy_lead` |
+| `char-commercial-retail-report` | `commercial_stakeholder` | Read anonymized k>=20 / orders>=10 T5 retail report and catalogue summary | Yes (k>=20, orders>=10 enforced server-side) | `role:retailer_enclave_consumer` |
+| `char-tenant-admin-billing-and-staff` | `tenant_admin` | Manage tenant subscription/invoices (`billing_admin`) & staff compliance requests (`compliance_admin`) | Split per DD-7 | `role:hospital_billing_admin` + `role:hospital_compliance_admin` |
+
+---
+
+## 3. Smoke Suite Coverage Map (`S1`–`S10` — Kept Green Every Task)
+
+| Smoke ID | Existing Coverage? | Wave 0 (`A7`) Test File to Add / Tag |
+|---|---|---|
+| **S1** Extension builds cleanly in Docker (`check-dist`, `check-no-fixtures-in-dist`) | Covered by CI (`npm run build` + post-build checks) | Keep in `.\bin\nut.ps1 ci` (`smoke-s1`) |
+| **S2** Offline reference product set yields expected grades | `p3-analytics-validation-enclaves.test.ts` (20-product workbook) | Add direct smoke tag + offline assertion with zero network fetch (`smoke-zero-trust.test.ts`) |
+| **S3** Naivas & Carrefour adapter fixtures detect products | Adapter unit tests + `extension-and-surfaces.spec.ts` | Add deterministic fixture smoke assertion in `smoke-zero-trust.test.ts` |
+| **S4** Clinician signs profile -> DPT issued -> extension applies thresholds (no condition strings) | Partial (`p1-cia-exchange-etl.test.ts` + `wp06`) | End-to-end integration test in `smoke-zero-trust.test.ts` (updated to authenticated + DD-9 proof in Wave 1) |
+| **S5** Synthetic CAD role sign-in sees only its own nav & data | Partial (`cad-blueprint-phase4.test.ts` legacy) | Add synthetic `@example.test` OIDC/BFF nav + data isolation test in `smoke-zero-trust.test.ts` |
+| **S6** Patient consent grant/revoke C1–C4 with I5 semantics | Partial (`wp13`) | Add C1–C4 grant & C2/C3/C4 revoke preserves C1 DPT test (failing-first for RB-03/RB-17 -> green W1) |
+| **S7** Telemetry ingest accepts C2-consented events & rejects non-consented | `wp13-gateway-bronze-ingest.test.ts` | Assert C2 immediate reject on revoke (no 30s stale cache bypass) |
+| **S8** `verify-audit-chain` passes across mixed pre/post-migration rows | Partial (`p0-foundation.test.ts`) | Add `hash_version` v1 + v2 mixed chain test + tamper-detection mutation test |
+| **S9** T5 retail report requires `k >= 20` and `orders >= 10` per cell | `p3-analytics-validation-enclaves.test.ts` | Add server-computed API endpoint test + failing-first `cohort_records` rejection (Wave 4) |
+| **S10** Swap recommendation requires `review_state >= ESTIMATED` & never reads sponsorship before Stage 1 | Partial (`p3-analytics-validation-enclaves.test.ts`) | Explicit Stage-1 firewall + `review_state < ESTIMATED` fail-closed test in `smoke-zero-trust.test.ts` |
+
+---
+
+## 4. Legacy Test Migration Log (Only Updated When Blueprint Explicitly Changes Privilege)
+
+| Existing Test File | Reason Updated | Finding ID | Target Wave |
+|---|---|---|---|
+| `src/ui/src/app/__tests__/cad-blueprint-phase4.test.ts` | Tests legacy 7x12 matrix & `shared/authz.ts` (`super_admin` tenants/targets, `tenant_admin` patient_directory/health_modes) | `RB-05`, `RB-08` | Wave 3 / Wave 5 |
+| `src/ui/src/app/__tests__/wp05-server-trust.test.ts` | Imports `shared/authz.ts`, `shared/rbac.ts`, legacy `app_role` slugs | `RB-05`, `RB-12` | Wave 3 / Wave 5 |
+| `src/ui/src/app/__tests__/claims-contract.test.ts` | Tests `ver: 1`, `auditor_scope: 'platform'`, legacy 7 `app_role` slugs | `RB-05`, `RB-08`, `RB-12` | Wave 3 |
+| `src/ui/src/app/__tests__/p0-foundation.test.ts`, `wp09-cad-interim.test.ts`, `wp14-*.test.ts` | Any assertions expecting `SELF_COSIGN_PROHIBITED`, unauthenticated `/bff/edge/profile-token`, or `diary -> C3` | `RB-01`, `RB-03`, `RB-15` | Wave 1 / Wave 2 |

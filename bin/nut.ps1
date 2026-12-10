@@ -7,21 +7,20 @@
     get the same verbs as bin/nut (POSIX).
 .PARAMETER Verb
     up | down | ci | extension | e2e | db-reset | logs | shell
+.PARAMETER ExtraArgs
+    Additional arguments forwarded verbatim (without PowerShell parameter prefix matching).
 .EXAMPLE
     bin\nut.ps1 up
     bin\nut.ps1 ci
+    bin\nut.ps1 opa test policy -v
     bin\nut.ps1 shell toolchain
 #>
-param(
-    [Parameter(Position = 0)]
-    [string]$Verb = 'help',
-
-    [Parameter(Position = 1, ValueFromRemainingArguments)]
-    [string[]]$ExtraArgs
-)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+$Verb = if ($args.Count -gt 0) { [string]$args[0] } else { 'help' }
+$ExtraArgs = if ($args.Count -gt 1) { [string[]]$args[1..($args.Count - 1)] } else { @() }
 
 $ExitCode = 0
 $RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -66,6 +65,10 @@ try {
             docker compose --profile dev logs -f @ExtraArgs
             $ExitCode = $LASTEXITCODE
         }
+        'opa' {
+            docker compose --profile dev run --rm --no-deps toolchain opa @ExtraArgs
+            $ExitCode = $LASTEXITCODE
+        }
         'shell' {
             $svc = if ($ExtraArgs.Count -gt 0) { $ExtraArgs[0] } else { 'toolchain' }
             $rest = if ($ExtraArgs.Count -gt 1) { $ExtraArgs[1..($ExtraArgs.Count-1)] } else { @() }
@@ -82,6 +85,7 @@ try {
             Write-Host "  e2e         Run Playwright e2e suite"
             Write-Host "  db-reset    Drop and re-apply migrations"
             Write-Host "  logs        Tail service logs"
+            Write-Host "  opa         Run OPA CLI inside toolchain container"
             Write-Host "  shell [svc] Open a shell in a service (default: toolchain)"
         }
     }

@@ -34,6 +34,10 @@ RUN curl -sSfL \
     | tar -xz -C /usr/local/bin gitleaks \
   && gitleaks version
 
+# Install pinned OPA 1.4.2 binary for Rego policy checks and tests (Rule R4)
+COPY --from=openpolicyagent/opa:1.4.2@sha256:35a093d9ae828373cf88f68ecaa8189ab26287468074a3b78f0601d9c8b7a4f5 /opa /usr/local/bin/opa
+RUN opa version
+
 # Non-root user (R4 — no root in containers)
 RUN groupadd --gid 1001 appgroup \
   && useradd --uid 1001 --gid 1001 --shell /bin/bash --create-home appuser

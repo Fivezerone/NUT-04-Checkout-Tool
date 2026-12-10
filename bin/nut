@@ -36,6 +36,9 @@ case "$verb" in
   logs)
     docker compose --profile dev logs -f "$@"
     ;;
+  opa)
+    docker compose --profile dev run --rm --no-deps toolchain opa "$@"
+    ;;
   shell)
     svc="${1:-toolchain}"
     shift || true
@@ -51,6 +54,7 @@ case "$verb" in
     printf '  e2e         Run Playwright e2e suite\n'
     printf '  db-reset    Drop and re-apply migrations\n'
     printf '  logs        Tail service logs\n'
+    printf '  opa         Run OPA CLI inside toolchain container\n'
     printf '  shell [svc] Open a shell in a service (default: toolchain)\n'
     ;;
 esac
