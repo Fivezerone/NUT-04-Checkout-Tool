@@ -193,7 +193,7 @@ jobs:
       - name: Run Kenyan Reference & Selector Canary Suites
         run: |
           node scripts/verify-selector-canary.mjs
-          node scripts/verify-validation-suite.mjs
+          node scripts/verify-validation-suite.mjs --tracked-only
 
       - name: Upload coverage report
         if: always()
@@ -236,6 +236,9 @@ jobs:
         env:
           NUT_QUICKMART_CATALOGUE_URL: ${{ secrets.NUT_QUICKMART_CATALOGUE_URL }}
         run: node scripts/prepare-ci-catalogue.mjs
+
+      - name: Require complete three-retailer validation before packaging
+        run: node scripts/verify-validation-suite.mjs
 
       - name: Run full production build (db, ui, cad, ext)
         run: npm run build

@@ -153,7 +153,7 @@ export function computeCohensKappa(pairs = []) {
 }
 
 // 3. Top-500 SKUs per Retailer Regression (T-04) & Fairness Slices
-export function runTop500RetailerRegression() {
+export function runTop500RetailerRegression({ trackedOnly = false } = {}) {
   const catalogs = [
     { retailer: 'naivas', path: 'src/extension/data/naivas_products.json' },
     { retailer: 'carrefour', path: 'src/extension/data/carrefour_products.json' },
@@ -161,8 +161,9 @@ export function runTop500RetailerRegression() {
   ]
   const summary = {}
   for (const c of catalogs) {
+    if (trackedOnly && c.retailer === 'quickmart') continue
     const full = resolve(ROOT, c.path)
-    if (!existsSync(full)) continue
+    if (!existsSync(full)) throw new Error('CATALOGUE_REQUIRED ' + c.retailer)
     const raw = JSON.parse(readFileSync(full, 'utf8'))
     const items = (Array.isArray(raw) ? raw : raw.products || raw.items || []).slice(0, 500)
     let evaluated = 0
@@ -173,6 +174,9 @@ export function runTop500RetailerRegression() {
       if (res && res.status) evaluated++
       if (Number(p.pack_size_g || 0) <= 250) lowPackCount++
       else largePackCount++
+    }
+    if (items.length !== 500 || evaluated !== items.length) {
+      throw new Error('INCOMPLETE_TOP_500 ' + c.retailer)
     }
     summary[c.retailer] = {
       sampled: items.length,
@@ -186,7 +190,9 @@ export function runTop500RetailerRegression() {
 const isMain = process.argv[1] && process.argv[1].endsWith('verify-validation-suite.mjs')
 if (isMain) {
   const wb = run20ProductReferenceWorkbook()
-  const top500 = runTop500RetailerRegression()
+  const trackedOnly = process.argv.includes('--tracked-only')
+  if (trackedOnly) console.log('[Validation] Tracked inputs only. Release requires all three.')
+  const top500 = runTop500RetailerRegression({ trackedOnly })
   console.log('[Validation] 20-product workbook:', JSON.stringify(wb))
   console.log('[Validation] Top-500 per retailer:', JSON.stringify(top500))
   if (wb.mismatches > 0) process.exit(1)

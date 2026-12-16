@@ -37,20 +37,17 @@ import {
   computeCohensKappa,
 } from '../../../../../scripts/verify-validation-suite.mjs'
 import { resolveProductIdentity } from '../lib/db/product-resolution'
+import { existsSync } from 'node:fs'
 
 import { comparableItem } from './support/edge'
 
 describe('Phase P3: Validation Benchmarks, Segmentation, Recommender & Zone 4 Enclaves', () => {
-  it('checks the internal 20-product regression set (0 mismatches), top-500 regression (T-04), and Cohens kappa', () => {
+  it('checks the internal 20-product regression set (0 mismatches) and Cohens kappa', () => {
     const wb = run20ProductReferenceWorkbook()
     expect(wb.count).toBe(20)
     expect(wb.mismatches).toBe(0)
     expect(wb.bhi).toBeGreaterThan(0)
 
-    const top500 = runTop500RetailerRegression()
-    expect(top500.naivas.sampled).toBeGreaterThan(0)
-    expect(top500.carrefour.sampled).toBeGreaterThan(0)
-    expect(top500.quickmart.sampled).toBeGreaterThan(0)
 
     const kappa = computeCohensKappa([
       { a: 'IMPROVING', b: 'IMPROVING' },
@@ -60,6 +57,25 @@ describe('Phase P3: Validation Benchmarks, Segmentation, Recommender & Zone 4 En
       { a: 'PLATEAU', b: 'WORSENING' },
     ])
     expect(kappa).toBeGreaterThanOrEqual(0.65)
+  })
+
+  it('evaluates all 500 entries from each tracked retailer (T-04)', () => {
+    const top500 = runTop500RetailerRegression({ trackedOnly: true })
+    expect(Object.keys(top500).sort()).toEqual(['carrefour', 'naivas'])
+    for (const result of Object.values(top500)) {
+      expect(result).toMatchObject({ sampled: 500, evaluated: 500 })
+    }
+  })
+
+  it('requires the licensed Quickmart snapshot for a complete three-store regression', () => {
+    const input = new URL('../../../../extension/data/quickmart_products.json', import.meta.url)
+    if (!existsSync(input)) {
+      expect(() => runTop500RetailerRegression()).toThrow('CATALOGUE_REQUIRED quickmart')
+      return
+    }
+    const summary = runTop500RetailerRegression()
+    expect(Object.keys(summary).sort()).toEqual(['carrefour', 'naivas', 'quickmart'])
+    expect(summary.quickmart).toMatchObject({ sampled: 500, evaluated: 500 })
   })
 
   it('achieves >= 98% SKU identity mapping precision on 50 labelled Kenyan SKUs (T-05)', () => {
