@@ -16,13 +16,13 @@ class CanonicalProductTest {
     }
 
     @Test
-    fun `effectiveSodiumMg falls back to saltG times 400 when sodiumMg is null`() {
+    fun `effectiveSodiumMg falls back to saltG times 393.4 when sodiumMg is null`() {
         val nutrients = NutrientValues(
             sodiumMg = null,
             saltG = 2.0
         )
-        // 2g salt * 400 = 800mg sodium
-        assertEquals(800.0, nutrients.effectiveSodiumMg ?: 0.0, 0.001)
+        // 2g salt * 393.4 = 786.8mg sodium
+        assertEquals(786.8, nutrients.effectiveSodiumMg ?: 0.0, 0.001)
     }
 
     @Test

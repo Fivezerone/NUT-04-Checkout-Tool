@@ -117,7 +117,7 @@ export function computeBasketHealthIndexBhi(items = []) {
   let spendSum = 0
   let weightedScore = 0
   for (const item of items) {
-    if (!Number.isFinite(Number(item.fsa_points))) continue
+    if (!Number.isFinite(item.fsa_points)) continue
     const spend = Math.max(
       0,
       Number(item.spend_minor ?? (item.price_minor || 0) * (item.quantity || 1)),
@@ -153,25 +153,41 @@ export function computeWeeklyAdherence({
       ? clamp(Number(intervalDaysD), MIN_CHECKOUT_INTERVAL_DAYS, MAX_CHECKOUT_INTERVAL_DAYS)
       : computeInterCheckoutIntervalD(checkoutTimestampsMs)
 
-  // Spend coverage C
+  const usable = (item) =>
+    item.matched !== false &&
+    item.pack_mass_g > 0 &&
+    Number.isFinite(item.pack_mass_g) &&
+    constraints.every(
+      ({ nutrient }) =>
+        Number.isFinite(item.nutrients_per_100g?.[nutrient]) &&
+        item.nutrients_per_100g[nutrient] >= 0,
+    )
+  let unknownSpend = false
   let totalSpend = 0
   let matchedSpend = 0
   for (const item of items) {
     const qty = Math.max(0, Number(item.quantity ?? 1))
     const lineSpend = Math.max(0, Number(item.spend_minor ?? Number(item.price_minor || 0) * qty))
-    const weight = lineSpend > 0 ? lineSpend : qty
+    if (!Number.isFinite(lineSpend) || lineSpend <= 0) {
+      unknownSpend = true
+      continue
+    }
+    const weight = lineSpend
     totalSpend += weight
-    if (item.matched !== false && item.nutrients_per_100g) {
+    if (usable(item)) {
       matchedSpend += weight
     }
   }
-  const spendCoverageC = totalSpend > 0 ? round(matchedSpend / totalSpend, 4) : 1
+  const spendCoverageC = totalSpend > 0 && !unknownSpend ? round(matchedSpend / totalSpend, 4) : 0
   const intakeConfidence = round(
     spendCoverageC * Number(omegaIntakeFactor || DEFAULT_OMEGA_INTAKE_FACTOR),
     4,
   )
 
-  if (!nutrientVariancesOverride && spendCoverageC < MIN_SPEND_COVERAGE_C) {
+  if (
+    !nutrientVariancesOverride &&
+    (!constraints.length || spendCoverageC < MIN_SPEND_COVERAGE_C)
+  ) {
     return {
       status: 'insufficient_data',
       reason: `Spend coverage C=${spendCoverageC} below minimum threshold ${MIN_SPEND_COVERAGE_C}`,
@@ -210,7 +226,7 @@ export function computeWeeklyAdherence({
 
   for (const c of normConstraints) {
     let exposureEk = 0
-    let varianceSum = 0
+    const uncertaintyBySource = new Map()
     const itemAmountMap = []
 
     if (nutrientVariancesOverride && nutrientVariancesOverride[c.nutrient] !== undefined) {
@@ -238,20 +254,28 @@ export function computeWeeklyAdherence({
     }
 
     for (const item of items) {
-      if (item.matched === false || !item.nutrients_per_100g) continue
+      if (!usable(item)) continue
       const qty = Math.max(0, Number(item.quantity ?? 1))
-      const massG = Math.max(0, Number(item.pack_mass_g ?? 100))
+      const massG = item.pack_mass_g
       const edible = clamp(Number(item.edible_fraction ?? 1.0), 0.1, 1.0)
-      const per100g = Number(item.nutrients_per_100g[c.nutrient] ?? 0)
+      const per100g = item.nutrients_per_100g[c.nutrient]
       if (!Number.isFinite(per100g) || per100g < 0) continue
 
       const itemNutrientTotal = qty * (per100g * (massG / 100)) * edible
-      const ui = confidenceUncertaintyUi(item.confidence_tier)
+      const ui = Math.max(
+        confidenceUncertaintyUi(item.confidence_tier),
+        item.relative_uncertainty ?? 0,
+      )
+      const source = item.evidence_sha256 || item.sku_id || item
       exposureEk += itemNutrientTotal / (A * D)
-      varianceSum += (itemNutrientTotal * ui) ** 2 / (A * D) ** 2
+      uncertaintyBySource.set(
+        source,
+        (uncertaintyBySource.get(source) ?? 0) + (itemNutrientTotal * ui) / (A * D),
+      )
       itemAmountMap.push({ sku_id: item.sku_id || 'unknown', amount: itemNutrientTotal })
     }
 
+    const varianceSum = [...uncertaintyBySource.values()].reduce((s, v) => s + v ** 2, 0)
     const seEk = Math.sqrt(varianceSum)
     const ciLowEk = Math.max(0, exposureEk - Z_80 * seEk)
     const ciHighEk = exposureEk + Z_80 * seEk
@@ -272,6 +296,7 @@ export function computeWeeklyAdherence({
     nutrientVariances.push({
       nutrient: c.nutrient,
       exposure_ek: round(exposureEk, 4),
+      exposure_variance: round(varianceSum, 6),
       exposure_ci_low: round(ciLowEk, 4),
       exposure_ci_high: round(ciHighEk, 4),
       target_value: target,

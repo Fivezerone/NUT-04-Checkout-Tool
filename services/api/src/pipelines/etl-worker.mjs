@@ -61,19 +61,30 @@ export function normalizeCatalogueRecord(raw, context = {}) {
     out.energy_kcal = Number((out.energy_kj * KJ_TO_KCAL).toFixed(2))
     provenance.missing_label_steps.push({ step: 1, field: 'energy_kcal', via: 'energy_kj*0.2390' })
   }
-  if (out.sodium_mg === null && out.salt_g !== null) {
+  if (out.sodium_mg === null && Number.isFinite(out.salt_g)) {
     out.sodium_mg = Number((out.salt_g * SODIUM_MG_PER_G_SALT).toFixed(2))
     provenance.missing_label_steps.push({ step: 1, field: 'sodium_mg', via: 'salt_g*393.4' })
   }
 
-  // Serving -> 100g/100ml with density_assumed flag
-  let densityAssumed = false
-  if (out.basis === 'per_serving' && out.serving_g > 0) {
-    const density = out.is_liquid ? out.density_g_per_ml || 1.0 : 1.0
-    if (out.is_liquid && !out.density_g_per_ml) densityAssumed = true
-    const factor = 100.0 / (out.serving_g * density)
-    for (const f of NUTRIENT_FIELDS) {
-      if (out[f] !== null) out[f] = Number((out[f] * factor).toFixed(3))
+  // A mass serving with density d weighs d grams per millilitre.
+  const densityAssumed = false
+  if (out.basis === 'per_serving') {
+    const density = out.density_g_per_ml
+    const amount = out.is_liquid
+      ? (out.serving_ml ??
+        (Number.isFinite(density) && density > 0 ? out.serving_g / density : null))
+      : out.serving_g
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return {
+        normalized: null,
+        quarantined: true,
+        component_errors: ['INVALID_SERVING_OR_DENSITY'],
+        provenance,
+      }
+    }
+    const factor = 100 / amount
+    for (const f of new Set([...NUTRIENT_FIELDS, 'salt_g'])) {
+      if (Number.isFinite(out[f])) out[f] = Number((out[f] * factor).toFixed(3))
     }
     out.basis = out.is_liquid ? 'per_100ml' : 'per_100g'
   }

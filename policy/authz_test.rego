@@ -85,13 +85,31 @@ retail_actor := object.union({"user_id": "r", "app_role": "role:retailer_enclave
 retail_in(min_shoppers) := {
 	"actor": retail_actor, "resource": "retail_report", "action": "read", "zone": 4,
 	"resource_scope": {"org_id": "o1"}, "network": {"region": "KE"},
-	"release": {"template_fixed": true, "min_cell_shoppers": min_shoppers, "min_cell_orders": 12},
+	"level": "cohort",
+	"release": {"template_fixed": true, "min_cell_shoppers": min_shoppers, "min_cell_orders": 12, "consent_verified": true, "org_id": "o1"},
 	"consent": {"records": []}, "patient_ref": "",
 }
 
-test_t5_k20_allowed if authz.allow with input as object.union(retail_in(20), {"subject_is_actor": true})
+test_t5_k20_allowed if authz.allow with input as retail_in(20)
 
-test_t5_k19_blocked if not authz.allow with input as object.union(retail_in(19), {"subject_is_actor": true})
+test_t5_k19_blocked if not authz.allow with input as retail_in(19)
+
+test_nine_orders_denied if {
+	base := retail_in(20)
+	not authz.allow with input as object.union(base, {"release": object.union(base.release, {"min_cell_orders": 9})})
+}
+
+test_missing_region_denied if not authz.allow with input as object.remove(retail_in(20), {"network"})
+
+test_other_org_evidence_denied if {
+	base := retail_in(20)
+	not authz.allow with input as object.union(base, {"release": object.union(base.release, {"org_id": "other"})})
+}
+
+test_unverified_cohort_denied_even_with_self_flag if {
+	base := retail_in(20)
+	not authz.allow with input as object.union(base, {"subject_is_actor": true, "release": object.union(base.release, {"consent_verified": false})})
+}
 
 # I4: no ad hoc querying
 test_insurer_query_blocked if not authz.allow with input as {
@@ -120,7 +138,7 @@ test_rotation_quorum_allowed if authz.allow with input as rot([
 # P-05: automation may not touch limits
 scoring(scope) := {
 	"actor": {"user_id": "svc", "app_role": "svc:scoring", "org_kind": "platform"},
-	"resource": "clinical_profile", "action": "update", "zone": 1, "patient_ref": "p-1", "subject_is_actor": true,
+	"resource": "clinical_profile", "action": "update", "zone": 1, "patient_ref": "p-1", "consent": c1,
 	"change_scope": scope, "auto_weights": {"enabled": true, "bounds": {"max_step": 0.15}}, "network": {"region": "KE"},
 }
 
@@ -195,10 +213,10 @@ test_billing_admin_cannot_create_timelog if not authz.allow with input as timelo
 
 # P-19 evaluator window
 ev(now) := {
-	"actor": object.union({"user_id": "ev", "app_role": "role:independent_evaluator", "org_kind": "evaluator"}, mfa),
+	"actor": object.union({"user_id": "ev", "app_role": "role:independent_evaluator", "org_kind": "evaluator", "org_id": "evaluation"}, mfa),
 	"resource": "payer_report", "action": "read", "zone": 4, "subject_is_actor": true, "level": "cohort", "now": now,
 	"protocol": {"start": "2027-02-01T00:00:00Z", "end": "2027-05-01T00:00:00Z"},
-	"release": {"template_fixed": true, "expert_cert_ref": "ED-2027-01", "linkage_risk": 0.05, "min_cell_shoppers": 25},
+	"release": {"consent_verified": true, "org_id": "evaluation", "template_fixed": true, "expert_cert_ref": "ED-2027-01", "linkage_risk": 0.05, "min_cell_shoppers": 25, "min_cell_orders": 10},
 	"network": {"region": "KE"}, "consent": {"records": [{"purpose": "C4", "active": true, "patient_ref": "", "recipients": []}]},
 }
 

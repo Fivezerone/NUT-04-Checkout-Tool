@@ -40,10 +40,10 @@ data class NutrientValues(
 ) {
     /**
      * Resolves effective sodium in milligrams.
-     * Follows the extension rule: If sodium is absent but salt is present, 1g salt = 400mg sodium.
+     * Follows the extension rule: If sodium is absent but salt is present, 1g salt = 393.4mg sodium.
      */
     val effectiveSodiumMg: Double?
-        get() = sodiumMg ?: saltG?.let { it * 400.0 }
+        get() = sodiumMg ?: saltG?.let { it * 393.4 }
 }
 
 @Serializable
@@ -55,7 +55,7 @@ data class CanonicalProduct(
     @SerialName("brand_name") val brandName: String? = null,
     @SerialName("retailer_product_url") val retailerProductUrl: String? = null,
     @SerialName("pack_size_unit") val packSizeUnit: PackagingUnit? = null,
-    @SerialName("current_price_kes") val currentPriceKes: Double,
+    @SerialName("current_price_kes") val currentPriceKes: Double?,
     @SerialName("nutrients") val nutrients: NutrientValues,
     @SerialName("nutriscore_grade") val nutriscoreGrade: NutriScoreGrade,
     @SerialName("nova_group") val novaGroup: Int? = null,

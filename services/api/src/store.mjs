@@ -5,6 +5,7 @@
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { computeCadAuditRowHash, INITIAL_PREV_HASH } from './audit/verifier.mjs'
+import { normalizePurpose } from './consent-register.mjs'
 
 export class TelemetryStore {
   constructor() {
@@ -189,14 +190,25 @@ export class TelemetryStore {
 
   // --- Clinical Targets ---
 
-  listTargets(tenantId) {
-    return [...(this.targets.get(tenantId) || [])]
+  listTargets(tenantId, subject = null) {
+    return (this.targets.get(tenantId) || []).filter(
+      (t) => subject === null || t.subject_ref === subject,
+    )
+  }
+
+  targetScope(tenantId, targetId) {
+    const row = this.listTargets(tenantId).find((t) => t.target_id === targetId)
+    return row && { subject_ref: row.subject_ref, set_by: row.set_by }
   }
 
   createTarget(tenantId, payload, actorId) {
     this.ensureTenantRecord(tenantId)
-    const requiresCosign =
-      payload.nutrient_code === 'PotassiumMG' || payload.nutrient_code === 'PhosphorusMG'
+    const requiresCosign = [
+      'PotassiumMG',
+      'PhosphorusMG',
+      'potassium_mg',
+      'phosphorus_mg',
+    ].includes(payload.nutrient_code)
     const record = {
       target_id: randomUUID(),
       tenant_id: tenantId,
@@ -227,6 +239,8 @@ export class TelemetryStore {
     if (current[idx].set_by === cosignerId) {
       return { error: 'SELF_COSIGN_FORBIDDEN' }
     }
+    if (current[idx].status !== 'pending_cosign' || current[idx].cosigned_by)
+      return { error: 'NOT_PENDING' }
     const updated = {
       ...current[idx],
       status: 'active',
@@ -272,14 +286,15 @@ export class TelemetryStore {
   // --- Patient Linking & Consents ---
 
   listPatientLinks(tenantId) {
-    return [...(this.patientLinks.get(tenantId) || [])]
+    return (this.patientLinks.get(tenantId) || []).map((row) => ({ ...row, code: undefined }))
   }
 
   createPatientLink(tenantId, { patientRef, clinicianName }) {
     this.ensureTenantRecord(tenantId)
-    const code = `NS-${randomBytes(2).toString('hex').toUpperCase()}-${randomBytes(2).toString('hex').toUpperCase()}`
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+    const code = `NS-${randomBytes(16).toString('hex').toUpperCase()}`
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString()
     const item = {
+      id: randomUUID(),
       code,
       patientRef: patientRef ? String(patientRef).trim() : 'Pending Confirmation',
       clinicianName: clinicianName || 'Prescribing Clinician',
@@ -291,13 +306,24 @@ export class TelemetryStore {
     return { ...item }
   }
 
-  consumePatientLink(code, nowMs = Date.now()) {
+  consumePatientLink(code, nowMs = Date.now(), receipt = null) {
     const normalizedCode = String(code || '').trim()
     if (!normalizedCode) return null
     for (const [tenantId, links] of this.patientLinks.entries()) {
       const idx = links.findIndex((l) => l.code === normalizedCode)
       if (idx < 0) continue
       const candidate = links[idx]
+      if (
+        !receipt ||
+        receipt.tenant_id !== tenantId ||
+        receipt.patient_ref !== candidate.patientRef ||
+        receipt.purpose !== 'C1' ||
+        receipt.state !== 'active' ||
+        receipt.revoked_at ||
+        !(Date.parse(receipt.granted_at) <= nowMs) ||
+        (receipt.expires_at && !(Date.parse(receipt.expires_at) > nowMs))
+      )
+        return null
       if (candidate.status !== 'pending') return null
       const expMs = candidate.expiresAt ? new Date(candidate.expiresAt).getTime() : 0
       if (!Number.isFinite(expMs) || expMs <= nowMs) return null
@@ -314,17 +340,68 @@ export class TelemetryStore {
   }
 
   listTenantConsents(tenantId) {
-    return [...(this.consents.get(tenantId) || [])]
+    const aliases = {
+      C1: 'clinician_link',
+      C2: 'purchase_timeline',
+      C3: 'payer_sharing',
+      C4: 'de_identified_aggregates',
+    }
+    const receipts = [...this.consentRegister.values()]
+      .filter((r) => r.tenant_id === tenantId)
+      .map((r) => ({
+        id: r.consent_ref,
+        patientRef: r.patient_ref,
+        purpose: aliases[r.purpose],
+        consent_ref: r.consent_ref,
+        recipient: r.purpose === 'C3' ? r.recipients[0] : undefined,
+        grantedAt: r.granted_at,
+        revokedAt: r.revoked_at,
+        status: r.revoked_at
+          ? 'revoked'
+          : Date.parse(r.expires_at) <= Date.now()
+            ? 'expired'
+            : r.state,
+      }))
+    return receipts.concat(
+      (this.consents.get(tenantId) || []).filter(
+        (c) =>
+          normalizePurpose(c.purpose) &&
+          !receipts.some((r) => r.patientRef === c.patientRef && r.purpose === c.purpose),
+      ),
+    )
   }
 
-  revokeTenantConsent(tenantId, consentIdOrPatientRef, purpose) {
+  revokeTenantConsent(tenantId, subject, purpose, receipt = null) {
+    const code = normalizePurpose(purpose)
+    if (!code || (code === 'C3' && !receipt)) return null
     const list = this.consents.get(tenantId) || []
     const nowIso = new Date().toISOString()
     let updatedItem = null
+    for (const row of this.consentRegister.values()) {
+      if (
+        row.tenant_id === tenantId &&
+        row.patient_ref === subject &&
+        row.purpose === code &&
+        !row.revoked_at &&
+        (!receipt || row.consent_ref === receipt)
+      ) {
+        Object.assign(row, { state: 'revoked', revoked_at: nowIso, updated_at: nowIso })
+        updatedItem = { ...row }
+      }
+    }
+    if (receipt && !updatedItem) return null
+    if (
+      [...this.consentRegister.values()].some(
+        (r) =>
+          r.tenant_id === tenantId &&
+          r.patient_ref === subject &&
+          r.purpose === code &&
+          r.state === 'active',
+      )
+    )
+      return updatedItem
     const nextList = list.map((c) => {
-      const matches =
-        c.id === consentIdOrPatientRef ||
-        (c.patientRef === consentIdOrPatientRef && (!purpose || c.purpose === purpose))
+      const matches = c.patientRef === subject && normalizePurpose(c.purpose) === code
       if (matches && c.status !== 'revoked') {
         updatedItem = { ...c, status: 'revoked', revokedAt: nowIso }
         return updatedItem
@@ -475,12 +552,15 @@ export class TelemetryStore {
     const consents = this.listTenantConsents(tenantId)
     const targets = this.listTargets(tenantId)
     return links.map((link) => ({
-      id: link.code,
+      id: link.id,
       patient_ref: link.patientRef,
       display_name: link.patientRef,
       care_team: [link.clinicianName],
       consent_status: consents.some(
-        (c) => c.patientRef === link.patientRef && c.status === 'active',
+        (c) =>
+          c.patientRef === link.patientRef &&
+          c.purpose === 'clinician_link' &&
+          c.status === 'active',
       )
         ? 'active'
         : 'revoked',
@@ -575,7 +655,9 @@ export class TelemetryStore {
     if (!this.healthy) {
       throw new Error('Database connection failed: Consent store unreachable')
     }
+    if (this.consentRegister.has(entry.consent_ref)) throw new Error('RECEIPT_ALREADY_EXISTS')
     const record = {
+      state: 'active',
       consent_ref: String(entry.consent_ref),
       patient_ref: String(entry.patient_ref),
       tenant_id: entry.tenant_id ? String(entry.tenant_id) : null,
@@ -598,27 +680,32 @@ export class TelemetryStore {
     return { ...record }
   }
 
-  async listConsentsByPatient(patientRef) {
+  async listConsentsByPatient(patientRef, tenantId) {
     if (!this.healthy) {
       throw new Error('Database connection failed: Consent store unreachable')
     }
     const target = String(patientRef || '')
     const items = []
     for (const r of this.consentRegister.values()) {
-      if (r.patient_ref === target) items.push({ ...r })
+      if (r.patient_ref === target && (!tenantId || r.tenant_id === tenantId)) items.push({ ...r })
     }
     return items
   }
 
-  async listPatientTelemetry({ consentRefs = [], shopperIds = [] } = {}) {
-    if (!this.healthy) {
-      throw new Error('Database connection failed: Telemetry store unreachable')
-    }
-    const consentSet = new Set(consentRefs)
-    const shopperSet = new Set(shopperIds)
-    return this.bronze.filter(
-      (ev) => consentSet.has(ev.consent_ref) || shopperSet.has(ev.shopper_ref),
+  async listPatientTelemetry({ consentRefs = [], tenantId, subjectRef } = {}) {
+    if (!this.healthy) throw new Error('Telemetry store unreachable')
+    if (!tenantId || !subjectRef) return []
+    const consentSet = new Set(
+      consentRefs.filter((ref) => {
+        const receipt = this.consentRegister.get(ref)
+        return (
+          receipt?.tenant_id === tenantId &&
+          receipt.patient_ref === subjectRef &&
+          receipt.purpose === 'C2'
+        )
+      }),
     )
+    return this.bronze.filter((ev) => consentSet.has(ev.consent_ref))
   }
 
   async getConsent(consentRef) {
@@ -636,7 +723,8 @@ export class TelemetryStore {
     const record = this.consentRegister.get(consentRef)
     if (!record) return null
 
-    record.revoked_at = revokedAt
+    record.state = 'revoked'
+    record.revoked_at ??= revokedAt
     record.updated_at = new Date().toISOString()
     this.consentRegister.set(consentRef, record)
     return { ...record }

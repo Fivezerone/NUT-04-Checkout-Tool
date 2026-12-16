@@ -8,6 +8,7 @@
  */
 import { getDB } from "./shared";
 import { getNextClientSeq } from "./cart";
+import { isCartPayload } from "../../../../../shared/telemetry-envelope";
 
 // ── Crockford's Base32 & ULID Generator ────────────────────────────────────────
 const CROCKFORD_BASE32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -66,26 +67,14 @@ export function generateUlid(ts: number = Date.now()): string {
 }
 
 // ── Types & Contracts ──────────────────────────────────────────────────────────
-export type TelemetryEventType =
-  | "session_start"
-  | "session_end"
-  | "product_impression"
-  | "warning_shown"
-  | "add_to_cart_blocked"
-  | "add_to_cart_overridden"
-  | "substitution_offered"
-  | "substitution_accepted"
-  | "cart_snapshot"
-  | "checkout_completed"
-  | "consent_changed"
-  | "swap_accepted"
-  | "swap_declined"
-  | "obs_metric";
+export type TelemetryEventType = "cart_snapshot" | "checkout_completed";
 
 export type TelemetryStatus = "pending" | "inflight" | "acked" | "dead";
 
 export interface TelemetryEvent {
-  schema: "nutriscore.telemetry/1.1";
+  schema: "nutriscore.telemetry/2.0";
+  jti: string;
+  public_x: string;
   event_id: string; // ULID, created once at enqueue and never regenerated
   client_seq: number; // monotonic per install (2.3)
   type: TelemetryEventType;
@@ -106,6 +95,7 @@ export interface QueuedTelemetryRecord extends TelemetryEvent {
   lastAttemptAt?: number | null;
   deadLetterReason?: string | null;
   createdAt: number;
+  retryAt?: number;
 }
 
 // ── Queue Constants & Storage Bounds (Blueprint §2.8) ─────────────────────────
@@ -122,16 +112,11 @@ export let telemetryDroppedCount = 0;
 export let telemetryEnqueuedCount = 0;
 export let telemetryAckedCount = 0;
 
-// Rate limiting sliding window
-let rateWindowStart = 0;
-let rateWindowCount = 0;
 
 export function resetTelemetryCounters(): void {
   telemetryDroppedCount = 0;
   telemetryEnqueuedCount = 0;
   telemetryAckedCount = 0;
-  rateWindowStart = 0;
-  rateWindowCount = 0;
 }
 
 // ── Feature Flag Evaluation ───────────────────────────────────────────────────
@@ -219,96 +204,61 @@ export interface EnqueueOptions {
   occurredAt?: string;
 }
 
-export async function enqueueTelemetryEvent(options: EnqueueOptions & { consentActive?: boolean }): Promise<string | null> {
-  // 1. Mandatory consent check (Spec §2.3 & T-08: 100% linkage required, wipe on revocation)
-  if (options.consentActive === false || !options.consentRef || !options.consentRef.trim()) {
+async function stage(tx: any, lease: any, options: EnqueueOptions, clientSeq: number) {
+  if (!isTelemetryV2Enabled()) return null;
+  if (!lease?.c2 || lease.c2 !== options.consentRef || lease.sub !== options.shopperRef ||
+      lease.aud !== "ext:" + options.retailer.toLowerCase() ||
+      !Number.isSafeInteger(lease.lease_until) || lease.lease_until * 1000 <= Date.now() ||
+      !isCartPayload(options.type, options.payload) || !/^[a-z0-9-]{1,64}$/i.test(options.cartEpisodeId)) {
     telemetryDroppedCount++;
-    console.warn("[Telemetry] Event dropped: missing or inactive consent_ref receipt");
     return null;
   }
-  if (!options.shopperRef || !options.shopperRef.trim()) {
-    telemetryDroppedCount++;
-    console.warn("[Telemetry] Event dropped: missing shopper_ref alias");
-    return null;
-  }
-  if (typeof chrome !== "undefined" && chrome.storage?.local) {
-    const c2State = await chrome.storage.local.get("telemetry_consent_c2_active").catch(() => null);
-    if (c2State && c2State.telemetry_consent_c2_active === false) {
-      await purgeTelemetryQueue();
-      return null;
-    }
-  }
-
-  // 2. Rate guard: 20 events per second per device
+  const queue = tx.objectStore("telemetry_queue");
   const now = Date.now();
-  if (now - rateWindowStart < 1000) {
-    rateWindowCount++;
-    if (rateWindowCount > RATE_LIMIT_PER_SEC) {
-      telemetryDroppedCount++;
-      console.warn("[Telemetry] Rate limit exceeded (> 20 events/sec). Dropping event.");
-      return null;
-    }
-  } else {
-    rateWindowStart = now;
-    rateWindowCount = 1;
-  }
-
-  const db = await getDB();
-  if (!db.objectStoreNames.contains("telemetry_queue")) return null;
-
-  // 3. Bounds enforcement: Cap queue at 1,000 events
-  const tx = db.transaction("telemetry_queue", "readwrite");
-  const store = tx.objectStore("telemetry_queue" as any);
-  const allEvents: QueuedTelemetryRecord[] = await (store as any).getAll();
-
-  if (allEvents.length >= QUEUE_MAX_EVENTS) {
-    // Drop oldest pending event
-    const pendingEvents = allEvents.filter(e => e.status === "pending").sort((a, b) => a.createdAt - b.createdAt);
-    if (pendingEvents.length > 0) {
-      await (store as any).delete(pendingEvents[0].event_id);
-      telemetryDroppedCount++;
-    }
-  }
-
-  // 4. Construct envelope (ULID created once and never regenerated)
-  const eventId = generateUlid(now);
-  const clientSeq = await getNextClientSeq();
-
-  const sig =
-    typeof (globalThis as any).NutriSecureTokenStore?.signTelemetryPayload === "function"
-      ? await (globalThis as any).NutriSecureTokenStore.signTelemetryPayload(
-          `${eventId}|${clientSeq}|${options.type}|${options.shopperRef}|${options.consentRef}`,
-        ).catch(() => undefined)
-      : undefined;
-
-  const record: QueuedTelemetryRecord = {
-    schema: "nutriscore.telemetry/1.1",
-    event_id: eventId,
-    client_seq: clientSeq,
-    type: options.type,
-    occurred_at: options.occurredAt || new Date(now).toISOString(),
-    shopper_ref: options.shopperRef,
-    retailer: options.retailer.toUpperCase(),
-    cart_episode_id: options.cartEpisodeId,
-    consent_ref: options.consentRef,
-    profile_ver: options.profileVer ?? null,
-    versions: {
-      scoring: options.scoringVersion || "v5",
-      catalogue: options.catalogueVersion || "current",
-      ext: options.extVersion || "1.1.0",
-    },
-    payload: options.payload,
-    ...(sig ? { sig } : {}),
-    status: "pending",
-    attempts: 0,
-    createdAt: now,
+  const event: QueuedTelemetryRecord = {
+    schema: "nutriscore.telemetry/2.0", event_id: generateUlid(now), jti: lease.jti,
+    public_x: lease.public_x, client_seq: clientSeq, type: options.type,
+    occurred_at: options.occurredAt ?? new Date(now).toISOString(),
+    shopper_ref: lease.sub, retailer: options.retailer, cart_episode_id: options.cartEpisodeId,
+    consent_ref: lease.c2, profile_ver: lease.profile_ver,
+    versions: { scoring: "v5.1", catalogue: options.catalogueVersion ?? "local",
+      ext: typeof chrome !== "undefined" ? chrome.runtime?.getManifest?.().version ?? "unknown" : "unknown" },
+    payload: options.payload, status: "pending", attempts: 0, createdAt: now,
   };
-
-  await (store as any).put(record);
-  await tx.done;
+  const bytes = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).byteLength;
+  const all: QueuedTelemetryRecord[] = await queue.getAll();
+  if (all.length >= QUEUE_MAX_EVENTS || bytes(event) > BATCH_MAX_BYTES - 512 ||
+      bytes(all) + bytes(event) > QUEUE_MAX_BYTES) {
+    telemetryDroppedCount++;
+    return null;
+  }
+  await queue.add(event);
   telemetryEnqueuedCount++;
+  return event.event_id;
+}
 
-  return eventId;
+export async function stageCartObservation(tx: any, lease: any, retailer: string, episode: string,
+    seq: number, action: "snapshot" | "removed" | "inferred", rows: any[]) {
+  if (!lease?.c2 || rows.length > 250) return null;
+  return stage(tx, lease, {
+    type: action === "inferred" ? "checkout_completed" : "cart_snapshot",
+    shopperRef: lease.sub, consentRef: lease.c2, retailer, cartEpisodeId: episode,
+    payload: { action, lines: rows.map(row => ({
+      sku: row.retailerProductId ?? row.productId, qty: row.quantity, unit_minor: row.unitPriceMinor ?? null,
+    })) },
+  }, seq);
+}
+
+export async function enqueueTelemetryEvent(options: EnqueueOptions & { consentActive?: boolean }): Promise<string | null> {
+  if (!isTelemetryV2Enabled() || options.consentActive !== true) return null;
+  const lease = await (globalThis as any).NutriDevice?.current(options.retailer);
+  if (!lease?.c2) return null;
+  const seq = await getNextClientSeq();
+  const db = await getDB();
+  const tx = db.transaction("telemetry_queue", "readwrite");
+  const id = await stage(tx, lease, options, seq);
+  await tx.done;
+  return id;
 }
 
 // ── Full Jitter Backoff Calculator (ADR-9) ────────────────────────────────────
@@ -341,10 +291,14 @@ export async function flushTelemetryQueue(customFetch?: typeof fetch): Promise<F
     deadLettered: 0,
   };
 
+  if (!isTelemetryV2Enabled()) return result;
   const db = await getDB();
   if (!db.objectStoreNames.contains("telemetry_queue")) return result;
 
-  // 1. Collect pending events up to 100 events / 256 KB
+  const device = (globalThis as any).NutriDevice;
+  if (!device) return result;
+  const lease = await device.current();
+  if (!lease?.c2) return result;
   const tx = db.transaction("telemetry_queue", "readwrite");
   const store = tx.objectStore("telemetry_queue" as any);
   const allEvents: QueuedTelemetryRecord[] = await (store as any).getAll();
@@ -353,10 +307,19 @@ export async function flushTelemetryQueue(customFetch?: typeof fetch): Promise<F
   let batchBytes = 0;
 
   for (const ev of allEvents) {
-    if (ev.status !== "pending") continue;
-    const str = JSON.stringify(ev);
-    const evBytes = str.length;
-    if (pendingBatch.length >= BATCH_MAX_EVENTS || batchBytes + evBytes > BATCH_MAX_BYTES) {
+    const lifetime = ev.status === "dead" ? DEAD_LETTER_RETENTION_MS : 86400000;
+    if (ev.createdAt < Date.now() - lifetime || ev.schema !== "nutriscore.telemetry/2.0" ||
+        !isCartPayload(ev.type, ev.payload)) {
+      await store.delete(ev.event_id);
+      continue;
+    }
+    if (ev.status === "inflight" && (ev.lastAttemptAt ?? 0) + 30000 < Date.now()) ev.status = "pending";
+    if (ev.status !== "pending" || (ev.retryAt ?? 0) > Date.now() ||
+        ev.shopper_ref !== lease.sub || ev.consent_ref !== lease.c2 || ev.profile_ver !== lease.profile_ver ||
+        ev.public_x !== lease.public_x || lease.aud !== "ext:" + ev.retailer.toLowerCase()) continue;
+    ev.jti = lease.jti;
+    const evBytes = new TextEncoder().encode(JSON.stringify(ev)).byteLength + 128;
+    if (pendingBatch.length >= RATE_LIMIT_PER_SEC || batchBytes + evBytes > BATCH_MAX_BYTES - 256) {
       break;
     }
     pendingBatch.push(ev);
@@ -389,7 +352,7 @@ export async function flushTelemetryQueue(customFetch?: typeof fetch): Promise<F
     const rStore = resetTx.objectStore("telemetry_queue" as any);
     for (const ev of pendingBatch) {
       ev.status = "pending";
-      await (rStore as any).put(ev);
+      if (await rStore.get(ev.event_id)) await rStore.put(ev);
     }
     await resetTx.done;
     return result;
@@ -401,16 +364,20 @@ export async function flushTelemetryQueue(customFetch?: typeof fetch): Promise<F
   const timeoutId = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
 
   try {
+    const events = await Promise.all(pendingBatch.map(async row => {
+      const { status, attempts, createdAt, lastAttemptAt, retryAt, deadLetterReason, sig, ...event } = row;
+      return { ...event, sig: await device.sign(canonicalStringify(event)) };
+    }));
+    if (!isTelemetryV2Enabled() || (await device.current())?.jti !== lease.jti) throw new Error("LEASE_CHANGED");
     response = await fetchFn(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "Idempotency-Key": idempotencyKey,
-        "X-NS-Shadow": "1", // Contract bridge: shadow ingest
       },
       body: JSON.stringify({
         batch_id: idempotencyKey,
-        events: pendingBatch,
+        events,
       }),
       signal: controller.signal,
     });
@@ -428,7 +395,8 @@ export async function flushTelemetryQueue(customFetch?: typeof fetch): Promise<F
       } else {
         ev.status = "pending";
       }
-      await (eStore as any).put(ev);
+      ev.retryAt = Date.now() + computeBackoffMs(ev.attempts);
+      if (await eStore.get(ev.event_id)) await eStore.put(ev);
     }
     await errTx.done;
     result.error = err.message;
@@ -440,16 +408,10 @@ export async function flushTelemetryQueue(customFetch?: typeof fetch): Promise<F
   result.flushed = pendingBatch.length;
 
   // 4. Handle response statuses (200, 207, 429, 5xx)
+  const body = response.ok ? await response.json().catch(() => null) : null;
   const writeTx = db.transaction("telemetry_queue", "readwrite");
   const wStore = writeTx.objectStore("telemetry_queue" as any);
-
   if (response.ok) {
-    let body: any;
-    try {
-      body = await response.json();
-    } catch {
-      body = { results: [] };
-    }
 
     const resultMap = new Map<string, { status: string; code?: string }>();
     if (Array.isArray(body?.results)) {
@@ -459,8 +421,9 @@ export async function flushTelemetryQueue(customFetch?: typeof fetch): Promise<F
     }
 
     for (const ev of pendingBatch) {
+      if (!(await wStore.get(ev.event_id))) continue;
       const itemResult = resultMap.get(ev.event_id);
-      const evStatus = itemResult?.status || "accepted";
+      const evStatus = itemResult?.status;
 
       if (evStatus === "accepted") {
         await (wStore as any).delete(ev.event_id);
@@ -469,7 +432,7 @@ export async function flushTelemetryQueue(customFetch?: typeof fetch): Promise<F
       } else if (evStatus === "duplicate") {
         await (wStore as any).delete(ev.event_id);
         result.duplicates++;
-      } else if (evStatus === "rejected") {
+      } else if (evStatus === "rejected" && itemResult?.code !== "RATE") {
         // Schema rejection: dead-letter without retry
         ev.status = "dead";
         ev.deadLetterReason = itemResult?.code || "schema_rejected";
@@ -477,8 +440,10 @@ export async function flushTelemetryQueue(customFetch?: typeof fetch): Promise<F
         result.rejected++;
         result.deadLettered++;
       } else {
-        await (wStore as any).delete(ev.event_id);
-        result.accepted++;
+        ev.attempts++;
+        ev.retryAt = Date.now() + computeBackoffMs(ev.attempts);
+        ev.status = ev.attempts >= 8 ? "dead" : "pending";
+        await wStore.put(ev);
       }
     }
   } else if (response.status === 429 || response.status >= 500) {
@@ -495,7 +460,8 @@ export async function flushTelemetryQueue(customFetch?: typeof fetch): Promise<F
       } else {
         ev.status = "pending";
       }
-      await (wStore as any).put(ev);
+      ev.retryAt = Date.now() + computeBackoffMs(ev.attempts, retryAfterSec);
+      if (await wStore.get(ev.event_id)) await wStore.put(ev);
     }
     result.error = `HTTP ${response.status} (backoff applied, retryAfter=${retryAfterSec ?? "none"})`;
   } else {
@@ -503,7 +469,7 @@ export async function flushTelemetryQueue(customFetch?: typeof fetch): Promise<F
     for (const ev of pendingBatch) {
       ev.status = "dead";
       ev.deadLetterReason = `client_error_${response.status}`;
-      await (wStore as any).put(ev);
+      if (await wStore.get(ev.event_id)) await wStore.put(ev);
       result.deadLettered++;
     }
     result.error = `HTTP ${response.status}`;

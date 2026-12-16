@@ -116,8 +116,7 @@ export async function compileClinicalProfile({
   clinicianConstraints = [],
   authoredBy,
   householdAdultEq = 1.0,
-  blockMode = 'confirm',
-  sponsored = true,
+  approvedBounds = {},
   inputRefs = [],
   signer,
   now = new Date(),
@@ -137,7 +136,47 @@ export async function compileClinicalProfile({
 
   // Principle P2: stale biomarkers cannot auto-tighten limits
   const staleList = canonicalClinical?.stale || []
+  const allowed = new Set(['sodium_mg', 'sugars_g', 'sat_fat_g', 'potassium_mg'])
+  const bounds = {}
+  for (const [key, value] of Object.entries(approvedBounds)) {
+    if (
+      !key.endsWith('_per_100g_max') ||
+      !allowed.has(key.slice(0, -13)) ||
+      !Number.isFinite(value) ||
+      value < 0
+    )
+      throw new Error('INVALID_DENSITY_BOUND')
+    bounds[key] = value
+  }
+  if (
+    !Number.isFinite(householdAdultEq) ||
+    householdAdultEq <= 0 ||
+    !clinicianConstraints.some((c) => c.weight > 0)
+  )
+    throw new Error('INVALID_PROFILE')
+  const daily = new Set([
+    ...allowed,
+    'free_sugars_g',
+    'fibre_g',
+    'protein_g',
+    'phosphorus_mg',
+    'energy_kcal',
+    'carbs_g',
+  ])
+  if (new Set(clinicianConstraints.map((c) => c.nutrient)).size !== clinicianConstraints.length) {
+    throw new Error('DUPLICATE_CONSTRAINT')
+  }
   for (const c of clinicianConstraints) {
+    if (
+      !daily.has(c.nutrient) ||
+      (c.basis && c.basis !== 'per_day') ||
+      !Number.isFinite(c.weight) ||
+      c.weight < 0 ||
+      (c.max == null && c.min == null) ||
+      [c.max, c.min, c.tolerance].some((v) => v !== undefined && (!Number.isFinite(v) || v < 0)) ||
+      c.min > c.max
+    )
+      throw new Error('INVALID_CONSTRAINT')
     if (c.auto_tightened && staleList.length > 0) {
       throw new Error(
         'STALE_BIOMARKER_AUTO_TIGHTEN_FORBIDDEN: Stale lab cannot tighten a clinical limit automatically',
@@ -165,7 +204,9 @@ export async function compileClinicalProfile({
   }))
 
   const clinicalProfile = {
-    schema: 'nutriscore.clinical_profile/1.2',
+    schema: 'Clinical_Nutrition_Profile/2',
+    approved_bounds: bounds,
+    household_adult_eq: householdAdultEq,
     profile_id: profileId,
     patient_uuid: patientUuid,
     version,
@@ -199,40 +240,7 @@ export async function compileClinicalProfile({
     profile_ver: version,
     effective_from: effectiveFrom,
     expires_at: expiresAt,
-    ctr: {
-      per_day: normalizedConstraints.map((c) => ({
-        n: c.nutrient,
-        ...(c.max !== undefined ? { max: c.max } : {}),
-        ...(c.min !== undefined ? { min: c.min } : {}),
-        ...(c.tolerance !== undefined ? { tol: c.tolerance } : {}),
-        mode: c.mode,
-        w: c.weight,
-      })),
-      per_100g_flags: normalizedConstraints
-        .filter(
-          (c) =>
-            c.nutrient === 'sodium_mg' ||
-            c.nutrient === 'free_sugars_g' ||
-            c.nutrient === 'sugars_g',
-        )
-        .map((c) => ({
-          n: c.nutrient,
-          gt: c.nutrient === 'sodium_mg' ? Math.min(600, Math.round((c.max || 2000) * 0.3)) : 10,
-          action: 'warn',
-        })),
-      exclude: (canonicalClinical?.allergies || []).map((a) => ({
-        t: a.type || 'allergen',
-        c: a.code,
-        mode: 'hard',
-      })),
-      nova4_cap_pct: 30,
-    },
-    household: { adult_eq: Number(householdAdultEq || 1.0) },
-    policy: {
-      block_mode: blockMode === 'hide' ? 'confirm' : blockMode,
-      min_conf: 'verified',
-      sponsored: Boolean(sponsored),
-    },
+    bounds,
   }
 
   return { clinicalProfile, semanticProjection }

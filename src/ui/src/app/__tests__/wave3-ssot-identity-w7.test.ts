@@ -10,7 +10,12 @@ import { resolve } from 'node:path'
 import type { AddressInfo } from 'node:net'
 import { createApiApp } from '../../../../../services/api/src/server.mjs'
 import { TelemetryStore } from '../../../../../services/api/src/store.mjs'
-import { HUMAN_ROLES, SERVICE_IDENTITIES, SOD_CONFLICT_PAIRS } from '../../../../shared/rbac-generated'
+import {
+  HUMAN_ROLES,
+  SERVICE_IDENTITIES,
+  SOD_CONFLICT_PAIRS,
+  ORG_KIND_BY_ROLE,
+} from '../../../../shared/rbac-generated'
 
 const ROOT = process.cwd().replace(/[/\\]src[/\\]ui$/, '')
 
@@ -94,6 +99,7 @@ async function startWave3Harness() {
       sub: `user-${role.replace('role:', '')}`,
       email: `${role.replace('role:', '')}@example.test`,
       app_role: role,
+      org_kind: ORG_KIND_BY_ROLE[role],
       tenant_id: 'tenant-test-01',
       lic_ok: role === 'role:writing_clinician' || role === 'role:clinical_lead',
       acr: role === 'role:patient' ? '1' : '2',

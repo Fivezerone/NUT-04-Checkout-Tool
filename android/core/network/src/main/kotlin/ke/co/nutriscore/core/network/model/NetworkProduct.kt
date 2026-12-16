@@ -17,7 +17,7 @@ data class NetworkProduct(
     @SerialName("brand_name") val brandName: String? = null,
     @SerialName("retailer_product_url") val retailerProductUrl: String? = null,
     @SerialName("pack_size_unit") val packSizeUnit: String? = null,
-    @SerialName("current_price_kes") val currentPriceKes: Double,
+    @SerialName("current_price_kes") val currentPriceKes: Double?,
     @SerialName("energy_kcal") val energyKcal: Double? = null,
     @SerialName("energy_kj") val energyKj: Double? = null,
     @SerialName("fat_g") val fatG: Double? = null,

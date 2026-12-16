@@ -12,14 +12,9 @@
  */
 
 ;(function (root, factory) {
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = factory()
-  } else {
-    const exports = factory()
-    root.NutriFsaNps = exports
-    if (typeof self !== 'undefined') self.NutriFsaNps = exports
-    if (typeof window !== 'undefined') window.NutriFsaNps = exports
-  }
+  const api = Object.freeze(factory())
+  root.NutriFsaNps = api
+  if (typeof module !== 'undefined' && module.exports) module.exports = api
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict'
 
@@ -85,6 +80,22 @@
     }
 
     const fsaCat = resolveFsaCategory(category)
+    const limits = { energyKj: 4000, sugarsG: 100, satFatG: 100, sodiumMg: 40000 }
+    for (const [field, limit] of Object.entries(limits)) {
+      const value = vec[field]
+      if (!Number.isFinite(value) || value < 0 || value > limit) {
+        return { score: null, grade: 'UNKNOWN', assumptions: [], missing: [field] }
+      }
+    }
+    for (const key of ['proteinG', 'fibreG', 'fatG', 'fvlPct']) {
+      const value = vec[key]
+      if (value != null && (!Number.isFinite(value) || value < 0 || value > 100)) {
+        return { score: null, grade: 'UNKNOWN', assumptions: [], missing: [key] }
+      }
+    }
+    if (fsaCat === 'ADDED_FAT' && !(vec.fatG > 0 && vec.fatG >= vec.satFatG)) {
+      return { score: null, grade: 'UNKNOWN', assumptions: [], missing: ['fatG'] }
+    }
 
     // Negative component calculation
     let nEnergy = 0
@@ -93,34 +104,34 @@
     let nSodium = 0
 
     if (fsaCat === 'BEVERAGE') {
-      const eKj = vec.energyKj ?? 0
+      const eKj = vec.energyKj
       nEnergy = eKj <= 0 ? 0 : Math.min(Math.floor(eKj / 30) + 1, 10)
-      const sG = vec.sugarsG ?? 0
+      const sG = vec.sugarsG
       nSugars = sG <= 0 ? 0 : Math.min(Math.floor(sG / 1.5) + 1, 15)
-      nSatFat = Math.min(Math.floor((vec.satFatG ?? 0) / 1), 10)
-      nSodium = Math.min(Math.floor((vec.sodiumMg ?? 0) / 80), 20)
+      nSatFat = Math.min(Math.floor((vec.satFatG) / 1), 10)
+      nSodium = Math.min(Math.floor((vec.sodiumMg) / 80), 20)
     } else if (fsaCat === 'ADDED_FAT') {
-      nEnergy = Math.min(Math.floor((vec.energyKj ?? 0) / 335), 10)
-      nSugars = Math.min(Math.floor((vec.sugarsG ?? 0) / 3.4), 15)
-      const scoreSatFat = vec.satFatG ?? 0
-      const totalFat = (vec.fatG ?? 0) || scoreSatFat * 1.5
+      nEnergy = Math.min(Math.floor((vec.energyKj) / 335), 10)
+      nSugars = Math.min(Math.floor((vec.sugarsG) / 3.4), 15)
+      const scoreSatFat = vec.satFatG
+      const totalFat = vec.fatG
       const ratio = totalFat > 0 ? (scoreSatFat / totalFat) * 100 : 0
       nSatFat = Math.min(Math.floor(ratio / 10), 10)
-      nSodium = Math.min(Math.floor((vec.sodiumMg ?? 0) / 80), 20)
+      nSodium = Math.min(Math.floor((vec.sodiumMg) / 80), 20)
     } else {
-      nEnergy = Math.min(Math.floor((vec.energyKj ?? 0) / 335), 10)
-      nSugars = Math.min(Math.floor((vec.sugarsG ?? 0) / 3.4), 15)
-      nSatFat = Math.min(Math.floor((vec.satFatG ?? 0) / 1), 10)
-      nSodium = Math.min(Math.floor((vec.sodiumMg ?? 0) / 80), 20)
+      nEnergy = Math.min(Math.floor((vec.energyKj) / 335), 10)
+      nSugars = Math.min(Math.floor((vec.sugarsG) / 3.4), 15)
+      nSatFat = Math.min(Math.floor((vec.satFatG) / 1), 10)
+      nSodium = Math.min(Math.floor((vec.sodiumMg) / 80), 20)
     }
 
     const nPoints = nEnergy + nSugars + nSatFat + nSodium
 
     // Positive component calculation (positive components only can default to 0 points; recorded in assumptions)
     const assumptions = []
-    if (vec.fibreG === null) assumptions.push('fibre_zero')
-    if (vec.proteinG === null) assumptions.push('protein_zero')
-    if (vec.fvlPct === null) assumptions.push('fvl_zero')
+    if (vec.fibreG == null) assumptions.push('fibre_zero')
+    if (vec.proteinG == null) assumptions.push('protein_zero')
+    if (vec.fvlPct == null) assumptions.push('fvl_zero')
 
     const pFibre = Math.min(Math.floor((vec.fibreG ?? 0) / 0.9), 5)
     let pProtein = Math.min(Math.floor((vec.proteinG ?? 0) / 2.4), 7)

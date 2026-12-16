@@ -9,22 +9,28 @@ import { randomUUID, createHash } from 'node:crypto'
 import { sendProblem } from './errors.mjs'
 import { DEFAULT_POLICY_VER, enforcePdpWithAudit, recordPolicyAudit } from './audit-pep.mjs'
 import { BoundedReplayCache, verifyDpopProof } from '../crypto/dpop-verifier.mjs'
-import { current90DayEpoch, deriveShopperId } from '../crypto/hsm-signer.mjs'
+import { current90DayEpoch } from '../crypto/hsm-signer.mjs'
 import { ingestCanonicalClinicalData } from '../cia/fhir-mapper.mjs'
 import { compileClinicalProfile, proposeGuidelineConstraints } from '../cia/profile-compiler.mjs'
 import { Zone2TokenExchangeService } from '../exchange/token-service.mjs'
 import { computeWeeklyAdherence } from '../scoring/adherence-engine.mjs'
 import { proposeAdaptation } from '../scoring/adaptation-engine.mjs'
 import {
-  buildEnclaveT4PayerReport,
-  buildEnclaveT5RetailReport,
-} from '../analytics/enclave-reports.mjs'
+  appendRevision,
+  confirmedTargets,
+  inTenant,
+  loadProfile,
+  pendingReview,
+  publishProfile,
+  saveReview,
+  weeklyFacts,
+} from '../clinical-repository.mjs'
+import { releaseFor, releasePolicy } from '../analytics/releases.mjs'
+import { bindDevice } from '../exchange/event-proof.mjs'
 import {
   exportDigestAsFhirObservations,
   projectConsentStateDto,
   projectEdgeTokenResponse,
-  projectEnclaveT4Report,
-  projectEnclaveT5Insight,
   projectHospitalDigest,
   projectPatientTelemetryViewer,
 } from './dto-projector.mjs'
@@ -100,21 +106,6 @@ function resolveRequestUrl(req, url) {
   return `${proto}://${host}${url.pathname}`
 }
 
-function ensureBffState(store) {
-  if (!store._bffState) {
-    store._bffState = {
-      profiles: new Map(), // patientUuid -> latest compiled profile
-      careLogs: new Map(), // patientUuid -> array
-      adaptations: new Map(), // proposalId -> object
-      dsrRequests: new Map(), // dsrId -> object
-      digests: new Map(), // patientUuid -> latest digest
-      revokedJtis: new Set(),
-      revocationsByPatient: new Map(),
-    }
-  }
-  return store._bffState
-}
-
 export async function handleBffRoutes({
   req,
   res,
@@ -132,7 +123,6 @@ export async function handleBffRoutes({
   if (!path.startsWith('/bff/')) return false
 
   const method = (req.method || 'GET').toUpperCase()
-  const state = ensureBffState(store)
   const exchange = new Zone2TokenExchangeService({ signer, consentService, store })
 
   // -------------------------------------------------------------------------
@@ -142,7 +132,7 @@ export async function handleBffRoutes({
     const keyManifest = await signer.getSignedKeyManifest()
     const persistedRevoked =
       typeof store.listRevokedJtis === 'function' ? await store.listRevokedJtis() : []
-    const revokedMerged = Array.from(new Set([...state.revokedJtis, ...persistedRevoked]))
+    const revokedMerged = Array.from(new Set(persistedRevoked))
     sendJson(res, 200, {
       schema: 'nutriscore.edge_keys/1.0',
       key_manifest: keyManifest,
@@ -200,7 +190,7 @@ export async function handleBffRoutes({
           }
           deviceJkt = dpopRes.jkt
         } else {
-          deviceJkt = body.device_jkt || null
+          throw new Error('DPOP_REQUIRED')
         }
       } else {
         const linkCode = String(body.link_code || '').trim()
@@ -235,7 +225,13 @@ export async function handleBffRoutes({
           })
           return true
         }
-        const link = await store.consumePatientLink?.(linkCode)
+        const receipt =
+          typeof body.c1_consent_ref === 'string'
+            ? await store.getConsent(body.c1_consent_ref)
+            : null
+        const link = receipt
+          ? await store.consumePatientLink?.(linkCode, Date.now(), receipt)
+          : null
         if (!link || !link.patientRef) {
           sendProblem(res, {
             status: 401,
@@ -250,7 +246,7 @@ export async function handleBffRoutes({
       }
 
       const retailerId = body.retailer_id
-      const profile = state.profiles.get(patientUuid)
+      const profile = await loadProfile(store, linkTenantId, patientUuid)
       const projection = profile?.semanticProjection
       if (!patientUuid || !retailerId || !projection) {
         sendProblem(res, {
@@ -294,24 +290,21 @@ export async function handleBffRoutes({
         c1ConsentRef: body.c1_consent_ref,
         c2ConsentRef: body.c2_consent_ref || null,
         deviceJkt,
+        surface: body.surface ?? 'ext',
+        tenantId: linkTenantId,
       })
+      await bindDevice(store.pool, linkTenantId, patientUuid, issued.claims, body.c1_consent_ref)
 
       const keyManifest = await signer.getSignedKeyManifest()
       const dto = projectEdgeTokenResponse({
         token: issued.token,
         claims: issued.claims,
         keyManifest,
-        revocations: Array.from(
-          new Set([
-            ...state.revokedJtis,
-            ...(typeof store.listRevokedJtis === 'function' ? await store.listRevokedJtis() : []),
-          ]),
-        ),
+        revocations:
+          typeof store.listRevokedJtis === 'function'
+            ? (await store.listRevokedJtis()).filter((jti) => jti === issued.jti)
+            : [],
       })
-
-      const list = state.revocationsByPatient.get(patientUuid) || []
-      list.push(issued.jti)
-      state.revocationsByPatient.set(patientUuid, list)
 
       if (linkTenantId && typeof store.appendCadAudit === 'function') {
         await store.appendCadAudit(linkTenantId, {
@@ -347,13 +340,14 @@ export async function handleBffRoutes({
   if (path === '/bff/edge/telemetry' && method === 'POST') {
     try {
       const body = await readJsonBody(req)
-      const events = Array.isArray(body) ? body : body.events || [body]
-      const result = await gatewayService.ingest(events, body.consent_ref, {
-        strictEventTypes: true,
-      })
-      sendJson(res, 200, { ok: true, ...result })
+      const result = await gatewayService.handleBatch(body, req.headers)
+      sendJson(res, result.status, result.body)
     } catch (err) {
-      sendProblem(res, { status: 400, code: 'EDGE_TELEMETRY_REJECTED', detail: err.message })
+      sendProblem(res, {
+        status: err.statusCode || 400,
+        code: 'EDGE_TELEMETRY_REJECTED',
+        detail: err.message,
+      })
     }
     return true
   }
@@ -369,19 +363,42 @@ export async function handleBffRoutes({
   // 2. /bff/clinical/* — Zone 1/4 Hospital CAD & EHR BFF
   // -------------------------------------------------------------------------
   if (path === '/bff/clinical/cia/ingest' && method === 'POST') {
+    const body = await readJsonBody(req)
     const dec = await enforceRoute({
+      subjectRef: body.patient_uuid,
+      consentRef: body.c1_consent_ref,
+      requiredPurpose: 'C1',
+      requireLicence: true,
       res,
       pdp,
       store,
       actor,
       resource: 'clinical_ingestion',
-      action: 'write',
+      action: 'create',
       tenantId: actor.tenant_id,
     })
     if (!dec) return true
     try {
       const t0 = Date.now()
-      const body = await readJsonBody(req)
+      if (
+        !body.patient_uuid ||
+        (body.form?.patient_uuid && body.form.patient_uuid !== body.patient_uuid)
+      ) {
+        throw new Error('SUBJECT_MISMATCH')
+      }
+      if (body.mode === 'fhir_bundle') {
+        const resources = body.bundle?.entry?.map((entry) => entry.resource) ?? []
+        if (
+          !resources.length ||
+          resources.some((r) =>
+            r.resourceType === 'Patient'
+              ? r.id !== body.patient_uuid
+              : r.subject?.reference !== 'Patient/' + body.patient_uuid &&
+                r.patient?.reference !== 'Patient/' + body.patient_uuid,
+          )
+        )
+          throw new Error('UNBOUND_ENCOUNTER')
+      }
       const ingested = ingestCanonicalClinicalData(
         body.mode === 'fhir_bundle' ? body.bundle : body.form || body,
       )
@@ -394,6 +411,9 @@ export async function handleBffRoutes({
         return true
       }
       const proposed = proposeGuidelineConstraints(ingested.canonical)
+      await inTenant(store.pool, actor.tenant_id, (db) =>
+        appendRevision(db, actor.tenant_id, body.patient_uuid, 'outcome', ingested.canonical),
+      )
       sendJson(res, 200, {
         schema: 'nutriscore.cia_canonical/1.0',
         elapsed_ms: Date.now() - t0,
@@ -430,21 +450,53 @@ export async function handleBffRoutes({
     })
     if (!dec) return true
     try {
-      const prev = state.profiles.get(body.patient_uuid)
-      const compiled = await compileClinicalProfile({
-        patientUuid: body.patient_uuid,
-        previousVersion: prev?.clinicalProfile?.version || body.previous_version || 0,
-        canonicalClinical: body.canonical,
-        clinicianConstraints: body.clinician_constraints,
-        authoredBy: {
-          practitioner_id: actor.user_id || actor.sub || 'clinician',
-          timestamp: new Date().toISOString(),
+      const compiled = await publishProfile(
+        store,
+        actor.tenant_id,
+        body.patient_uuid,
+        async (previousVersion, canonicalClinical, db) => {
+          if (
+            !body.c1_consent_ref ||
+            actor.app_role !== 'role:writing_clinician' ||
+            actor.lic_ok !== true
+          ) {
+            throw new Error('CLINICAL_AUTHORITY_REQUIRED')
+          }
+          const receipt = await db.query(
+            `SELECT 1 FROM public.consent_register WHERE tenant_id=$1 AND patient_ref=$2
+             AND consent_ref=$3 AND purpose='C1' AND state='active' AND revoked_at IS NULL
+             AND granted_at<=now() AND (expires_at IS NULL OR expires_at>now()) FOR SHARE`,
+            [actor.tenant_id, body.patient_uuid, body.c1_consent_ref],
+          )
+          if (!receipt.rowCount) throw new Error('C1_INACTIVE')
+          if (body.selected_targets && (body.clinician_constraints || body.approved_bounds)) {
+            throw new Error('AMBIGUOUS_TARGET_SOURCE')
+          }
+          const selected = body.selected_targets
+            ? await confirmedTargets(db, actor.tenant_id, body.patient_uuid, body.selected_targets)
+            : null
+          if (
+            !selected &&
+            (body.clinician_constraints?.some((c) =>
+              ['potassium_mg', 'phosphorus_mg'].includes(c.nutrient),
+            ) ||
+              body.approved_bounds?.potassium_mg_per_100g_max !== undefined)
+          ) {
+            throw new Error('SECOND_SIGNER_REQUIRED')
+          }
+          return compileClinicalProfile({
+            patientUuid: body.patient_uuid,
+            previousVersion,
+            canonicalClinical,
+            clinicianConstraints: selected?.constraints ?? body.clinician_constraints,
+            approvedBounds: selected?.bounds ?? body.approved_bounds ?? {},
+            inputRefs: selected?.refs ?? [],
+            authoredBy: { practitioner_id: actor.user_id, timestamp: new Date().toISOString() },
+            householdAdultEq: body.household_adult_eq ?? 1,
+            signer,
+          })
         },
-        householdAdultEq: body.household_adult_eq || 1.0,
-        blockMode: body.block_mode || 'confirm',
-        signer,
-      })
-      state.profiles.set(body.patient_uuid, compiled)
+      )
       sendJson(res, 200, {
         schema: 'nutriscore.compiled_profile_ack/1.0',
         profile_id: compiled.clinicalProfile.profile_id,
@@ -467,61 +519,63 @@ export async function handleBffRoutes({
       store,
       actor,
       resource: 'clinical_digest',
-      action: 'read',
+      action: url.searchParams.get('format') ? 'export' : 'read',
       tenantId: actor.tenant_id,
       subjectRef: patientRef,
+      requiredPurpose: 'C1',
+      consentRef: body.c1_consent_ref || req.headers['x-consent-ref'],
       failClosedOnAuditErr: true,
     })
     if (!dec) return true
     try {
-      const patientUuid = patientRef || 'patient-default'
-      const adherence = computeWeeklyAdherence({
-        items: body.items || [],
-        constraints: body.constraints || [],
-        householdAdultEq: body.household_adult_eq || 1.0,
-        checkoutTimestampsMs: body.checkout_timestamps_ms || [],
-        hardExclusionPurchasedAfterWarning: Boolean(body.hard_exclusion_purchased),
-        previousEmaScore: body.previous_ema_score ?? null,
-        priorWeeklyScores: body.prior_weekly_scores || [],
-        nutrientVariancesOverride: body.nutrient_variances_override || null,
+      const patientUuid = patientRef
+      if (
+        !patientUuid ||
+        Object.keys(body).some((key) => !['patient_uuid', 'c1_consent_ref', 'format'].includes(key))
+      ) {
+        throw new Error('DIGEST_INPUT_FORBIDDEN')
+      }
+      const digestResult = await inTenant(store.pool, actor.tenant_id, async (db) => {
+        const facts = await weeklyFacts(db, actor.tenant_id, patientUuid)
+        const adherence = computeWeeklyAdherence(facts)
+        const digest = projectHospitalDigest({
+          digest_id: randomUUID(),
+          tenant_id: actor.tenant_id,
+          patient_uuid: patientUuid,
+          profile_version: facts.profile.version,
+          window: {
+            start: facts.start.toISOString(),
+            end: facts.end.toISOString(),
+            watermark: facts.watermark,
+            current: facts.current,
+            interval_days_d: adherence.interval_days_d,
+          },
+          adherence: {
+            status: adherence.status,
+            spend_coverage_c: adherence.spend_coverage_c,
+            intake_confidence: adherence.intake_confidence,
+            score_raw: adherence.adherence_score_raw,
+            score_ema: adherence.adherence_score_ema,
+            median_4w: adherence.adherence_median_4w,
+            ci80_low: adherence.adherence_ci80_low,
+            ci80_high: adherence.adherence_ci80_high,
+            composite_vs: adherence.composite_vs,
+            bhi_score: adherence.bhi_score,
+            safety_capped: adherence.safety_capped,
+          },
+          nutrient_variances: adherence.nutrient_variances,
+          top_contributors: (adherence.item_contributions || []).map((c) => ({
+            sku_label: c.sku_id,
+            nutrient: c.nutrient,
+            contribution_cik: c.contribution_cik,
+            share_of_overshoot: c.share_of_overshoot,
+          })),
+          recent_care_logs: facts.careLogs,
+        })
+        await appendRevision(db, actor.tenant_id, patientUuid, 'digest', digest)
+        return digest
       })
-      const digest = projectHospitalDigest({
-        digest_id: randomUUID(),
-        tenant_id: actor.tenant_id,
-        patient_uuid: patientUuid,
-        profile_version: state.profiles.get(patientUuid)?.clinicalProfile?.version || 1,
-        window: {
-          start:
-            body.window_start || new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10),
-          end: body.window_end || new Date().toISOString().slice(0, 10),
-          interval_days_d: adherence.interval_days_d,
-        },
-        adherence: {
-          status: adherence.status,
-          spend_coverage_c: adherence.spend_coverage_c,
-          intake_confidence: adherence.intake_confidence,
-          score_raw: adherence.adherence_score_raw,
-          score_ema: adherence.adherence_score_ema,
-          median_4w: adherence.adherence_median_4w,
-          ci80_low: adherence.adherence_ci80_low,
-          ci80_high: adherence.adherence_ci80_high,
-          composite_vs: adherence.composite_vs,
-          bhi_score: adherence.bhi_score,
-          safety_capped: adherence.safety_capped,
-        },
-        nutrient_variances: adherence.nutrient_variances,
-        top_contributors: (adherence.item_contributions || []).map((c) => ({
-          sku_label: c.sku_id,
-          nutrient: c.nutrient,
-          contribution_cik: c.contribution_cik,
-          share_of_overshoot: c.share_of_overshoot,
-        })),
-        recent_care_logs:
-          typeof store.listCareLogs === 'function'
-            ? (await store.listCareLogs(patientUuid, { cursor: 0, limit: 20 })).items
-            : state.careLogs.get(patientUuid) || [],
-      })
-      state.digests.set(patientUuid, digest)
+      const digest = digestResult
 
       const format = url.searchParams.get('format')
       if (format === 'fhir') {
@@ -545,17 +599,27 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/clinical/care-logs' && method === 'POST') {
+    const body = await readJsonBody(req)
     const dec = await enforceRoute({
+      subjectRef: body.patient_uuid,
+      requiredPurpose: 'C1',
+      consentRef: body.c1_consent_ref,
       res,
       pdp,
       store,
       actor,
       resource: 'care_log',
-      action: 'write',
+      action: 'create',
+      contact: {
+        staff_id: actor.user_id,
+        channel: body.channel,
+        minutes: body.duration_minutes,
+        source: body.source || 'cad_clinician',
+        realtime_ts: body.realtime_ts,
+      },
       tenantId: actor.tenant_id,
     })
     if (!dec) return true
-    const body = await readJsonBody(req)
     const patientUuid = body.patient_uuid
     // P-16 Billing Integrity (RB-13): require staff identity, channel, positive duration, real-time timestamp; reject patient telemetry source.
     if (body.source === 'patient_app_telemetry') {
@@ -572,11 +636,11 @@ export async function handleBffRoutes({
     if (
       !patientUuid ||
       !allowedChannels.has(body.channel) ||
-      !Number.isFinite(durationMin) ||
+      !Number.isInteger(durationMin) ||
       durationMin <= 0 ||
       durationMin > 480 ||
       !realtimeTs ||
-      Number.isNaN(Date.parse(String(realtimeTs)))
+      !(Math.abs(Date.parse(String(realtimeTs)) - Date.now()) <= 300000)
     ) {
       sendProblem(res, {
         status: 400,
@@ -609,13 +673,7 @@ export async function handleBffRoutes({
       realtime_ts: new Date(realtimeTs).toISOString(),
       created_at: new Date().toISOString(),
     }
-    if (typeof store.addCareLog === 'function') {
-      await store.addCareLog(actor.tenant_id, patientUuid, entry)
-    } else {
-      const logs = state.careLogs.get(patientUuid) || []
-      logs.unshift(entry)
-      state.careLogs.set(patientUuid, logs)
-    }
+    await store.addCareLog(actor.tenant_id, patientUuid, entry)
     sendJson(res, 201, { schema: 'nutriscore.care_log/1.0', entry })
     return true
   }
@@ -636,33 +694,55 @@ export async function handleBffRoutes({
     if (!dec) return true
     const cursor = Number(url.searchParams.get('cursor') || 0)
     const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit') || 20)))
-    if (typeof store.listCareLogs === 'function') {
-      const page = await store.listCareLogs(patientUuid, { cursor, limit })
-      sendJson(res, 200, page)
-      return true
-    }
-    const logs = state.careLogs.get(patientUuid) || []
-    const items = logs.slice(cursor, cursor + limit)
-    sendJson(res, 200, {
-      items,
-      next_cursor: cursor + items.length < logs.length ? String(cursor + items.length) : null,
-    })
+    const page = await store.listCareLogs(patientUuid, { tenantId: actor.tenant_id, cursor, limit })
+    sendJson(res, 200, page)
     return true
   }
 
   if (path === '/bff/clinical/adaptation/evaluate' && method === 'POST') {
+    const body = await readJsonBody(req)
     const dec = await enforceRoute({
+      subjectRef: body.patient_uuid,
+      requiredPurpose: 'C1',
+      consentRef: body.c1_consent_ref,
+      requireLicence: true,
       res,
       pdp,
       store,
       actor,
       resource: 'adaptation_proposal',
-      action: 'propose',
+      action: 'update',
       tenantId: actor.tenant_id,
     })
     if (!dec) return true
-    const body = await readJsonBody(req)
-    const proposal = proposeAdaptation(body)
+    const facts = await inTenant(store.pool, actor.tenant_id, (db) =>
+      weeklyFacts(db, actor.tenant_id, body.patient_uuid),
+    )
+    const metrics = computeWeeklyAdherence(facts)
+    const biomarker = body.biomarker ?? 'sbp_mmhg'
+    if (!['sbp_mmhg', 'dbp_mmhg', 'hba1c_pct'].includes(biomarker)) {
+      sendProblem(res, { status: 400, code: 'INVALID_METRIC', detail: 'Unsupported metric' })
+      return true
+    }
+    const outcomePoints = facts.outcomes
+      .filter((o) => o.metric === biomarker && !o.stale)
+      .map((o) => ({ value: o.value_norm, week_idx: Date.parse(o.effective_dt) / 604800000 }))
+    const proposal = proposeAdaptation({
+      patientUuid: body.patient_uuid,
+      biomarker: biomarker.split('_')[0],
+      outcomePoints,
+      currentWeights: Object.fromEntries(facts.constraints.map((c) => [c.nutrient, c.weight])),
+      nutrientOvershoots: Object.fromEntries(
+        metrics.nutrient_variances.map((v) => [v.nutrient, v.rel_variance_vk]),
+      ),
+      weeksSinceLastAdaptation: (Date.now() - Date.parse(facts.profile.effective_from)) / 604800000,
+      adherenceScore: metrics.adherence_score_raw,
+      medicationChangedWithinWindow:
+        metrics.status !== 'scored' ||
+        outcomePoints.length < 3 ||
+        Boolean(facts.profile.clinical_context.stale.length || facts.reviewRequired),
+      deploymentAgeWeeks: 0,
+    })
     const proposalId = randomUUID()
     const record = {
       proposal_id: proposalId,
@@ -670,25 +750,36 @@ export async function handleBffRoutes({
       tenant_id: actor.tenant_id,
       created_at: new Date().toISOString(),
     }
-    state.adaptations.set(proposalId, record)
+    await saveReview(store, actor.tenant_id, body.patient_uuid, record, 'proposed')
     sendJson(res, 200, record)
     return true
   }
 
   if (path === '/bff/clinical/adaptation/decide' && method === 'POST') {
+    const body = await readJsonBody(req)
     const dec = await enforceRoute({
+      subjectRef: body.patient_uuid,
+      requiredPurpose: 'C1',
+      consentRef: body.c1_consent_ref,
+      requireLicence: true,
       res,
       pdp,
       store,
       actor,
       resource: 'adaptation_proposal',
-      action: 'write',
+      action: 'sign',
       tenantId: actor.tenant_id,
     })
     if (!dec) return true
-    const body = await readJsonBody(req)
-    const existing = state.adaptations.get(body.proposal_id)
-    if (!existing) {
+    const existing = await pendingReview(store, actor.tenant_id, body.proposal_id)
+    if (
+      !existing ||
+      existing.patient_uuid !== body.patient_uuid ||
+      existing.clinician_decided_at ||
+      (body.approve && existing.status === 'frozen') ||
+      typeof body.approve !== 'boolean' ||
+      !body.reason?.trim()
+    ) {
       sendProblem(res, {
         status: 404,
         code: 'PROPOSAL_NOT_FOUND',
@@ -714,6 +805,7 @@ export async function handleBffRoutes({
       policy_rule: dec.rule,
       policy_decision: 'allow',
     })
+    await saveReview(store, actor.tenant_id, existing.patient_uuid, existing, 'decided')
     sendJson(res, 200, existing)
     return true
   }
@@ -735,6 +827,10 @@ export async function handleBffRoutes({
       store,
       actor,
       resource: 'consent',
+      subjectRef:
+        url.searchParams.get('patient_ref') ||
+        url.searchParams.get('patient_uuid') ||
+        actor.user_id,
       action: 'read',
       tenantId: actor.tenant_id,
     })
@@ -749,19 +845,17 @@ export async function handleBffRoutes({
     const lang = url.searchParams.get('lang') === 'sw' ? 'sw' : 'en'
     const allForSubject =
       typeof store.listConsentsByPatient === 'function'
-        ? await store.listConsentsByPatient(subjectRef)
+        ? await store.listConsentsByPatient(subjectRef, actor.tenant_id)
         : []
-    const records = isPatientActor(actor)
-      ? allForSubject
-      : allForSubject.filter(
-          (r) => !r.tenant_id || !actor.tenant_id || r.tenant_id === actor.tenant_id,
-        )
+    const records = allForSubject.filter((r) => r.tenant_id && r.tenant_id === actor.tenant_id)
     sendJson(res, 200, projectConsentStateDto(records, BILINGUAL_NOTICES[lang]))
     return true
   }
 
   if (path === '/bff/consent/grant' && method === 'POST') {
+    const body = await readJsonBody(req)
     const dec = await enforceRoute({
+      subjectRef: body.patient_ref || body.patient_uuid || actor.user_id,
       res,
       pdp,
       store,
@@ -771,7 +865,6 @@ export async function handleBffRoutes({
       tenantId: actor.tenant_id,
     })
     if (!dec) return true
-    const body = await readJsonBody(req)
     const { subjectRef, error } = resolveConsentSubject(
       actor,
       body.patient_ref || body.patient_uuid,
@@ -791,7 +884,7 @@ export async function handleBffRoutes({
         tenant_id: actor.tenant_id || null,
         purpose: body.purpose,
         language: lang,
-        method: body.method || 'app',
+        method: isPatientActor(actor) ? 'self' : 'clinic_assisted',
         witness_staff_id: isPatientActor(actor)
           ? null
           : body.witness_staff_id || actor.user_id || actor.sub || null,
@@ -829,18 +922,19 @@ export async function handleBffRoutes({
   }
 
   if (path === '/bff/consent/revoke' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const existing = await consentService.getConsent(body.consent_ref)
     const dec = await enforceRoute({
       res,
       pdp,
       store,
       actor,
       resource: 'consent',
+      subjectRef: existing?.patient_ref || actor.user_id,
       action: 'revoke',
       tenantId: actor.tenant_id,
     })
     if (!dec) return true
-    const body = await readJsonBody(req)
-    const existing = await consentService.getConsent(body.consent_ref)
     if (!existing) {
       sendProblem(res, {
         status: 404,
@@ -866,9 +960,8 @@ export async function handleBffRoutes({
       return true
     }
     if (
-      !isPatientActor(actor) &&
-      existing.tenant_id &&
-      actor.tenant_id &&
+      !existing.tenant_id ||
+      !actor.tenant_id ||
       String(existing.tenant_id) !== String(actor.tenant_id)
     ) {
       sendProblem(res, {
@@ -882,20 +975,7 @@ export async function handleBffRoutes({
     // Invariant I5: Only C1 revocation kills care DPT JTIs.
     // C2 revocation purges queued telemetry + flags telemetry_enabled=false while keeping C1 active.
     // C3 / C4 revocations affect payer sharing / aggregate cohorts only and never touch DPTs or C2.
-    let revokedJtis = []
-    if (revoked.purpose === 'C1') {
-      revokedJtis = [...(state.revocationsByPatient.get(revoked.patient_ref) || [])]
-      for (const jti of revokedJtis) {
-        state.revokedJtis.add(jti)
-        if (typeof store.addRevokedJti === 'function') {
-          await store.addRevokedJti(jti, {
-            subjectRef: revoked.patient_ref,
-            consentRef: revoked.consent_ref,
-            reason: 'c1_consent_revoked',
-          })
-        }
-      }
-    }
+    const revokedJtis = revoked.revoked_jtis ?? []
     if (actor.tenant_id && typeof store.appendCadAudit === 'function') {
       await store.appendCadAudit(actor.tenant_id, {
         actor_id: actor.user_id || actor.sub,
@@ -930,6 +1010,10 @@ export async function handleBffRoutes({
       store,
       actor,
       resource: 'telemetry_viewer',
+      subjectRef:
+        url.searchParams.get('patient_ref') ||
+        url.searchParams.get('patient_uuid') ||
+        actor.user_id,
       action: 'read',
       tenantId: actor.tenant_id,
     })
@@ -954,39 +1038,33 @@ export async function handleBffRoutes({
     const limit = Number(url.searchParams.get('limit') || 25)
     const consents =
       typeof store.listConsentsByPatient === 'function'
-        ? await store.listConsentsByPatient(subjectRef)
+        ? await store.listConsentsByPatient(subjectRef, actor.tenant_id)
         : []
-    const consentRefs = consents.map((c) => c.consent_ref)
-    const shopperIds = []
-    if (signer?.masterRetailKey && subjectRef) {
-      const nowMs = Date.now()
-      const epochs = [current90DayEpoch(nowMs), current90DayEpoch(nowMs - 90 * 24 * 60 * 60 * 1000)]
-      for (const retailerId of ['naivas', 'carrefour', 'quickmart', 'chandarana']) {
-        for (const ep of epochs) {
-          shopperIds.push(deriveShopperId(signer.masterRetailKey, subjectRef, retailerId, ep))
-        }
-      }
-    }
-    const allEvents =
-      typeof store.listPatientTelemetry === 'function'
-        ? await store.listPatientTelemetry({ consentRefs, shopperIds })
-        : []
+    const consentRefs = consents
+      .filter((c) => c.purpose === 'C2' && c.tenant_id === actor.tenant_id)
+      .map((c) => c.consent_ref)
+    const allEvents = await store.listPatientTelemetry({
+      consentRefs,
+      tenantId: actor.tenant_id,
+      subjectRef,
+    })
     sendJson(res, 200, projectPatientTelemetryViewer(allEvents, { cursor, limit }))
     return true
   }
 
   if (path === '/bff/consent/dsr' && method === 'POST') {
+    const body = await readJsonBody(req)
     const dec = await enforceRoute({
+      subjectRef: body.patient_ref || body.patient_uuid || actor.user_id,
       res,
       pdp,
       store,
       actor,
       resource: 'dsr',
-      action: 'write',
+      action: 'create',
       tenantId: actor.tenant_id,
     })
     if (!dec) return true
-    const body = await readJsonBody(req)
     const { subjectRef, error } = resolveConsentSubject(
       actor,
       body.patient_uuid || body.patient_ref,
@@ -1018,11 +1096,9 @@ export async function handleBffRoutes({
       sla_due_at: dueAt,
       created_at: new Date().toISOString(),
     }
-    if (typeof store.saveDsrRequest === 'function') {
-      await store.saveDsrRequest(rec)
-    } else {
-      state.dsrRequests.set(dsrId, rec)
-    }
+    await inTenant(store.pool, actor.tenant_id, (db) =>
+      appendRevision(db, actor.tenant_id, subjectRef, 'dsr', rec, dsrId),
+    )
     sendJson(res, 201, rec)
     return true
   }
@@ -1034,6 +1110,10 @@ export async function handleBffRoutes({
       store,
       actor,
       resource: 'dsr',
+      subjectRef:
+        url.searchParams.get('patient_uuid') ||
+        url.searchParams.get('patient_ref') ||
+        actor.user_id,
       action: 'read',
       tenantId: actor.tenant_id,
     })
@@ -1045,17 +1125,13 @@ export async function handleBffRoutes({
       sendProblem(res, error)
       return true
     }
-    const sourceList =
-      typeof store.listDsrRequestsBySubject === 'function'
-        ? await store.listDsrRequestsBySubject(subjectRef)
-        : Array.from(state.dsrRequests.values()).filter((d) => d.patient_uuid === subjectRef)
-    const items = sourceList.filter(
-      (d) =>
-        isPatientActor(actor) ||
-        !d.tenant_id ||
-        !actor.tenant_id ||
-        d.tenant_id === actor.tenant_id,
-    )
+    const items = await inTenant(store.pool, actor.tenant_id, async (db) => {
+      const { rows } = await db.query(
+        "SELECT payload FROM clinical.revision_outbox WHERE tenant_id=$1 AND subject_ref=$2 AND kind='dsr' ORDER BY created_at DESC",
+        [actor.tenant_id, subjectRef],
+      )
+      return rows.map((row) => row.payload)
+    })
     sendJson(res, 200, { items })
     return true
   }
@@ -1073,7 +1149,7 @@ export async function handleBffRoutes({
       resource: 'enclave_payer',
       action: 'read',
       tenantId: actor.tenant_id,
-      cohortEligibilityDecision: Boolean(body.cohort_eligibility_decision),
+      ...(await releasePolicy(store, actor, 'T4', body)),
       purpose: 'payer_outcome',
     })
     if (!dec) return true
@@ -1107,29 +1183,7 @@ export async function handleBffRoutes({
       return true
     }
     try {
-      const payerOrgId = String(body.payer_org_id || actor.org_id || '').trim()
-      const periodQuarter = String(body.period_quarter || '').trim()
-      const serverInput =
-        typeof store.getEnclaveT4Cohorts === 'function'
-          ? await store.getEnclaveT4Cohorts(payerOrgId, periodQuarter)
-          : null
-      if (!serverInput || !Array.isArray(serverInput.records)) {
-        sendProblem(res, {
-          status: 404,
-          code: 'ENCLAVE_DATA_NOT_READY',
-          detail: 'No verified server-side T4 cohort snapshot exists for requested payer/quarter',
-        })
-        return true
-      }
-      const payload = buildEnclaveT4PayerReport({
-        payerOrgId: serverInput.payer_org_id,
-        periodQuarter: serverInput.period_quarter,
-        cohortRecords: serverInput.records,
-        expertCertRef: body.expert_cert_ref || 'ED-2026-KE-01',
-        epsilon: body.epsilon,
-      })
-      const dto = projectEnclaveT4Report(payload)
-      sendJson(res, 200, dto)
+      sendJson(res, 200, await releaseFor(store, actor, 'T4', body))
     } catch (err) {
       sendProblem(res, { status: 403, code: 'ENCLAVE_T4_GATE_BLOCKED', detail: err.message })
     }
@@ -1146,6 +1200,7 @@ export async function handleBffRoutes({
       resource: 'enclave_retail',
       action: 'read',
       tenantId: actor.tenant_id,
+      ...(await releasePolicy(store, actor, 'T5', body)),
       purpose: 'retail_insight',
     })
     if (!dec) return true
@@ -1180,29 +1235,7 @@ export async function handleBffRoutes({
       return true
     }
     try {
-      const retailerId = String(body.retailer_id || actor.org_id || '').trim()
-      const windowKey = body.window
-      const serverInput =
-        typeof store.getEnclaveT5CategoryStats === 'function'
-          ? await store.getEnclaveT5CategoryStats(retailerId, windowKey)
-          : null
-      if (!serverInput || !Array.isArray(serverInput.category_stats)) {
-        sendProblem(res, {
-          status: 404,
-          code: 'ENCLAVE_DATA_NOT_READY',
-          detail:
-            'No verified server-side T5 category aggregate snapshot exists for requested retailer/window',
-        })
-        return true
-      }
-      const payload = buildEnclaveT5RetailReport({
-        retailerId: serverInput.retailer_id,
-        window: serverInput.window,
-        categoryStats: serverInput.category_stats,
-        epsilon: body.epsilon,
-      })
-      const dto = projectEnclaveT5Insight(payload)
-      sendJson(res, 200, dto)
+      sendJson(res, 200, await releaseFor(store, actor, 'T5', body))
     } catch (err) {
       sendProblem(res, { status: 403, code: 'ENCLAVE_T5_GATE_BLOCKED', detail: err.message })
     }

@@ -40,7 +40,7 @@ export interface StaffInviteResponse {
 }
 
 export interface PatientLinkRecord {
-  code: string
+  id: string
   patientRef: string
   clinicianName: string
   status: 'pending' | 'confirmed' | 'expired' | 'revoked'
@@ -57,7 +57,9 @@ export interface ConsentRecord {
     | 'payer_sharing'
     | 'aggregate_improvement'
     | 'de_identified_aggregates'
-  status: 'active' | 'revoked' | 'pending'
+  status: 'active' | 'revoked' | 'pending' | 'expired'
+  consent_ref?: string
+  recipient?: string
   grantedAt?: string
   revokedAt?: string
 }
@@ -240,8 +242,11 @@ export class CadApiClient {
     })
   }
 
-  async getTargets(): Promise<NutrientTarget[]> {
-    return this.requestJson<NutrientTarget[]>(`/v1/targets`)
+  async getTargets(subject?: string): Promise<NutrientTarget[]> {
+    return this.requestJson<NutrientTarget[]>('/v1/targets', {
+      headers: subject ? { 'X-NS-Subject': subject } : {},
+      cache: 'no-store',
+    })
   }
 
   async createTarget(payload: {
@@ -293,7 +298,7 @@ export class CadApiClient {
     return this.requestJson(`/v1/patient-links`)
   }
 
-  async generateLinkCode(patientRef?: string): Promise<LinkCodeResponse> {
+  async generateLinkCode(patientRef: string): Promise<LinkCodeResponse> {
     try {
       const data = await this.requestJson<{ code: string; expires_at: string }>(
         `/v1/patient-links/generate`,
@@ -319,6 +324,7 @@ export class CadApiClient {
     patientRef: string
     purpose: string
     reason?: string
+    consent_ref?: string
   }): Promise<{ success: boolean; consent: ConsentRecord | null }> {
     return this.requestJson(`/v1/consents/revoke`, {
       method: 'POST',

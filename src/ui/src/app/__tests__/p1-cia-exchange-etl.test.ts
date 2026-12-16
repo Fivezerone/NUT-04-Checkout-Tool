@@ -18,6 +18,8 @@ import {
   compileClinicalProfile,
 } from '../../../../../services/api/src/cia/profile-compiler.mjs'
 import { SmartFhirClient } from '../../../../../services/api/src/cia/smart-client.mjs'
+import { randomUUID } from 'node:crypto'
+import { testDevice } from './support/edge'
 import { Zone2TokenExchangeService } from '../../../../../services/api/src/exchange/token-service.mjs'
 import { HsmSigner } from '../../../../../services/api/src/crypto/hsm-signer.mjs'
 import { TelemetryStore } from '../../../../../services/api/src/store.mjs'
@@ -133,16 +135,18 @@ describe('Phase P1: CIA, Profile Compiler, Zone 2 Exchange & Silver ETL', () => 
     const consentService = new ConsentRegisterService(store)
     const exchange = new Zone2TokenExchangeService({ signer, consentService, store })
 
-    const patientUuid = '5e3c7a10-8d44-4c0e-9b6a-2f1d0c9a7e11'
+    const patientUuid = randomUUID()
+    const tenantId = randomUUID()
+    const deviceJkt = testDevice().jkt
     await consentService.registerConsent({
       consent_ref: 'cr_c1_test',
-      patient_ref: patientUuid,
+      patient_ref: patientUuid, tenant_id: tenantId,
       purpose: 'C1',
       notice_hash: 'sha256:en-v1',
     })
     await consentService.registerConsent({
       consent_ref: 'cr_c2_test',
-      patient_ref: patientUuid,
+      patient_ref: patientUuid, tenant_id: tenantId,
       purpose: 'C2',
       notice_hash: 'sha256:en-v1',
     })
@@ -166,7 +170,7 @@ describe('Phase P1: CIA, Profile Compiler, Zone 2 Exchange & Silver ETL', () => 
 
     expect(clinicalProfile.clinical_context.conditions).toContain('E11.9')
     const issued = await exchange.issueDietaryProfileToken({
-      patientUuid,
+      patientUuid, tenantId, deviceJkt,
       retailerId: 'naivas',
       semanticProjection,
       c1ConsentRef: 'cr_c1_test',
@@ -183,13 +187,17 @@ describe('Phase P1: CIA, Profile Compiler, Zone 2 Exchange & Silver ETL', () => 
     const { manifest } = await signer.getSignedKeyManifest()
     const jwks = manifest.keys.map((k) => k.jwk)
     const ok = await verifyProfileToken(issued.token, {
-      jwks,
+      jwks, deviceJkt,
       expectedAudience: 'ext:naivas',
     })
     expect(ok.valid).toBe(true)
+    const options = { jwks, expectedAudience: 'ext:naivas' }
+    expect((await verifyProfileToken(issued.token, options)).code).toBe('DPOP_BINDING_MISMATCH')
+    expect((await verifyProfileToken(issued.token, { ...options, deviceJkt, now: issued.claims.lease_until })).code)
+      .toBe('TOKEN_EXPIRED')
 
     const wrongAud = await verifyProfileToken(issued.token, {
-      jwks,
+      jwks, deviceJkt,
       expectedAudience: 'ext:carrefour_ke',
     })
     expect(wrongAud.valid).toBe(false)
@@ -198,13 +206,13 @@ describe('Phase P1: CIA, Profile Compiler, Zone 2 Exchange & Silver ETL', () => 
     const tamperedSig = `${parts[2].startsWith('A') ? 'B' : 'A'}${parts[2].slice(1)}`
     const tampered = `${parts[0]}.${parts[1]}.${tamperedSig}`
     const tamperedRes = await verifyProfileToken(tampered, {
-      jwks,
+      jwks, deviceJkt,
       expectedAudience: 'ext:naivas',
     })
     expect(tamperedRes.valid).toBe(false)
 
     const revokedRes = await verifyProfileToken(issued.token, {
-      jwks,
+      jwks, deviceJkt,
       expectedAudience: 'ext:naivas',
       revokedJtis: new Set([issued.jti]),
     })
@@ -216,7 +224,7 @@ describe('Phase P1: CIA, Profile Compiler, Zone 2 Exchange & Silver ETL', () => 
   })
 
   it('normalises Silver catalogue records, quarantines outliers, and deduplicates cart episodes', () => {
-    const norm = normalizeCatalogueRecord({
+    const serving = {
       energy_kj: 1000,
       salt_g: 1.0,
       sugars_g: '< 0.5 g',
@@ -224,11 +232,16 @@ describe('Phase P1: CIA, Profile Compiler, Zone 2 Exchange & Silver ETL', () => 
       basis: 'per_serving',
       serving_g: 250,
       is_liquid: true,
+    }
+    expect(normalizeCatalogueRecord(serving)).toMatchObject({
+      normalized: null, quarantined: true, component_errors: ['INVALID_SERVING_OR_DENSITY'],
     })
-    expect(norm.density_assumed).toBe(true)
+    const norm = normalizeCatalogueRecord({ ...serving, density_g_per_ml: 1.25 })
+    expect(norm.density_assumed).toBe(false)
+    expect(norm.normalized.basis).toBe('per_100ml')
     expect(norm.censored_flags.sugars_g).toBe(true)
     expect(norm.censored_flags.sat_fat_g).toBe(true)
-    expect(norm.normalized.sodium_mg).toBeCloseTo((393.4 * 100) / 250, 1)
+    expect(norm.normalized.sodium_mg).toBeCloseTo((393.4 * 100) / 200, 1)
 
     const skewOut = evaluateTelemetryOutliers(
       { occurred_at: '2020-01-01T00:00:00Z', type: 'cart_snapshot', payload: { items: [] } },

@@ -135,28 +135,41 @@ export function lookupAdaptationMatrixAction(adherenceTier, trendClass) {
  * Bounded weight update: step eta=0.2 towards signal, clipped within +/-15% of current weight,
  * floored at 0.05, then re-normalized to sum 1.0.
  */
-export function computeBoundedWeightUpdate(currentWeights = {}, signals = {}) {
+export function computeBoundedWeightUpdate(currentWeights = {}, signals = {}, locked = []) {
   const keys = Object.keys(currentWeights)
   if (keys.length === 0) return { nextWeights: {}, maxDeltaPct: 0, l1Divergence: 0 }
 
-  const rawNext = {}
-  for (const k of keys) {
-    const cur = Math.max(WEIGHT_FLOOR, Number(currentWeights[k] || 0))
-    const sig = Number(signals[k] ?? 0) // positive = increase focus
-    const stepDelta = clamp(
-      WEIGHT_STEP_ETA * sig,
-      -cur * MAX_WEIGHT_DELTA_RATIO,
-      cur * MAX_WEIGHT_DELTA_RATIO,
-    )
-    rawNext[k] = Math.max(WEIGHT_FLOOR, cur + stepDelta)
+  const ranges = keys.map((key) => {
+    const w = currentWeights[key]
+    const signal = signals[key] ?? 0
+    if (!Number.isFinite(w) || w < 0 || !Number.isFinite(signal)) throw new Error('INVALID_WEIGHT')
+    const fixed = locked.includes(key)
+    const lower = fixed ? w : Math.max(WEIGHT_FLOOR, w * (1 - MAX_WEIGHT_DELTA_RATIO))
+    const upper = fixed ? w : w * (1 + MAX_WEIGHT_DELTA_RATIO)
+    return { lower, upper, raw: w * Math.exp(WEIGHT_STEP_ETA * clamp(signal, -1, 1)) }
+  })
+  const sum = (field) => ranges.reduce((s, r) => s + r[field], 0)
+  if (
+    ranges.some((r) => r.lower > r.upper) ||
+    sum('lower') > 1 + 1e-10 ||
+    sum('upper') < 1 - 1e-10
+  ) {
+    throw new Error('CLINICIAN_REVIEW_REQUIRED')
   }
-
-  const sum = Object.values(rawNext).reduce((s, v) => s + v, 0) || 1
+  const total = sum('raw')
+  const project = (r, shift) => clamp(r.raw / total - shift, r.lower, r.upper)
+  let lo = -1
+  let hi = 1
+  for (let i = 0; i < 60; i++) {
+    const shift = (lo + hi) / 2
+    if (ranges.reduce((s, r) => s + project(r, shift), 0) > 1) lo = shift
+    else hi = shift
+  }
   const nextWeights = {}
   let maxDeltaPct = 0
   let l1 = 0
   for (const k of keys) {
-    const normed = Number((rawNext[k] / sum).toFixed(4))
+    const normed = project(ranges[keys.indexOf(k)], hi)
     nextWeights[k] = normed
     const cur = Number(currentWeights[k] || 0)
     const relDelta = cur > 0 ? Math.abs(normed - cur) / cur : 0

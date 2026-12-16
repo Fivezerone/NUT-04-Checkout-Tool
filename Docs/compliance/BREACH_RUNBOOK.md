@@ -2,8 +2,18 @@
 ## NutriScore CAD Healthcare Platform — Incident Response Protocol
 
 **Governing Law:** Kenya Data Protection Act, 2019 (s. 43); Data Protection (General) Regulations, 2021  
-**Regulatory Target:** Office of the Data Protection Commissioner (ODPC), Kenya  
-**Statutory Notification Deadline:** Within 72 hours of becoming aware of the breach  
+**Draft for counsel and DPO validation**
+
+Use the [strategy report's breach assessment](../NUTRISCORE_TRANSFORMATION_STRATEGY_REPORT.md) to check applicable obligations. Start a UTC incident log at first awareness. Assign a named owner to each timer immediately.
+
+| Owner | Action | Outer time limit to track |
+|---|---|---|
+| Processor | Escalate to the controller without delay | Within 48 hours of awareness where reasonably practicable |
+| Controller and DPO | Assess risk of harm, notify ODPC without delay where required, document delay and assess subject notice | Within 72 hours of awareness |
+| Controller for a covered digital health solution | Notify the DHA CEO using HMIS 1 | Within 48 hours of awareness |
+| Same controller | Submit corrective follow-up | Within 72 hours of the DHA notification |
+
+Preserve evidence and verify the filing channel with counsel. Record decisions, submission receipts and the next update time. Run all applicable timers concurrently.
 **Severity Level:** SEV-1 (High-Risk Personal Data Compromise)  
 
 ---
@@ -53,12 +63,12 @@ The following four technical triggers are automatically classified as **Severity
 
 ```mermaid
 flowchart TD
-    T[SEV-1 Trigger Detected] --> H0[Hour 0-4: Containment & Isolation]
-    H0 --> H4[Hour 4-24: Forensic Analysis & Scope]
-    H4 --> H24{Statutory Breach Threshold Met?}
-    H24 -->|Yes| H48[Hour 24-48: ODPC Formal Filing Preparation]
-    H24 -->|No| H_Close[Document Risk Assessment in Internal Register]
-    H48 --> H72[Hour 48-72: ODPC Filing & Data Subject Notice]
+    T[First awareness] --> H0[Contain and preserve evidence]
+    T --> Escalate[Notify controller and DPO immediately]
+    Escalate --> Review[Assess exposure and applicable regimes]
+    Review --> ODPC[ODPC and subject notice assessment]
+    Review --> DHA[DHA notification and corrective follow-up]
+    Review --> Log[Document decisions and receipts]
 ```
 
 ### Phase 1: Immediate Containment (Hour 0 – Hour 4)
@@ -94,17 +104,15 @@ flowchart TD
    - Confirm whether encrypted records (`body_enc`) or plaintext derived tokens (`DPT`) were accessed.
    - If wrapped keys remained intact in `clinical.patient_keys`, records were unreadable ciphertext at rest.
 
-### Phase 3: Statutory 72-Hour Assessment (Hour 24 – Hour 48)
+### Phase 3. Assess notification obligations from awareness
 Under Section 43(1) of the Kenya Data Protection Act:
 - **Condition A:** Has personal data been accessed or acquired by an unauthorized person?
 - **Condition B:** Does the breach present a real risk of harm to the data subjects (identity theft, discrimination, reputational damage, financial loss)?
-- **Assessment Matrix:**
-  - If **Health Data** in plaintext was exposed: **Mandatory Notification to ODPC and Data Subjects**.
-  - If **Only AES-256-GCM Ciphertext** was extracted and keys remained secure: **Low Risk of Harm** — Document in Internal Incident Register, review with Legal Counsel.
+- Evaluate encryption, key exposure, reidentification, scale and likely harm. Escalate uncertainty to counsel immediately and record each notice decision.
 
-### Phase 4: Regulatory Notification & Data Subject Notice (Hour 48 – Hour 72)
-1. **Formal Filing with the ODPC:**
-   - Submit statutory notification form to `complaints@odpc.go.ke` / ODPC Online Portal.
+### Phase 4. File applicable notices and track follow-up
+1. **ODPC filing**
+   - Verify the current channel through counsel and record a receipt.
    - Form must include:
      - Nature of the breach and categories of personal data;
      - Number of data subjects and data records concerned;

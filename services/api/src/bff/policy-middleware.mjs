@@ -148,7 +148,16 @@ export class AuditUnavailableError extends Error {
 }
 
 function requiredPurpose(resource, level) {
-  if (['clinical_profile', 'dietary_profile_token', 'care_timelog'].includes(resource)) return 'C1'
+  if (
+    [
+      'clinical_profile',
+      'dietary_profile_token',
+      'care_timelog',
+      'outcome_record',
+      'hospital_digest',
+    ].includes(resource)
+  )
+    return 'C1'
   if (resource === 'telemetry_event') return 'C2'
   if (resource === 'payer_report') return level === 'member' ? 'C3' : 'C4'
   if (resource === 'retail_report') return 'C4'
@@ -206,6 +215,7 @@ export function createOpaClient({ url, timeoutMs = 800, fetchImpl = fetch } = {}
 
 function resolveGroupMode(group, enforceGroups = {}) {
   const override = enforceGroups[group] || process.env[`OPA_ENFORCE_${group}`]
+  if (process.env.NODE_ENV === 'production') return 'enforce'
   if (override === 'enforce' || override === 'true' || override === '1') return 'enforce'
   return 'shadow'
 }
@@ -217,12 +227,12 @@ export function createEnforcer({
   opa = null,
   store = null,
   legacyPdp = null,
-  relationships = { get: async () => ({ active: true, can_write: true }) },
+  relationships = { get: async () => null },
   consents = { recordsFor: async () => [] },
   grants = { activeFor: async () => null },
   enforceGroups = {},
   onShadowDiff = null,
-  region = 'KE',
+  region = '',
 } = {}) {
   return async function enforce(ctx) {
     const {
@@ -293,8 +303,8 @@ export function createEnforcer({
       },
       patient_ref: effSubjectRef || '',
       subject_is_actor:
-        Boolean(effSubjectRef && actor?.user_id && effSubjectRef === actor.user_id) ||
-        (!effSubjectRef && canonicalRole === 'role:patient'),
+        canonicalRole === 'role:patient' &&
+        Boolean(effSubjectRef && effSubjectRef === actor.user_id),
       level,
       release,
       contact,
@@ -324,10 +334,16 @@ export function createEnforcer({
     }
     const need = explicitPurpose || requiredPurpose(canonicalResource, level)
     if (need && patientRef) {
-      opaInput.consent = { records: await consents.recordsFor(patientRef, need, consentRef) }
+      opaInput.consent = {
+        records: await consents.recordsFor(patientRef, need, consentRef, tenantId),
+      }
     }
-    if (actor?.user_id) {
-      opaInput.break_glass = (await grants.activeFor(actor.user_id, patientRef)) ?? undefined
+    if (actor?.user_id && patientRef) {
+      const grant = await grants.activeFor(actor.user_id, patientRef, tenantId, opaInput.zone)
+      if (grant?.approver_id && grant.approver_id !== actor.user_id) {
+        opaInput.break_glass = grant
+        opaInput.approvals = [{ user_id: grant.approver_id }]
+      }
     }
 
     let finalDecision
@@ -412,8 +428,10 @@ export function createEnforcer({
       failClosedOnAuditErr ||
       finalDecision.obligations?.includes('AUDIT_T0_READ_FAIL_CLOSED')
 
-    const shouldAudit = !finalDecision.allow || auditAllow || (isT0 && action === 'read')
-    if (shouldAudit && typeof store?.appendCadAudit === 'function') {
+    if (finalDecision.allow && isT0 && typeof store?.appendCadAudit !== 'function') {
+      throw new AuditUnavailableError('T0 audit sink unavailable')
+    }
+    if (typeof store?.appendCadAudit === 'function') {
       try {
         await store.appendCadAudit(effectiveTenant, {
           actor_id: actor?.user_id || actor?.sub || 'anonymous',

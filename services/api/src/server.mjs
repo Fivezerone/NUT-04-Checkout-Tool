@@ -103,21 +103,32 @@ export function createApiApp(options = {}) {
       store,
       legacyPdp: pdp,
       enforceGroups: options.enforceGroups || {},
+      relationships: {
+        get: (tenant, clinician, subject) =>
+          store.treatmentRelationship?.(tenant, clinician, subject),
+      },
       grants: {
-        activeFor: async (actorId, patientRef) =>
-          (await store.getActiveBreakGlassForActor?.(actorId, patientRef)) ?? null,
+        activeFor: (actor, subject, tenant, zone) =>
+          store.activeGrant?.(actor, subject, tenant, zone),
       },
       consents: {
-        recordsFor: async (patientRef, _need, consentRef) => {
+        recordsFor: async (patientRef, need, consentRef, tenant) => {
           const records = []
           const nowMs = Date.now()
           const pushNormalized = (rec) => {
-            if (!rec) return
+            if (
+              !rec ||
+              !tenant ||
+              rec.tenant_id !== tenant ||
+              rec.patient_ref !== patientRef ||
+              normalizePurpose(rec.purpose) !== need
+            )
+              return
             const active =
+              rec.state === 'active' &&
               !rec.revoked_at &&
-              (!rec.expires_at ||
-                Number.isNaN(Date.parse(rec.expires_at)) ||
-                Date.parse(rec.expires_at) > nowMs)
+              Date.parse(rec.granted_at) <= nowMs &&
+              (!rec.expires_at || Date.parse(rec.expires_at) > nowMs)
             records.push({
               purpose: normalizePurpose(rec.purpose) || rec.purpose,
               active,
@@ -132,8 +143,8 @@ export function createApiApp(options = {}) {
           if (consentRef) {
             pushNormalized(await consentService.getConsent(consentRef))
           }
-          if (patientRef && typeof store.listConsentsByPatient === 'function') {
-            const rows = await store.listConsentsByPatient(patientRef)
+          if (!consentRef && patientRef && typeof store.listConsentsByPatient === 'function') {
+            const rows = await store.listConsentsByPatient(patientRef, tenant)
             for (const row of rows || []) pushNormalized(row)
           }
           return records
@@ -236,6 +247,9 @@ export function createApiApp(options = {}) {
             email: claims.email,
             tenant_id: claims.tenantId,
             app_role: claims.appRole,
+            org_kind: claims.orgKind,
+            org_id: claims.orgId,
+            roles: claims.roles,
             lic_ok: claims.licOk,
             acr: claims.acr,
             amr: claims.amr,
@@ -350,6 +364,7 @@ export function createApiApp(options = {}) {
         actor,
         resource: 'consent',
         action: 'create',
+        subjectRef: actor.user_id,
         tenantId: actor.tenant_id,
       })
       if (!dec) return
@@ -377,7 +392,7 @@ export function createApiApp(options = {}) {
             const registered = await consentService.registerConsent({
               ...body,
               patient_ref: isPatient ? actor.user_id : body.patient_ref || actor.user_id,
-              tenant_id: actor.tenant_id || body.tenant_id || null,
+              tenant_id: actor.tenant_id,
             })
             res.writeHead(200, { 'Content-Type': 'application/json' })
             res.end(JSON.stringify({ ok: true, consent: registered }))
@@ -407,6 +422,7 @@ export function createApiApp(options = {}) {
         actor,
         resource: 'consent',
         action: 'revoke',
+        subjectRef: actor.user_id,
         tenantId: actor.tenant_id,
       })
       if (!dec) return
@@ -434,9 +450,8 @@ export function createApiApp(options = {}) {
               return
             }
             if (
-              !isPatient &&
-              existing.tenant_id &&
-              actor.tenant_id &&
+              !existing.tenant_id ||
+              !actor.tenant_id ||
               String(existing.tenant_id) !== String(actor.tenant_id)
             ) {
               sendProblem(res, {
@@ -446,7 +461,7 @@ export function createApiApp(options = {}) {
               })
               return
             }
-            const revoked = await consentService.revokeConsent(body.consent_ref, body.revoked_at)
+            const revoked = await consentService.revokeConsent(body.consent_ref)
             res.writeHead(200, { 'Content-Type': 'application/json' })
             res.end(JSON.stringify({ ok: true, consent: revoked }))
           } catch (err) {
@@ -475,6 +490,7 @@ export function createApiApp(options = {}) {
         actor,
         resource: 'consent',
         action: 'read',
+        subjectRef: actor.user_id,
         tenantId: actor.tenant_id,
       })
       if (!dec) return
@@ -482,7 +498,7 @@ export function createApiApp(options = {}) {
       const consentRef = parts[parts.length - 1]
       try {
         const consent = await consentService.getConsent(consentRef)
-        if (!consent) {
+        if (!consent || !actor.tenant_id || consent.tenant_id !== actor.tenant_id) {
           res.writeHead(404, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ error: 'Consent record not found' }))
           return
@@ -496,7 +512,7 @@ export function createApiApp(options = {}) {
           })
           return
         }
-        const active = await consentService.hasActiveConsent(consentRef, 'C2')
+        const active = await consentService.hasActiveConsent(consentRef, consent.purpose)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true, consent, active }))
       } catch (err) {

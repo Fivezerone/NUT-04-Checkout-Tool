@@ -67,13 +67,15 @@ describe("4. Flyout Advisory Alert Rendering & Evaluation (Zero Condition String
     expect(sharedUiSrc).not.toContain("prof.potassium_mg > 200.0");
   });
 
-  it("background.js computeDptAdvisories evaluates numerical DPT thresholds against active_dpt_bounds", () => {
+  it("evaluates numerical DPT thresholds using the active retailer lease for eligible products", () => {
     expect(backgroundSrc).toContain("async function computeDptAdvisories(");
-    expect(backgroundSrc).toContain("active_dpt_bounds");
+    expect(backgroundSrc).toContain("self.NutriDevice?.activeBounds(retailer)");
+    expect(backgroundSrc).not.toContain("active_dpt_bounds");
+    expect(backgroundSrc).toContain('result.canDisplayGrade && ["VERIFIED", "HIGH_CONFIDENCE"].includes(result.validationStatus)');
     expect(backgroundSrc).toContain("sodium_mg_per_100g_max");
     expect(backgroundSrc).toContain("sugars_g_per_100g_max");
     expect(backgroundSrc).toContain("sat_fat_g_per_100g_max");
-    expect(backgroundSrc).toContain("result.diseaseWarnings = await computeDptAdvisories");
+    expect(backgroundSrc).toContain("result.diseaseWarnings = eligible ? await computeDptAdvisories");
   });
 
   it("content.js triggers rescan on uiTheme, settings_live, or user_preferences changes", () => {

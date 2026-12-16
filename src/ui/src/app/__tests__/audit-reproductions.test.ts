@@ -14,7 +14,7 @@
  *   - A4: F-03 (Audit Trail false assurance on empty/unverified data) -> Phase 2
  *   - A5: F-04 (Fail-open grade fallbacks in sidepanel, shopper, callout, badge) -> Phase 3
  *   - A6: F-08 (In-page flyout Shadow DOM Tab trap & focus theft) -> Phase 3
- *   - A7: F-12 (3-calendar-month retention boundary & multi-store purge) -> Phase 6
+ *   - A7: F-12 (90-day retention boundary & multi-store purge) -> Phase 6
  *   - A8: F-13 (REST client absolute URL & error propagation) -> Phase 2
  *   - A9: F-05 (Client-simulated link code & crypto-shredding flows) -> Phase 2
  */
@@ -23,15 +23,15 @@ import { describe, it, expect } from 'vitest'
 import { readFileSync, existsSync, readdirSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 import { verifyAuditHashChain } from '../../cad/views/AuditLogView'
-import { retentionCutoff, RETENTION_MONTHS } from '../lib/timeframes'
-import { subMonths, startOfDay } from 'date-fns'
+import { retentionCutoff } from '../lib/timeframes'
+import { getRetentionCutoff } from '../lib/db/cart'
 
 const ROOT = resolve(__dirname, '../../../../..')
 
 describe('Appendix A: Pre-Fix Audit Reproductions', () => {
   // A1: Colour utilities (F-01) - CLOSED in Phase 1
   it('A1: built CSS generates rules for custom colour utilities', () => {
-    const extAssets = resolve(ROOT, 'dist/extension/assets')
+    const extAssets = resolve(ROOT, 'dist-ui/extension/assets')
     const cssFiles = existsSync(extAssets)
       ? readdirSync(extAssets).filter((f) => f.endsWith('.css')).map((f) => join(extAssets, f))
       : []
@@ -101,13 +101,14 @@ describe('Appendix A: Pre-Fix Audit Reproductions', () => {
   })
 
   // A7: Retention boundary (F-12) - CLOSED in Phase 6
-  it('A7: retention cutoff is calendar-month based (3 calendar months), not a fixed 90-day approximation', () => {
-    const cartDbSrc = readFileSync(resolve(ROOT, 'src/ui/src/app/lib/db/cart.ts'), 'utf8')
-    const backgroundSrc = readFileSync(resolve(ROOT, 'src/extension/background.js'), 'utf8')
-
-    // Pre-fix code uses Date.now() - RETENTION_90_DAYS_MS or (90 * 24 * 60 * 60 * 1000)
-    expect(cartDbSrc).not.toMatch(/RETENTION_90_DAYS_MS/)
-    expect(backgroundSrc).not.toMatch(/90 \* 24 \* 60 \* 60 \* 1000/)
+  it('A7: retention uses exactly 90 elapsed days across the leap-year boundary', () => {
+    const now = new Date('2024-05-01T12:34:56.789Z')
+    const cutoff = Date.parse('2024-02-01T12:34:56.789Z')
+    expect(retentionCutoff(now)).toBe(cutoff)
+    expect(getRetentionCutoff(now)).toBe(cutoff)
+    const background = readFileSync(resolve(ROOT, 'src/extension/background.js'), 'utf8')
+    expect(background).toMatch(/function computeRetentionCutoff\([^{}]+\{\s*return base\.getTime\(\) - 90 \* 86_400_000;/)
+    expect(background).toContain('purgeLedgerOlderThan(computeRetentionCutoff())')
   })
 
   // A8: REST client (F-13) - CLOSED in Phase 2

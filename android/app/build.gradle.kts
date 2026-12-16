@@ -16,6 +16,12 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0.0"
+        val exchange = providers.environmentVariable("NUT_ANDROID_ORIGIN").orNull.orEmpty()
+        val pin = providers.environmentVariable("NUT_ANDROID_ED25519_X").orNull.orEmpty()
+        require(exchange.isEmpty() || Regex("https://[a-zA-Z0-9.-]+(:[0-9]+)?").matches(exchange))
+        require(pin.isEmpty() || Regex("[A-Za-z0-9_-]{43}").matches(pin))
+        buildConfigField("String", "EXCHANGE", "\"$exchange\"")
+        buildConfigField("String", "DPT_PIN", "\"$pin\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -23,6 +29,16 @@ android {
         }
     }
 
+    sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/nutriscore"))
+    val releaseStore = providers.environmentVariable("NUT_ANDROID_STORE").orNull
+    if (releaseStore != null) {
+        signingConfigs.create("production") {
+            storeFile = file(releaseStore)
+            storePassword = providers.environmentVariable("NUT_ANDROID_STORE_PASSWORD").get()
+            keyAlias = providers.environmentVariable("NUT_ANDROID_KEY_ALIAS").get()
+            keyPassword = providers.environmentVariable("NUT_ANDROID_KEY_PASSWORD").get()
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -31,7 +47,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug") // Placeholder for development
+            signingConfig = signingConfigs.findByName("production")
         }
         debug {
             isMinifyEnabled = false
@@ -40,6 +56,7 @@ android {
     }
 
     buildFeatures {
+        buildConfig = true
         compose = true
     }
 
@@ -60,6 +77,8 @@ android {
 }
 
 dependencies {
+    implementation("androidx.activity:activity-compose:1.9.0")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation(project(":core:model"))
     implementation(project(":core:designsystem"))
     implementation(project(":core:database"))

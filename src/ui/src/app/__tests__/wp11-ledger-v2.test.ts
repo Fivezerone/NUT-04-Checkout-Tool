@@ -142,11 +142,24 @@ class FakeLedgerStore {
 }
 
 function createFakeLedgerDb(store: FakeLedgerStore) {
+  const settings = new Map<string, unknown>()
+  const stores = {
+    shopping_ledger: store,
+    telemetry_queue: new FakeLedgerStore(),
+    user_settings: {
+      async get(key: string) { return settings.get(key) },
+      async put(value: unknown, key: string) { settings.set(key, value) },
+      async delete(key: string) { settings.delete(key) },
+    },
+  }
   return {
-    objectStoreNames: { contains: (n: string) => n === 'shopping_ledger' },
-    transaction: (_name: string, _mode: string) => ({
+    objectStoreNames: { contains: (name: string) => Object.hasOwn(stores, name) },
+    transaction: (names: string | string[], _mode: string) => ({
       store,
-      objectStore: () => store,
+      objectStore(name: keyof typeof stores) {
+        if (![names].flat().includes(name)) throw new Error('Store outside transaction')
+        return stores[name]
+      },
       done: Promise.resolve(),
     }),
     getFromIndex: async (_s: string, idx: string, key: any) => {
@@ -542,8 +555,18 @@ describe('WP-11: Ledger v2 (ns.ledger.v2, E-08, E-09, E-10, E-13)', () => {
 
       const row = all[0] as LedgerRow
       expect(row.clientSeq).toBeGreaterThan(0)
-      expect(row.cartEpisodeId).toMatch(/^ep-/)
+      expect(row.cartEpisodeId).toMatch(/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i)
       expect(row.versions.scoring).toBe('v5')
+
+      const firstSeq = row.clientSeq
+      const episode = row.cartEpisodeId
+      await applyCartSnapshot('NAIVAS', [item, { ...item, productId: 'seq-item-2' }])
+      const next = await fakeStore.getAll()
+      expect(next).toHaveLength(2)
+      for (const entry of next) {
+        expect(entry.cartEpisodeId).toBe(episode)
+        expect(entry.clientSeq).toBeGreaterThan(firstSeq)
+      }
     })
   })
 

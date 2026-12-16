@@ -74,6 +74,8 @@ export function projectHospitalDigest(raw) {
       start: raw.window?.start || null,
       end: raw.window?.end || null,
       interval_days_d: Number(raw.window?.interval_days_d ?? 7),
+      watermark: raw.window?.watermark ?? null,
+      current: raw.window?.current === true,
     },
     adherence: {
       status: raw.adherence?.status || 'insufficient_data',

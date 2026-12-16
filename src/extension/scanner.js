@@ -300,17 +300,20 @@ class NutriScanner {
 
   async _score(batch) {
     if (this._checkBreaker(batch)) return;
+    const page = location.href;
     return new Promise(resolve => {
       const payloads = batch.map(c => ({ product_name: c.item?.name || c.item?.product_name, retailer_product_id: c.item?.id || c.item?.retailer_product_id, price: c.item?.price, url: c.item?.url, name_hash: c.item?.name_hash }));
       const timer = this._scheduleRpcTimeout(batch, resolve);
       this._safeSend({ action: "CHECK_PRODUCT_SCORES_BATCH", retailer: this._adapter.getRetailerCode(), payloads, trace: { id: batch._id } }, (response) => {
         if (timer) clearTimeout(timer);
+        if (page !== location.href || response?.error === "ROUTE_EXCLUDED") { resolve(); return; }
         self.NutriObs?.measure("sw_rpc_ms", batch._rStart);
         try {
           if (!response?.ok) { self.NutriObs?.count("sw_rpc_fail", 1); this._breaker?.recordFailure(); }
           else this._breaker?.recordSuccess();
           const results = response?.ok ? (response.response?.results || []) : [];
           batch.forEach((c, i) => {
+            if (c.el?.isConnected === false) return;
             const r = results[i];
             if (!r || (r.status === "error" && r.retryable)) { this._retryLater(c); return; }
             const product = (r.status === "SUCCESS" && r.data) ? r.data : (r.data || r);
@@ -320,7 +323,7 @@ class NutriScanner {
           });
         } catch {
           this._breaker?.recordFailure();
-          o?.count("eval_error", 1);
+          self.NutriObs?.count("eval_error", 1);
           batch.forEach((c) => this._retryLater(c));
         }
         resolve();

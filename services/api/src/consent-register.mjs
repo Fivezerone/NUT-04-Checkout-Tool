@@ -12,8 +12,6 @@ const PURPOSE_MAPPINGS = {
   de_identified_aggregates: 'C4',
 }
 
-const MAX_C3_DURATION_MS = 366 * 24 * 60 * 60 * 1000
-
 export function normalizePurpose(purpose) {
   if (RETIRED_PURPOSES.has(purpose)) return null
   if (STATUTORY_PURPOSES.has(purpose)) return purpose
@@ -74,7 +72,7 @@ export class ConsentRegisterService {
         : []
 
     if (normPurpose === 'C3') {
-      if (recipients.length === 0) {
+      if (recipients.length !== 1) {
         const err = new Error(
           'C3_RECIPIENT_REQUIRED: Payer sharing (C3) requires a named recipient_ref or recipients[]',
         )
@@ -92,7 +90,16 @@ export class ConsentRegisterService {
       }
       const grantedMs = entry.granted_at ? new Date(entry.granted_at).getTime() : Date.now()
       const expMs = new Date(entry.expires_at).getTime()
-      if (Number.isNaN(expMs) || expMs <= grantedMs || expMs - grantedMs > MAX_C3_DURATION_MS) {
+      const anniversary = new Date(grantedMs)
+      const month = anniversary.getUTCMonth()
+      anniversary.setUTCFullYear(anniversary.getUTCFullYear() + 1)
+      if (anniversary.getUTCMonth() !== month) anniversary.setUTCDate(0)
+      if (
+        !Number.isFinite(grantedMs) ||
+        !Number.isFinite(expMs) ||
+        expMs <= grantedMs ||
+        expMs > anniversary.getTime()
+      ) {
         const err = new Error(
           'C3_EXPIRY_INVALID: Payer sharing (C3) expiry must be between granted_at and 12 months',
         )
@@ -104,6 +111,7 @@ export class ConsentRegisterService {
 
     const saved = await this.store.saveConsent({
       ...entry,
+      schema: 'ConsentReceipt/2',
       purpose: normPurpose,
       recipient_ref: recipients[0] || null,
       recipients,
@@ -141,7 +149,8 @@ export class ConsentRegisterService {
     // Authoritative store lookup — throws if store unreachable (fail-closed)
     const record = await this.store.getConsent(consentRef)
 
-    if (!record) return false
+    if (!record || (record.state && record.state !== 'active')) return false
+    if (options.tenantId && String(record.tenant_id) !== String(options.tenantId)) return false
     if (subjectRef && record.patient_ref !== subjectRef) return false
     if (recipientRef) {
       const recips = Array.isArray(record.recipients) ? record.recipients : []
@@ -153,13 +162,13 @@ export class ConsentRegisterService {
 
     if (record.expires_at) {
       const expTime = new Date(record.expires_at).getTime()
-      if (!Number.isNaN(expTime) && expTime <= now) {
+      if (!Number.isFinite(expTime) || expTime <= now) {
         return false
       }
     }
 
     const grantedTime = new Date(record.granted_at).getTime()
-    if (!Number.isNaN(grantedTime) && grantedTime > now) {
+    if (!Number.isFinite(grantedTime) || grantedTime > now) {
       return false
     }
 

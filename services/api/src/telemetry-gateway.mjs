@@ -2,6 +2,7 @@
 // Telemetry Ingestion Gateway (Blueprint §3.3 N3; Invariants G-02, G-03, T-08)
 
 import { generateUlid, isValidUlid } from './ulid.mjs'
+import { eventProof } from './exchange/event-proof.mjs'
 
 export const MAX_BATCH_EVENTS = 100
 export const MAX_BATCH_BYTES = 256 * 1024 // 256 KB
@@ -9,21 +10,9 @@ export const MAX_DEVICE_RATE_PER_SEC = 20
 export const MAX_CLOCK_SKEW_MS = 24 * 60 * 60 * 1000 // 24 hours
 export const MAX_QUEUE_DEPTH_THRESHOLD = 5000
 
-export const ALLOWED_SCHEMAS = new Set(['nutriscore.telemetry/1.1', 'nutriscore.telemetry/1.0'])
+export const ALLOWED_SCHEMAS = new Set(['nutriscore.telemetry/2.0'])
 const ALLOWED_REASON_CLASSES = new Set(['safety_hard', 'clinical_soft', 'confidence_low'])
-const CANONICAL_EVENT_TYPES = new Set([
-  'session_start',
-  'session_end',
-  'product_impression',
-  'warning_shown',
-  'add_to_cart_blocked',
-  'add_to_cart_overridden',
-  'substitution_offered',
-  'substitution_accepted',
-  'cart_snapshot',
-  'checkout_completed',
-  'consent_changed',
-])
+const CANONICAL_EVENT_TYPES = new Set(['cart_snapshot', 'checkout_completed'])
 const FORBIDDEN_TELEMETRY_KEY_RE =
   /^(?:sodium|sugars|free_sugars|sat_?fat|potassium|phosphorus|diagnosis|diagnoses|condition|icd10|hba1c|patient_uuid|constraint_max|constraint_min)$/i
 
@@ -195,26 +184,8 @@ export class TelemetryGatewayService {
       throw error
     }
 
-    // 3. Batch Idempotency-Key Check
-    const idempotencyKey = headers['idempotency-key'] || headers['Idempotency-Key']
-    if (idempotencyKey) {
-      try {
-        const cached = await this.store.getIdempotentBatch(idempotencyKey)
-        if (cached) {
-          return {
-            status: 200,
-            cached: true,
-            body: cached.response_body,
-          }
-        }
-      } catch (err) {
-        // If DB down, fail closed
-        const error = new Error('Database unreachable during idempotency check')
-        error.statusCode = 503
-        error.retryAfter = 30
-        throw error
-      }
-    }
+    // Never serve a batch response before verifying the current receipt and device.
+    // Durable event IDs provide retry idempotence across process restarts.
 
     // 4. Backpressure & Queue Depth Check
     const queueDepth = this.store.getQueueDepth()
@@ -226,11 +197,7 @@ export class TelemetryGatewayService {
       throw error
     }
 
-    // Check shadow mode
-    const isShadow =
-      headers['x-ns-shadow'] === '1' ||
-      headers['X-NS-Shadow'] === '1' ||
-      headers['x-ns-shadow'] === 'true'
+    const isShadow = process.env.NUT_TELEMETRY_MODE !== 'live'
 
     const resultsMap = new Map()
     const validEventsToIngest = []
@@ -240,7 +207,7 @@ export class TelemetryGatewayService {
       const eventId = ev?.event_id || 'unknown'
 
       // (a) Schema Check
-      const schemaCheck = this.validateEventSchema(ev)
+      const schemaCheck = this.validateEventSchema(ev, { strictEventTypes: true })
       if (!schemaCheck.valid) {
         this.metrics.eventsRejected.SCHEMA++
         resultsMap.set(eventId, {
@@ -252,7 +219,10 @@ export class TelemetryGatewayService {
         continue
       }
 
-      // (b) Clock Skew Check (<= 24h past or future)
+      if (!eventProof(ev)) {
+        resultsMap.set(eventId, { event_id: eventId, status: 'rejected', code: 'BINDING' })
+        continue
+      }
       const occurredTime = new Date(ev.occurred_at).getTime()
       if (Math.abs(now - occurredTime) > MAX_CLOCK_SKEW_MS) {
         this.metrics.eventsRejected.SKEW++
@@ -343,15 +313,6 @@ export class TelemetryGatewayService {
     const responsePayload = {
       batch_id: batchId,
       results: orderedResults,
-    }
-
-    // Save in batch idempotency store if key was provided
-    if (idempotencyKey) {
-      try {
-        await this.store.saveIdempotentBatch(idempotencyKey, batchId, responsePayload)
-      } catch {
-        // Log or ignore non-fatal idempotency save failure
-      }
     }
 
     return {

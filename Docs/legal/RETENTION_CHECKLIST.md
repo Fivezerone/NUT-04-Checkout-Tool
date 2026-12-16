@@ -7,29 +7,28 @@
 
 | Instrument | Relevant provision | Status |
 |---|---|---|
-| Kenya Data Protection Act 2019 | s.46 — retention of personal data | ⬜ Counsel review required |
-| Health Information Management Regulations 2024 | Reg 24 — retention of health records | ⬜ Counsel review required |
+| Kenya Data Protection Act 2019 | Section 39, data minimization and retention | Counsel to confirm each purpose |
+| LN 76, regulation 15 | System archiving, notice and cessation | Counsel to confirm covered records and trigger dates |
 | Kenyan Ministry of Health guidelines | Electronic health record retention | ⬜ Identify applicable guidance |
 
-## Implemented defaults
+## Engineering defaults pending legal classification
+
+See the [strategy report on retention and rights](../NUTRISCORE_TRANSFORMATION_STRATEGY_REPORT.md). Record the last update, subject status, notice, archive date, legal hold and disposition authority for each covered class.
 
 | Data category | Retention | Enforced by |
 |---|---|---|
-| Shopping ledger (device/IndexedDB) | 90 days | Client-side `ledger-retention` alarm |
-| Clinical targets, consents (server) | `CLINICAL_RETENTION_YEARS` years (default 20) | `retain_until` column + DB guard trigger |
+| Shopping ledger on device | At most 90 elapsed days | Read cutoff plus scheduled deletion and startup cleanup |
+| Clinical targets and consents on server | Class-specific schedule pending counsel | Review existing 20-year configuration against the applicable trigger date |
+| Order and event evidence on server | Unresolved | Approve a separate minimization, deletion and correction schedule before live ingestion |
 | Audit log | Append-only, indefinite | `BEFORE DELETE` policy revocation |
 | Crypto-shredded (erased) records | Key deleted; ciphertext retained | Existing shredding function (R7) |
 
 ## Questions for counsel
 
-1. Does the 20-year default for clinical health records comply with Reg 24 for
-   this category of application (retailer shopping data used for clinical guidance)?
-2. Does the 90-day client-side purge create any conflict with the server-side
-   20-year retention (they hold different data — device ledger vs. clinical targets)?
-3. Is crypto-shredding an acceptable erasure mechanism under DPA s.46 and the
-   right to erasure?
-4. Are there any sector-specific shorter retention limits for nutritional data
-   that override the general 20-year health-record rule?
+1. Which System records use the 20-year period from last update for a presumed-living subject? Confirm the post-death period, notice and cessation process.
+2. What minimum server evidence is necessary once the device ledger expires?
+3. How must key destruction, retained ciphertext and restored backups be handled for an erasure request?
+4. Who approves and tests each schedule before processing starts?
 
 ## Sign-off
 

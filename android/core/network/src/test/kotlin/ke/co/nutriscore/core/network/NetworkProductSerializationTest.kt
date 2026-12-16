@@ -41,7 +41,7 @@ class NetworkProductSerializationTest {
         assertEquals("NAIVAS_99182", domain.productId)
         assertEquals(Retailer.NAIVAS, domain.retailer)
         assertEquals(PackagingUnit.ML, domain.packSizeUnit)
-        assertEquals(70.00, domain.currentPriceKes, 0.001)
+        assertEquals(70.00, requireNotNull(domain.currentPriceKes), 0.001)
         assertEquals(NutriScoreGrade.A, domain.nutriscoreGrade)
         assertEquals(4.8, domain.nutrients.sugarsG ?: 0.0, 0.001)
         assertEquals(48.0, domain.nutrients.effectiveSodiumMg ?: 0.0, 0.001)

@@ -25,7 +25,9 @@ export function validateDeclarativeSelectorSpec(spec) {
     return { valid: false, reason: 'Spec must be an object' }
   }
   const serialized = JSON.stringify(spec)
-  if (SCRIPT_TOKEN_RE.test(serialized)) {
+  if (serialized.length > 16384 ||
+      /"(__proto__|prototype|constructor|on[a-z]+|script|eval|html|url)"\s*:/i.test(serialized) ||
+      /:has\(|:visited|:host|@import|url\s*\(/i.test(serialized) || SCRIPT_TOKEN_RE.test(serialized)) {
     return { valid: false, reason: 'Executable or script token forbidden in selector manifest' }
   }
   if (Array.isArray(spec.id)) {
@@ -47,6 +49,10 @@ export function validateDeclarativeSelectorSpec(spec) {
 export async function verifySelectorManifest(signedBundle, jwk) {
   if (!signedBundle || !signedBundle.manifest || !signedBundle.signature || !jwk) {
     return { valid: false, code: 'MISSING_MANIFEST_OR_KEY' }
+  }
+  if (!jwk.kid || jwk.kid !== signedBundle.kid || jwk.crv !== 'Ed25519' ||
+      !(Date.parse(signedBundle.manifest.expires_at) > Date.now())) {
+    return { valid: false, code: 'UNTRUSTED_OR_EXPIRED' }
   }
   const check = validateDeclarativeSelectorSpec(signedBundle.manifest)
   if (!check.valid) {

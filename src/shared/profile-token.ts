@@ -73,6 +73,11 @@ export const CODEX_EU_ALLERGENS: readonly AllergenCode[] = Object.freeze([
 ])
 
 export interface ProfileTokenClaims {
+  schema?: string
+  bounds?: Record<string, number>
+  lease_until?: number
+  c2?: string | null
+  kid?: string
   iss: string
   aud: `ext:${string}` | string // e.g. ext:carrefour, ext:naivas, ext:quickmart
   sub: string // Shopper_ID, pairwise per retailer and epoch
@@ -183,6 +188,64 @@ export function lintProfileToken(claims: ProfileTokenClaims | Record<string, any
         scanForForbiddenPatterns(v, `${path}.${k}`)
       }
     }
+  }
+
+  if (claims.schema === 'Dietary_Profile_Token/2') {
+    const allowed = [
+      'iss',
+      'sub',
+      'schema',
+      'aud',
+      'iat',
+      'nbf',
+      'exp',
+      'lease_until',
+      'jti',
+      'profile_ver',
+      'bounds',
+      'c2',
+      'kid',
+      'cnf',
+    ]
+    if (
+      Object.keys(claims).length !== allowed.length ||
+      Object.keys(claims).some((k) => !allowed.includes(k))
+    )
+      errors.push('Unexpected projection fields')
+    if (
+      !/^(ext|android):(naivas|quickmart|carrefour)$/.test(claims.aud) ||
+      !/^[\w-]{43}$/.test(claims.cnf?.jkt ?? '') ||
+      Object.keys(claims.cnf ?? {}).length !== 1 ||
+      !Number.isSafeInteger(claims.profile_ver) ||
+      claims.profile_ver < 1 ||
+      ![claims.sub, claims.kid, claims.jti].every((v) => typeof v === 'string' && v.length > 0) ||
+      (claims.c2 !== null && (typeof claims.c2 !== 'string' || !claims.c2.length))
+    )
+      errors.push('Invalid projection binding')
+    const lease = claims.lease_until ?? 0
+    if (
+      ![claims.iat, claims.nbf, claims.exp, lease].every(Number.isSafeInteger) ||
+      claims.iat !== claims.nbf ||
+      claims.exp > claims.iat + 900 ||
+      lease <= claims.iat ||
+      lease > claims.exp ||
+      lease > claims.iat + 300
+    )
+      errors.push('Invalid projection lifetime')
+    if (
+      !claims.bounds ||
+      typeof claims.bounds !== 'object' ||
+      Array.isArray(claims.bounds) ||
+      Object.entries(claims.bounds).some(
+        ([key, value]) =>
+          !/^(sodium_mg|sugars_g|sat_fat_g|potassium_mg)_per_100g_max$/.test(key) ||
+          typeof value !== 'number' ||
+          !Number.isFinite(value) ||
+          value < 0,
+      )
+    )
+      errors.push('Invalid projection bounds')
+    return { valid: errors.length === 0, errors }
   }
 
   scanForForbiddenPatterns(claims, 'claims')
@@ -446,17 +509,21 @@ export async function verifyProfileToken(
       error: `Audience mismatch: expected '${options.expectedAudience}', got '${claims.aud}'`,
     }
   }
-  if (!claims.aud || !claims.aud.startsWith('ext:')) {
+  const deviceProjection = claims.schema === 'Dietary_Profile_Token/2'
+  if (deviceProjection ? !options.expectedAudience : !claims.aud?.startsWith('ext:')) {
     return {
       valid: false,
       code: 'WRONG_AUDIENCE',
-      error: `Audience '${claims.aud}' must be prefixed with 'ext:'`,
+      error: 'A trusted audience is required',
     }
   }
 
   // 7. Temporal checks (nbf, exp with clock skew)
   const now = options.now ?? Math.floor(Date.now() / 1000)
-  const skew = options.clockSkewS ?? 60
+  const skew = deviceProjection ? 0 : (options.clockSkewS ?? 60)
+  if (deviceProjection && now >= (claims.lease_until ?? 0)) {
+    return { valid: false, code: 'TOKEN_EXPIRED', error: 'Device lease expired' }
+  }
 
   if (claims.nbf && now < claims.nbf - skew) {
     return {
@@ -503,11 +570,14 @@ export async function verifyProfileToken(
   }
 
   // 10. DPoP device key thumbprint binding check
-  if (claims.cnf?.jkt && options.deviceJkt && claims.cnf.jkt !== options.deviceJkt) {
+  if (
+    (deviceProjection && !options.deviceJkt) ||
+    (claims.cnf?.jkt && options.deviceJkt && claims.cnf.jkt !== options.deviceJkt)
+  ) {
     return {
       valid: false,
       code: 'DPOP_BINDING_MISMATCH',
-      error: `DPoP jkt binding mismatch: token requires '${claims.cnf.jkt}', device provided '${options.deviceJkt}'`,
+      error: 'DPoP key binding required',
     }
   }
 

@@ -1,125 +1,157 @@
 // services/api/src/analytics/recommender.mjs
-// Two-Stage Recommender (Clinical Gate + Affordability/Stock Reranking),
-// Invariants I1, I3, P7 Sponsorship Separation, and Thompson Sampling >= 90% CG Floor.
+// Clinical eligibility precedes neutral ranking. Advertising is disabled in the pilot.
 // References: Spec §4.3; Principle P7; AGENTS.md Rule 4.
 
 export const MIN_CLINICAL_WEIGHT_WC = 0.4
 export const THOMPSON_CG_FLOOR = 0.9
 export const MAX_SPONSORED_PER_3 = 1
-export const MAX_SPONSORED_RANK_DELTA = 0.03
+export const MAX_SPONSORED_RANK_DELTA = 0
 
 const VERIFIED_STATES = new Set(['VERIFIED', 'HIGH_CONFIDENCE'])
 
-function deterministicBetaSample(alpha, beta, seed = 0.5) {
-  // Deterministic bounded posterior mean + exploration jitter centered around Thompson mean
-  const mean = alpha / Math.max(1e-6, alpha + beta)
-  const spread = Math.sqrt((alpha * beta) / ((alpha + beta) ** 2 * (alpha + beta + 1)))
-  return Math.max(0, Math.min(1, mean + (seed - 0.5) * 2 * spread))
-}
-
-/**
- * Recommends safe, verified swap candidates strictly respecting:
- *  - I1/I3: review_state >= VERIFIED, zero hard-exclusion conflicts, price <= 1.35x, lower clinical penalty
- *  - w_c >= 0.40 clinical utility floor
- *  - P7: sponsorship never affects eligibility; capped <=1 in 3 and <=3% score delta.
- */
 export function recommendSwaps({
   originItem,
   candidates = [],
-  hardExclusions = [], // e.g. ['peanuts', 'gluten']
-  clinicalPenaltyFn, // (item) => number >= 0 (lower is healthier)
-  weights = { w_c: 0.55, w_p: 0.3, w_s: 0.15 },
-  thompsonSeed = 0.5,
+  hardExclusions = [],
+  clinicalPenaltyFn,
+  budgetMinor,
+  strictBudget = false,
+  inflation28d = 0,
   limit = 3,
+  now = Date.now(),
 } = {}) {
-  const wc = Number(weights.w_c ?? 0.55)
-  if (wc < MIN_CLINICAL_WEIGHT_WC) {
-    throw new Error(`CLINICAL_WEIGHT_VIOLATION: w_c=${wc} must be >= ${MIN_CLINICAL_WEIGHT_WC}`)
-  }
-  const wp = Number(weights.w_p ?? 0.3)
-  const ws = Number(weights.w_s ?? 0.15)
-  const weightNorm = wc + wp + ws || 1
-
-  const originPenalty = clinicalPenaltyFn
-    ? clinicalPenaltyFn(originItem)
-    : Number(originItem.fsa_points ?? 10)
-  const originPrice = Math.max(1, Number(originItem.price_minor || 100))
-  const exclSet = new Set(hardExclusions.map((x) => String(x).toLowerCase()))
-
-  // Stage 1: Strict Clinical Eligibility & Safety Gate (INSENSITIVE TO SPONSORED FLAGS)
-  const eligible = []
-  for (const cand of candidates) {
-    if (!cand || cand.sku_id === originItem.sku_id) continue
-    if (!cand.in_stock) continue
-    if (!VERIFIED_STATES.has(String(cand.review_state || '').toUpperCase())) continue
-    const candAllergens = (cand.allergens || []).map((a) => String(a).toLowerCase())
-    if (candAllergens.some((a) => exclSet.has(a))) continue
-    if (Number(cand.price_minor || 0) > originPrice * 1.35) continue
-
-    const candPenalty = clinicalPenaltyFn ? clinicalPenaltyFn(cand) : Number(cand.fsa_points ?? 10)
-    const cgRatio =
-      originPenalty > 0
-        ? Math.max(0, (originPenalty - candPenalty) / originPenalty)
-        : candPenalty < originPenalty
-          ? 1
-          : 0
-    if (candPenalty >= originPenalty) continue // Must strictly improve clinical profile
-
-    eligible.push({
-      cand,
-      candPenalty,
-      cgRatio,
-    })
-  }
-
-  if (!eligible.length) return []
-  const maxCg = Math.max(...eligible.map((e) => e.cgRatio), 1e-6)
-
-  // Stage 2: Utility Ranking + P7 Sponsorship Caps & Thompson 90% CG Floor
-  const scored = eligible.map((entry) => {
-    const { cand, cgRatio } = entry
-    const normalizedCg = cgRatio / maxCg
-    const priceDiffRatio = Math.max(
-      0,
-      1 - Number(cand.price_minor || originPrice) / (originPrice * 1.35),
+  const valid = (p) =>
+    p &&
+    p.sku_id &&
+    p.category &&
+    p.retailer &&
+    p.currency === 'KES' &&
+    Number.isSafeInteger(p.price_minor) &&
+    p.price_minor > 0 &&
+    Number.isFinite(p.pack_amount) &&
+    p.pack_amount > 0 &&
+    ['g', 'ml'].includes(p.pack_unit) &&
+    Date.parse(p.price_observed_at) <= now &&
+    Date.parse(p.price_expires_at) > now &&
+    VERIFIED_STATES.has(p.review_state) &&
+    Number.isFinite(p.fsa_points) &&
+    Array.isArray(p.allergens) &&
+    p.ingredients_verified === true &&
+    p.match_verified === true
+  if (!valid(originItem) || !Number.isSafeInteger(budgetMinor) || budgetMinor <= 0) return []
+  const penalty = clinicalPenaltyFn ?? ((p) => p.fsa_points)
+  const baseline = penalty(originItem)
+  if (!Number.isFinite(baseline)) return []
+  const blocked = new Set(hardExclusions.map((s) => s.toLowerCase()))
+  const pressure = strictBudget || inflation28d >= 0.05
+  const maxRatio = strictBudget ? 1 : 1.1
+  const seen = new Set([originItem.sku_id])
+  const results = []
+  for (const item of candidates) {
+    if (
+      !valid(item) ||
+      seen.has(item.sku_id) ||
+      item.category !== originItem.category ||
+      item.retailer !== originItem.retailer ||
+      item.pack_unit !== originItem.pack_unit ||
+      item.in_stock !== true ||
+      item.hard_constraints_passed !== true ||
+      item.allergens.some((a) => blocked.has(a.toLowerCase()))
     )
-    const thompsonBoost =
-      normalizedCg >= THOMPSON_CG_FLOOR
-        ? deterministicBetaSample(cand.accept_alpha || 2, cand.accept_beta || 4, thompsonSeed) *
-          0.05
-        : 0
-
-    const baseUtility =
-      (wc / weightNorm) * normalizedCg +
-      (wp / weightNorm) * priceDiffRatio +
-      (ws / weightNorm) * Number(cand.stock_confidence ?? 1.0) +
-      thompsonBoost
-
-    // P7: Sponsored score delta capped at <= 3% (0.03), zero effect on Stage 1 eligibility
-    const sponsoredDelta = cand.sponsored ? Math.min(MAX_SPONSORED_RANK_DELTA, 0.025) : 0
-    return {
-      sku_id: cand.sku_id,
-      title: cand.title,
-      price_minor: cand.price_minor,
-      review_state: cand.review_state,
-      clinical_gain_ratio: Number(normalizedCg.toFixed(4)),
-      base_utility: Number(baseUtility.toFixed(4)),
-      final_utility: Number((baseUtility + sponsoredDelta).toFixed(4)),
-      sponsored: Boolean(cand.sponsored),
-    }
-  })
-
-  scored.sort((a, b) => b.final_utility - a.final_utility)
-
-  // Enforce <= 1 sponsored badge per 3 displayed swaps
-  const finalSwaps = []
-  let sponsoredUsed = 0
-  for (const item of scored) {
-    if (finalSwaps.length >= limit) break
-    if (item.sponsored && sponsoredUsed >= MAX_SPONSORED_PER_3) continue
-    if (item.sponsored) sponsoredUsed += 1
-    finalSwaps.push(item)
+      continue
+    const pack = item.price_minor / originItem.price_minor
+    const unit = (pack * originItem.pack_amount) / item.pack_amount
+    if (Math.max(pack, unit) > maxRatio || item.price_minor > budgetMinor) continue
+    const candidate = penalty(item)
+    if (!Number.isFinite(candidate) || candidate >= baseline) continue
+    const gain = Math.min(1, (baseline - candidate) / Math.max(1, Math.abs(baseline)))
+    const affordability = 1 - Math.max(0, Math.min(1, (Math.max(pack, unit) - 1.05) / 0.2))
+    const preference = Number.isFinite(item.preference)
+      ? Math.max(0, Math.min(1, item.preference))
+      : 0
+    const utility =
+      0.55 * gain +
+      (pressure ? 0.35 : 0.25) * affordability +
+      (pressure ? 0.05 : 0.15) * preference +
+      0.05
+    results.push({
+      sku_id: item.sku_id,
+      title: item.title,
+      review_state: item.review_state,
+      price_minor: item.price_minor,
+      delta_minor: item.price_minor - originItem.price_minor,
+      comparable_delta_minor: Math.round((unit - 1) * originItem.price_minor),
+      clinical_gain_ratio: gain,
+      final_utility: utility,
+      base_utility: utility,
+      sponsored: false,
+    })
+    seen.add(item.sku_id)
   }
+  return results
+    .sort(
+      (a, b) =>
+        b.final_utility - a.final_utility || String(a.sku_id).localeCompare(String(b.sku_id)),
+    )
+    .slice(0, Math.max(0, Math.min(3, limit)))
+}
 
-  return finalSwaps
+// Only packaged, signed-feed rows enter this function. A basket supplies identity and observed cost.
+export function compareBasketLine(row, products, lease, now = Date.now()) {
+  const store = row.retailer?.toLowerCase()
+  if (
+    !store ||
+    !row.retailerProductId ||
+    !Number.isSafeInteger(row.unitPriceMinor) ||
+    !Number.isSafeInteger(lease?.lease_until) ||
+    lease.lease_until * 1000 <= now ||
+    lease.aud !== 'ext:' + store ||
+    !lease.bounds ||
+    !Object.keys(lease.bounds).length
+  )
+    return null
+  const originItem = products.find(
+    (p) => p.retailer === store && p.sku_id === String(row.retailerProductId),
+  )
+  if (!originItem || originItem.price_minor !== row.unitPriceMinor || originItem.title !== row.name)
+    return null
+  const candidates = products
+    .filter(
+      (p) =>
+        p.retailer === store &&
+        p.category === originItem.category &&
+        ['A', 'B'].includes(p.grade) &&
+        Array.isArray(p.allergens) &&
+        p.allergens.length === 0 &&
+        Object.entries(lease.bounds).every(([key, ceiling]) => {
+          const nutrient = key.replace(/_per_100g_max$/, '')
+          const value = p.nutrients?.[nutrient]
+          return (
+            Number.isFinite(value) && value >= 0 && Number.isFinite(ceiling) && value <= ceiling
+          )
+        }),
+    )
+    .map((p) => ({ ...p, hard_constraints_passed: true }))
+  const [best] = recommendSwaps({
+    originItem,
+    candidates,
+    strictBudget: true,
+    budgetMinor: originItem.price_minor,
+    limit: 1,
+    now,
+  })
+  if (!best) return null
+  const selected = candidates.find((p) => p.sku_id === best.sku_id)
+  return {
+    name: selected.title,
+    grade: selected.grade,
+    priceMinor: best.price_minor,
+    packGrams: selected.pack_amount,
+    savingMinor: -best.delta_minor,
+    until: Math.min(
+      lease.lease_until * 1000,
+      Date.parse(originItem.price_expires_at),
+      Date.parse(selected.price_expires_at),
+    ),
+  }
 }

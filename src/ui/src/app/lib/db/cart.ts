@@ -11,6 +11,7 @@ import { getDB } from "./shared";
 import { resolveProductMatch } from "./product-resolution";
 import { interpretProduct, computeGradeFromProduct, resolveDisplayCategory } from "./grading";
 import { retentionCutoff } from "../timeframes";
+import { stageCartObservation } from "./telemetry";
 
 export type { LedgerRow };
 
@@ -49,7 +50,7 @@ export function validateCartItem(v: unknown): CartItemInput {
     productId: i.productId.trim(),
     product_name: typeof i.product_name === "string" ? i.product_name : null,
     quantity: q,
-    priceSnapshot: p,
+    priceSnapshot: p === 0 ? null : p,
     retailer: typeof i.retailer === "string" ? i.retailer : null,
   };
 }
@@ -61,7 +62,8 @@ export function validateCartItem(v: unknown): CartItemInput {
 export function normalizeLedgerRow(row: any): LedgerRow {
   if (!row) return row;
   const gradeSnapshot = row.gradeSnapshot === "UNKNOWN" ? null : (row.gradeSnapshot ?? null);
-  const scoringStatus = row.scoringStatus || (gradeSnapshot ? "scored" : "unscored");
+  const scoringStatus = row.scoringStatus === "unmatched" ? "unmatched" :
+    gradeSnapshot && ["scored", "computed", undefined].includes(row.scoringStatus) ? "scored" : "unscored";
   const unitPriceMinor =
     row.unitPriceMinor ?? (row.priceSnapshot != null ? Math.round(row.priceSnapshot * 100) : null);
   const priceSnapshot = row.priceSnapshot ?? (unitPriceMinor != null ? unitPriceMinor / 100 : null);
@@ -163,24 +165,31 @@ export function resetConsecutiveAbsentTracker(): void {
  */
 export async function applyCartSnapshot(
   retailer: string,
-  snapshot: CartItemInput[] | any[]
+  snapshot: CartItemInput[] | any[],
+  partial = false
 ): Promise<{ added: number; updated: number; removed: number }> {
   const db = await getDB();
-  const ret = (retailer || "NAIVAS").toUpperCase();
+  const ret = retailer?.trim().toUpperCase();
+  if (!ret) throw new Error("INVALID_RETAILER");
   const now = Date.now();
   const clientSeq = await getNextClientSeq();
-  const episodeId = getOrCreateCartEpisodeId(ret);
-
-  const validatedItems = (snapshot || []).map(validateCartItem);
+  if (!Array.isArray(snapshot)) throw new Error("INVALID_SNAPSHOT");
+  const validatedItems = Array.from(new Map(snapshot.map(validateCartItem).map(i => [i.productId, i] as const)).values());
+  // Finish all asynchronous lookups before opening a write transaction.
+  const matches = await Promise.all(validatedItems.map(i =>
+    resolveProductMatch(ret, i.productId, null, i.product_name).catch(() => null)));
+  const lease = await (globalThis as any).NutriDevice?.current(ret);
   const snapshotProductIds = new Set(validatedItems.map(i => i.productId));
 
   let added = 0;
   let updated = 0;
   let removed = 0;
 
-  // 1. Single readwrite transaction over shopping_ledger
-  const tx = db.transaction("shopping_ledger", "readwrite");
-  const store = tx.store;
+  const tx = db.transaction(["shopping_ledger", "telemetry_queue", "user_settings"], "readwrite");
+  const store = tx.objectStore("shopping_ledger");
+  const settings = tx.objectStore("user_settings");
+  const episodeId = await settings.get("episode:" + ret) || crypto.randomUUID();
+  await settings.put(episodeId, "episode:" + ret);
 
   // Query existing in_cart items
   const allActive: ShoppingLedgerRow[] = await (store.index("by-status") as any).getAll("in_cart");
@@ -193,14 +202,12 @@ export async function applyCartSnapshot(
   }
 
   // 2. Set (not add) quantity for matched rows; insert new rows
-  for (const item of validatedItems) {
+  for (const [index, item] of validatedItems.entries()) {
     const existing = activeMap.get(item.productId);
     if (existing) {
       existing.quantity = item.quantity; // SET, NEVER ADD (E-08)
-      if (item.priceSnapshot != null) {
-        existing.priceSnapshot = item.priceSnapshot;
-        (existing as any).unitPriceMinor = Math.round(item.priceSnapshot * 100);
-      }
+      existing.priceSnapshot = item.priceSnapshot;
+      (existing as any).unitPriceMinor = item.priceSnapshot == null ? null : Math.round(item.priceSnapshot * 100);
       (existing as any).updatedAt = now;
       (existing as any).clientSeq = clientSeq;
       (existing as any).cartEpisodeId = episodeId;
@@ -216,8 +223,9 @@ export async function applyCartSnapshot(
       let nutrition = null;
 
       try {
-        const matchResult = await resolveProductMatch(ret, item.productId, null, item.product_name || null);
-        if (matchResult.matched && matchResult.product) {
+        const matchResult = matches[index];
+        if (matchResult?.matched && matchResult.product &&
+            ["product_id", "url", "M1", "M2"].includes(matchResult.matchMethod)) {
           const p = matchResult.product;
           productId = String(p.Identity?.ProductID || p.productId || item.productId);
           name = p.Identity?.ProductName || p.GroceryProductName || p.name || item.product_name || name;
@@ -274,7 +282,10 @@ export async function applyCartSnapshot(
         nutritionSnapshot: nutrition,
       };
 
-      await store.put(newRow as any);
+      const product = matches[index]?.product;
+      await store.put({ ...newRow, verifiedSolid: scoringStatus === "scored" &&
+        ["VERIFIED", "HIGH_CONFIDENCE"].includes(product?.Validation?.ReviewState) &&
+        ["g", "kg"].includes(product?.Packaging?.PackSizeUnit?.toLowerCase()) } as any);
       added++;
       _consecutiveAbsentMap.delete(`${ret}:${item.productId}`);
     }
@@ -282,7 +293,7 @@ export async function applyCartSnapshot(
 
   // 3. Mark rows absent from two consecutive snapshots as 'removed' (hysteresis stops flapping)
   for (const [prodId, existing] of activeMap.entries()) {
-    if (!snapshotProductIds.has(prodId)) {
+    if (!partial && !snapshotProductIds.has(prodId)) {
       const absentKey = `${ret}:${prodId}`;
       const count = (_consecutiveAbsentMap.get(absentKey) || 0) + 1;
       if (count >= 2) {
@@ -298,6 +309,9 @@ export async function applyCartSnapshot(
     }
   }
 
+  const active = await store.index("by-status").getAll("in_cart");
+  await stageCartObservation(tx, lease, ret, episodeId, clientSeq, "snapshot",
+    active.filter(r => r.retailer?.toUpperCase() === ret));
   await tx.done;
   return { added, updated, removed };
 }
@@ -330,11 +344,13 @@ export async function logCartEvent(row: ShoppingLedgerRow): Promise<void> {
 export async function getAllEntries(): Promise<ShoppingLedgerRow[]> {
   const db = await getDB();
   const all = await db.getAllFromIndex("shopping_ledger", "by-addedAt");
-  return all.map(normalizeLedgerRow).reverse() as any; // newest first
+  return all.filter(r => r.addedAt >= retentionCutoff()).map(normalizeLedgerRow).reverse() as any;
 }
 
 export async function getEntriesInRange(start: number, end: number): Promise<ShoppingLedgerRow[]> {
   const db = await getDB();
+  start = Math.max(start, retentionCutoff());
+  if (end < start) return [];
   const range =
     typeof IDBKeyRange !== "undefined"
       ? IDBKeyRange.bound(start, end)
@@ -346,7 +362,7 @@ export async function getEntriesInRange(start: number, end: number): Promise<Sho
 export async function getAllLedgerRows(): Promise<LedgerRow[]> {
   const db = await getDB();
   const all = await db.getAllFromIndex("shopping_ledger", "by-addedAt");
-  return all.map(normalizeLedgerRow).reverse();
+  return all.filter(r => r.addedAt >= retentionCutoff()).map(normalizeLedgerRow).reverse();
 }
 
 // ── LOGIC-004: Cart diffing extracted as pure functions ─────────────────────
@@ -383,85 +399,47 @@ export function diffCartState(
   return { updates, processedIds };
 }
 
-async function applyCartDiff(db: any, diff: CartDiffResult): Promise<void> {
-  if (diff.updates.length === 0) return;
-  const tx = db.transaction("shopping_ledger", "readwrite");
-  const store = tx.store;
-  for (const { row, newQuantity, newPrice, changed } of diff.updates) {
-    if (!changed) continue;
-    row.quantity = newQuantity;
-    if (newPrice !== null) row.priceSnapshot = newPrice;
-    await store.put(row);
-  }
-  await tx.done;
+export async function syncCart(retailer: string, cartItems: any[]): Promise<void> {
+  await applyCartSnapshot(retailer, cartItems);
 }
 
-export async function syncCart(retailer: string, cartItems: any[]): Promise<void> {
-  if (isLedgerV2Enabled()) {
-    await applyCartSnapshot(retailer, cartItems);
-    return;
-  }
-
-  // Legacy syncCart path retained for rollback safety
+async function transition(retailer: string, status: "removed" | "purchased", productId?: string) {
+  const ret = retailer?.trim().toUpperCase();
+  if (!ret) throw new Error("INVALID_RETAILER");
   const db = await getDB();
-  await dedupeActiveCartItems(db);
-
-  const allActiveInCart: ShoppingLedgerRow[] = await db.getAllFromIndex(
-    "shopping_ledger",
-    "by-status",
-    "in_cart" as any
-  );
-  const activeInCart = allActiveInCart.filter(r => r.retailer === retailer);
-  const now = Date.now();
-
-  const validatedItems = cartItems.map(validateCartItem);
-  const diff = diffCartState(activeInCart, validatedItems);
-  await applyCartDiff(db, diff);
-
-  for (const item of validatedItems) {
-    if (diff.processedIds.has(item.productId)) continue;
-
-    const matchResult = await resolveProductMatch(
-      retailer,
-      item.productId,
-      null,
-      item.product_name || null
-    );
-
-    if (!matchResult.matched || !matchResult.product) continue;
-    const p = matchResult.product;
-    const interpretation = interpretProduct(p);
-    if (!interpretation.canDisplayGrade) continue;
-
-    const name = p.Identity?.ProductName || p.GroceryProductName || p.name || item.product_name || "Unknown Product";
-    const gradeResult = computeGradeFromProduct(p);
-    const gradeSnapshot: Grade | "UNKNOWN" = gradeResult.grade;
-    const category = resolveDisplayCategory(p);
-    const nutrition = {
-      sodiumMg: p.Nutrition?.SodiumMG ?? null,
-      sugarsG: p.Nutrition?.SugarsG ?? null,
-      satFatG: p.Nutrition?.SaturatedFatG ?? null,
-      potassiumMg: p.Nutrition?.PotassiumMG ?? p.Nutrition?.Potassium?.ValueMG ?? null,
-      energyKcal: p.Nutrition?.EnergyKcal ?? (p.Nutrition?.EnergyKJ ? p.Nutrition?.EnergyKJ / 4.184 : null)
-    };
-
-    const newRow: ShoppingLedgerRow = {
-      id: crypto.randomUUID(),
-      productId: item.productId,
-      name,
-      retailer,
-      addedAt: now,
-      quantity: item.quantity || 1,
-      priceSnapshot: item.priceSnapshot,
-      gradeSnapshot,
-      scoringStatus: gradeResult.status,
-      category,
-      status: "in_cart",
-      nutritionSnapshot: nutrition
-    };
-
-    await logCartEvent(newRow);
+  const lease = await (globalThis as any).NutriDevice?.current(ret);
+  const seq = await getNextClientSeq();
+  const tx = db.transaction(["shopping_ledger", "telemetry_queue", "user_settings"], "readwrite");
+  const ledger = tx.objectStore("shopping_ledger");
+  const settings = tx.objectStore("user_settings");
+  const rows = (await ledger.index("by-status").getAll("in_cart")).map(normalizeLedgerRow)
+    .filter(r => r.retailer?.toUpperCase() === ret && (r.addedAt ?? 0) >= retentionCutoff() &&
+      (productId === undefined || r.retailerProductId === productId || r.productId === productId));
+  for (const row of rows) {
+    await ledger.put({ ...row, status, clientSeq: seq, updatedAt: Date.now(),
+      purchaseEvidence: status === "purchased" ? "inferred" : null } as any);
+    _consecutiveAbsentMap.delete(ret + ":" + row.retailerProductId);
   }
+  if (rows.length) {
+    const episode = await settings.get("episode:" + ret) || rows[0].cartEpisodeId;
+    await stageCartObservation(tx, lease, ret, episode, seq, status === "purchased" ? "inferred" : "removed", rows);
+    if (!productId) await settings.delete("episode:" + ret);
+  }
+  await tx.done;
+  return rows.length;
+}
+
+export function removeCartItem(retailer: string, productId: string) {
+  if (!productId?.trim()) throw new Error("INVALID_PRODUCT_ID");
+  return transition(retailer, "removed", productId);
+}
+
+export function clearCartItems(retailer: string) {
+  return transition(retailer, "removed");
+}
+
+export function markCartPurchased(retailer: string) {
+  return transition(retailer, "purchased");
 }
 
 /**
@@ -522,7 +500,7 @@ export async function deleteLedgerEntry(id: string): Promise<void> {
  */
 export async function purgeLedgerOlderThan(cutoff?: number): Promise<number> {
   const db = await getDB();
-  const actualCutoff = cutoff ?? retentionCutoff();
+  const actualCutoff = Math.max(cutoff ?? 0, retentionCutoff());
   const range =
     typeof IDBKeyRange !== "undefined"
       ? IDBKeyRange.upperBound(actualCutoff, true)
@@ -574,6 +552,7 @@ export async function purgeLedgerOlderThan(cutoff?: number): Promise<number> {
  */
 export async function getEntriesSince(start: number): Promise<ShoppingLedgerRow[]> {
   const db = await getDB();
+  start = Math.max(start, retentionCutoff());
   const range =
     typeof IDBKeyRange !== "undefined"
       ? IDBKeyRange.lowerBound(start)
@@ -587,6 +566,7 @@ export async function getEntriesSince(start: number): Promise<ShoppingLedgerRow[
  * (Blueprint §2.3 item 4, §3.1, §3.3).
  */
 export function computeCartCoverage(rows: Array<ShoppingLedgerRow | LedgerRow>): {
+  status: "insufficient_data" | "measured";
   coverageC: number;
   unscoredShare: number;
   totalSpendMinor: number;
@@ -599,16 +579,18 @@ export function computeCartCoverage(rows: Array<ShoppingLedgerRow | LedgerRow>):
   let unscoredSpendMinor = 0;
   let unmatchedSpendMinor = 0;
 
+  let missingPrice = false;
   for (const row of rows) {
     const qty = row.quantity || 1;
     const priceMinor =
       (row as any).unitPriceMinor ??
       (row.priceSnapshot != null ? Math.round(row.priceSnapshot * 100) : 0);
+    if (!Number.isFinite(priceMinor) || priceMinor <= 0) { missingPrice = true; continue; }
     const itemSpend = qty * priceMinor;
     totalSpendMinor += itemSpend;
 
-    const status = (row as any).scoringStatus;
-    if (status === "scored" || (status === undefined && row.gradeSnapshot && row.gradeSnapshot !== "UNKNOWN")) {
+    const status = normalizeLedgerRow(row).scoringStatus;
+    if (status === "scored") {
       scoredSpendMinor += itemSpend;
     } else if (status === "unscored") {
       unscoredSpendMinor += itemSpend;
@@ -619,11 +601,12 @@ export function computeCartCoverage(rows: Array<ShoppingLedgerRow | LedgerRow>):
     }
   }
 
-  const coverageC = totalSpendMinor > 0 ? Number((scoredSpendMinor / totalSpendMinor).toFixed(4)) : 0;
+  const coverageC = totalSpendMinor > 0 && !missingPrice ? Number((scoredSpendMinor / totalSpendMinor).toFixed(4)) : 0;
   const unscoredShare =
     totalSpendMinor > 0 ? Number(((unscoredSpendMinor + unmatchedSpendMinor) / totalSpendMinor).toFixed(4)) : 0;
 
   return {
+    status: coverageC < 0.7 ? "insufficient_data" : "measured",
     coverageC,
     unscoredShare,
     totalSpendMinor,

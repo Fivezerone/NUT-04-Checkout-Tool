@@ -29,7 +29,7 @@ describe("NutriScanner IPC & Payload Mapping Contract", () => {
   it("NutriScanner sends CHECK_PRODUCT_SCORES_BATCH for candidate card batches", () => {
     const scoreIdx = scannerSrc.indexOf("async _score(batch)");
     expect(scoreIdx).toBeGreaterThan(-1);
-    const scoreBody = scannerSrc.slice(scoreIdx, scoreIdx + 1200);
+    const scoreBody = scannerSrc.slice(scoreIdx).split(/\n  _retryLater\(/)[0];
 
     expect(scoreBody).toContain('action: "CHECK_PRODUCT_SCORES_BATCH"');
     expect(scoreBody).not.toMatch(/action:\s*["']CHECK_PRODUCT_SCORE["'],\s*payload:\s*{\s*retailer/);
@@ -37,7 +37,7 @@ describe("NutriScanner IPC & Payload Mapping Contract", () => {
 
   it("NutriScanner standardizes product attributes into payloads array", () => {
     const scoreIdx = scannerSrc.indexOf("async _score(batch)");
-    const scoreBody = scannerSrc.slice(scoreIdx, scoreIdx + 1200);
+    const scoreBody = scannerSrc.slice(scoreIdx).split(/\n  _retryLater\(/)[0];
 
     expect(scoreBody).toContain("payloads");
     expect(scoreBody).toContain("product_name: c.item?.name || c.item?.product_name");
@@ -48,7 +48,7 @@ describe("NutriScanner IPC & Payload Mapping Contract", () => {
 
   it("NutriScanner unwraps response data before calling adapter.inject", () => {
     const scoreIdx = scannerSrc.indexOf("async _score(batch)");
-    const scoreBody = scannerSrc.slice(scoreIdx, scoreIdx + 1200);
+    const scoreBody = scannerSrc.slice(scoreIdx).split(/\n  _retryLater\(/)[0];
 
     // Must unwrap r.data so inject receives the product object, not the envelope
     expect(scoreBody).toMatch(/const\s+product\s*=\s*\(r\.status\s*===\s*["']SUCCESS["']\s*&&\s*r\.data\)\s*\?\s*r\.data/);

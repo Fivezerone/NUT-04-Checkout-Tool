@@ -5,6 +5,9 @@
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import pg from 'pg'
+import { inTenant } from './clinical-repository.mjs'
+import { normalizePurpose } from './consent-register.mjs'
+import { ingestVerifiedBatch } from './exchange/event-proof.mjs'
 import { computeCadAuditRowHash, INITIAL_PREV_HASH } from './audit/verifier.mjs'
 
 const { Pool } = pg
@@ -164,12 +167,21 @@ export class PostgresTelemetryStore {
 
   // --- Targets ---
 
-  async listTargets(tenantId) {
+  async listTargets(tenantId, subject = null) {
     const res = await this.pool.query(
-      `SELECT * FROM public.patient_targets WHERE tenant_id = $1::uuid ORDER BY created_at DESC`,
-      [tenantId],
+      `SELECT * FROM public.patient_targets WHERE tenant_id = $1::uuid AND ($2::text IS NULL OR subject_ref=$2) ORDER BY created_at DESC`,
+      [tenantId, subject],
     )
     return res.rows
+  }
+
+  async targetScope(tenantId, targetId) {
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(targetId)) return null
+    const { rows } = await this.pool.query(
+      'SELECT subject_ref,set_by FROM public.patient_targets WHERE tenant_id=$1 AND target_id=$2',
+      [tenantId, targetId],
+    )
+    return rows[0] ?? null
   }
 
   async createTarget(tenantId, payload, actorId) {
@@ -180,7 +192,7 @@ export class PostgresTelemetryStore {
       'potassium_mg',
       'phosphorus_mg',
     ].includes(payload.nutrient_code)
-    const status = requiresCosign ? 'pending_cosign' : payload.status || 'active'
+    const status = requiresCosign ? 'pending_cosign' : 'active'
     const res = await this.pool.query(
       `INSERT INTO public.patient_targets (
          tenant_id, version, scope, subject_ref, nutrient_code, unit, basis,
@@ -224,10 +236,11 @@ export class PostgresTelemetryStore {
       `UPDATE public.patient_targets
        SET status = 'active', cosigned_by = $3
        WHERE tenant_id = $1::uuid AND target_id = $2::uuid
+         AND status = 'pending_cosign' AND cosigned_by IS NULL AND set_by <> $3
        RETURNING *`,
       [tenantId, targetId, String(actorId)],
     )
-    return { target: res.rows[0] }
+    return res.rowCount ? { target: res.rows[0] } : { error: 'NOT_PENDING' }
   }
 
   // --- Health Modes ---
@@ -291,77 +304,153 @@ export class PostgresTelemetryStore {
 
   // --- Patient Links & Consents ---
 
-  async listPatientLinks(tenantId) {
-    const res = await this.pool.query(
-      `SELECT id, tenant_id, code, patient_ref AS "patientRef", clinician_id AS "clinicianId",
-              clinician_name AS "clinicianName", status, expires_at AS "expiresAt", confirmed_at AS "confirmedAt", created_at
+  async listPatientLinks(tenantId, actor = null) {
+    return inTenant(
+      this.pool,
+      tenantId,
+      async (db) => {
+        const res = await db.query(
+          `SELECT id, tenant_id, patient_ref AS "patientRef", clinician_id AS "clinicianId",
+              clinician_name AS "clinicianName",
+              CASE WHEN status='pending' AND expires_at<=now() THEN 'expired' ELSE status END AS status,
+              expires_at AS "expiresAt", confirmed_at AS "confirmedAt", created_at
        FROM public.patient_links WHERE tenant_id = $1::uuid ORDER BY created_at DESC`,
-      [tenantId],
+          [tenantId],
+        )
+        return res.rows
+      },
+      actor?.user_id,
+      actor?.app_role,
     )
-    return res.rows
   }
 
   async createPatientLink(tenantId, { patientRef, clinicianId, clinicianName }) {
-    await this.ensureTenantRecord(tenantId)
-    const code = `NS-${randomBytes(3).toString('hex').toUpperCase()}`
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
-    const res = await this.pool.query(
-      `INSERT INTO public.patient_links (tenant_id, code, patient_ref, clinician_id, clinician_name, status, expires_at)
+    const code = `NS-${randomBytes(16).toString('hex').toUpperCase()}`
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString()
+    const res = await inTenant(
+      this.pool,
+      tenantId,
+      (db) =>
+        db.query(
+          `INSERT INTO public.patient_links (tenant_id, code, patient_ref, clinician_id, clinician_name, status, expires_at)
        VALUES ($1::uuid, $2, $3, $4, $5, 'pending', $6::timestamptz)
-       RETURNING id, tenant_id, code, patient_ref AS "patientRef", clinician_id AS "clinicianId",
+       RETURNING id, tenant_id, patient_ref AS "patientRef", clinician_id AS "clinicianId",
                  clinician_name AS "clinicianName", status, expires_at AS "expiresAt"`,
-      [
-        tenantId,
-        code,
-        patientRef || 'Pending Confirmation',
-        String(clinicianId),
-        clinicianName || 'Clinician',
-        expiresAt,
-      ],
+          [
+            tenantId,
+            createHash('sha256').update(code).digest('hex'),
+            patientRef,
+            String(clinicianId),
+            clinicianName || 'Clinician',
+            expiresAt,
+          ],
+        ),
+      clinicianId,
+      'role:writing_clinician',
     )
-    return res.rows[0]
+    return { ...res.rows[0], code }
   }
 
-  async consumePatientLink(code) {
+  async consumePatientLink(code, nowMs = Date.now(), receipt = null) {
     const normalizedCode = String(code || '').trim()
-    if (!normalizedCode) return null
-    const res = await this.pool.query(
-      `UPDATE public.patient_links
-       SET status = 'confirmed', confirmed_at = now()
-       WHERE code = $1 AND status = 'pending' AND expires_at > now()
-       RETURNING id, tenant_id AS "tenantId", code, patient_ref AS "patientRef",
-                 clinician_id AS "clinicianId", clinician_name AS "clinicianName",
-                 status, expires_at AS "expiresAt", confirmed_at AS "confirmedAt"`,
-      [normalizedCode],
+    if (
+      !/^NS-[A-F0-9]{32}$/.test(normalizedCode) ||
+      !receipt?.tenant_id ||
+      !receipt.patient_ref ||
+      receipt.purpose !== 'C1' ||
+      receipt.state !== 'active' ||
+      receipt.revoked_at ||
+      !(Date.parse(receipt.granted_at) <= nowMs) ||
+      (receipt.expires_at && !(Date.parse(receipt.expires_at) > nowMs))
     )
-    return res.rows[0] || null
+      return null
+    const digest = createHash('sha256').update(normalizedCode).digest('hex')
+    return inTenant(this.pool, receipt.tenant_id, async (db) => {
+      await db.query(
+        "SELECT set_config('nut.link_subject',$1,true),set_config('nut.link_digest',$2,true)",
+        [receipt.patient_ref, digest],
+      )
+      const { rows } = await db.query(
+        `UPDATE public.patient_links SET status='confirmed', confirmed_at=now()
+         WHERE code=$1 AND tenant_id=$2 AND patient_ref=$3 AND status='pending' AND expires_at>now()
+         RETURNING id, tenant_id AS "tenantId", patient_ref AS "patientRef"`,
+        [digest, receipt.tenant_id, receipt.patient_ref],
+      )
+      return rows[0] ?? null
+    })
   }
 
-  async listTenantConsents(tenantId) {
-    const res = await this.pool.query(
-      `SELECT id, tenant_id, patient_id, patient_ref AS "patientRef", purpose, consent_version,
-              status, granted_at AS "grantedAt", revoked_at AS "revokedAt"
-       FROM public.consents WHERE tenant_id = $1::uuid ORDER BY created_at DESC`,
-      [tenantId],
+  async listTenantConsents(tenantId, actor = null) {
+    return inTenant(
+      this.pool,
+      tenantId,
+      async (db) => {
+        const { rows } = await db.query(
+          `WITH receipts AS (
+          SELECT consent_ref AS id, patient_ref AS "patientRef",
+            CASE purpose WHEN 'C1' THEN 'clinician_link' WHEN 'C2' THEN 'purchase_timeline'
+              WHEN 'C3' THEN 'payer_sharing' WHEN 'C4' THEN 'de_identified_aggregates' END AS purpose,
+            CASE WHEN revoked_at IS NOT NULL THEN 'revoked'
+              WHEN expires_at <= now() THEN 'expired' ELSE state END AS status,
+            granted_at AS "grantedAt", revoked_at AS "revokedAt", consent_ref,
+            CASE WHEN purpose='C3' THEN recipients[1] END AS recipient
+          FROM public.consent_register WHERE tenant_id=$1::uuid::text
+        )
+        SELECT * FROM receipts
+        UNION ALL
+        SELECT c.id::text,c.patient_ref,c.purpose,c.status,c.granted_at,c.revoked_at,NULL,NULL
+        FROM public.consents c WHERE c.tenant_id=$1::uuid AND c.purpose <> 'diary'
+          AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r."patientRef"=c.patient_ref AND r.purpose=c.purpose)
+        ORDER BY "grantedAt" DESC NULLS LAST`,
+          [tenantId],
+        )
+        return rows
+      },
+      actor?.user_id,
+      actor?.app_role,
     )
-    return res.rows
   }
 
-  async revokeTenantConsent(tenantId, patientRef, purpose) {
-    const res = await this.pool.query(
-      `UPDATE public.consents
-       SET status = 'revoked', revoked_at = now()
-       WHERE tenant_id = $1::uuid AND patient_ref = $2 AND purpose = $3
-       RETURNING id, tenant_id, patient_ref AS "patientRef", purpose, status, granted_at AS "grantedAt", revoked_at AS "revokedAt"`,
-      [tenantId, patientRef, purpose],
-    )
-    await this.pool.query(
-      `UPDATE public.consent_register
-       SET revoked_at = now(), state = 'revoked', updated_at = now()
-       WHERE patient_ref = $1 AND (tenant_id IS NULL OR tenant_id = $2)`,
-      [patientRef, String(tenantId)],
-    )
-    return res.rows[0] || null
+  async revokeTenantConsent(tenant, subject, purpose, receipt = null) {
+    const code = normalizePurpose(purpose)
+    if (!code || !subject || (code === 'C3' && !receipt)) throw new Error('RECEIPT_REQUIRED')
+    const legacy = { C1: 'clinician_link', C2: 'purchase_timeline', C4: 'de_identified_aggregates' }
+    return inTenant(this.pool, tenant, async (db) => {
+      const { rows } = await db.query(
+        `UPDATE public.consent_register SET revoked_at=now(),state='revoked',updated_at=now()
+         WHERE tenant_id=$1 AND patient_ref=$2 AND purpose=$3 AND revoked_at IS NULL
+           AND ($4::text IS NULL OR consent_ref=$4) RETURNING *`,
+        [tenant, subject, code, receipt],
+      )
+      if (receipt && !rows.length) return null
+      const result = await db.query(
+        `UPDATE public.consents SET status='revoked',revoked_at=now()
+         WHERE tenant_id=$1 AND patient_ref=$2 AND purpose=$3 AND status='active'
+         AND NOT EXISTS (SELECT 1 FROM public.consent_register
+           WHERE patient_ref=$2 AND tenant_id=$1::uuid::text AND purpose=$4 AND state='active')
+         RETURNING *,patient_ref AS "patientRef"`,
+        [tenant, subject, legacy[code] ?? null, code],
+      )
+      const revoked = []
+      for (const row of rows) {
+        if (code === 'C1') {
+          const tokens = await db.query(
+            `INSERT INTO exchange.token_revocations (jti,subject_ref,consent_ref,reason)
+             SELECT jti,subject_ref,c1,'c1_consent_revoked' FROM exchange.device_grants
+             WHERE tenant_id=$1 AND c1=$2 AND subject_ref=$3
+             ON CONFLICT (jti) DO NOTHING RETURNING jti`,
+            [tenant, row.consent_ref, subject],
+          )
+          revoked.push(...tokens.rows.map((t) => t.jti))
+        }
+        await db.query(
+          `INSERT INTO exchange.revocation_notices (consent_ref,recipient,status)
+           SELECT $1,unnest($2::text[]),'pending'`,
+          [row.consent_ref, row.recipients?.length ? row.recipients : ['platform-enclave']],
+        )
+      }
+      return rows.length ? { ...rows[0], revoked_jtis: revoked } : (result.rows[0] ?? null)
+    })
   }
 
   async cryptoShredPatient(tenantId, patientRef, reason = 'DPA s.40 erasure') {
@@ -593,12 +682,15 @@ export class PostgresTelemetryStore {
     const consents = await this.listTenantConsents(tenantId)
     const targets = await this.listTargets(tenantId)
     return links.map((link) => ({
-      id: link.code,
+      id: link.id,
       patient_ref: link.patientRef,
       display_name: link.patientRef,
       care_team: [link.clinicianName],
       consent_status: consents.some(
-        (c) => c.patientRef === link.patientRef && c.status === 'active',
+        (c) =>
+          c.patientRef === link.patientRef &&
+          c.purpose === 'clinician_link' &&
+          c.status === 'active',
       )
         ? 'active'
         : 'revoked',
@@ -624,53 +716,37 @@ export class PostgresTelemetryStore {
     }
   }
 
-  async getCommercialAggregates(tenantId) {
-    const kMin = 20
-    const res = await this.pool.query(
-      `SELECT tb.retailer,
-              COUNT(DISTINCT tb.shopper_ref)::int AS shoppers,
-              COUNT(*)::int AS total_events,
-              ROUND(100.0 * COUNT(*) FILTER (WHERE COALESCE(tb.payload->>'grade', '') IN ('A', 'B')) / GREATEST(COUNT(*), 1), 1) AS adherence_pct
-       FROM public.telemetry_bronze tb
-       JOIN public.consent_register cr ON cr.consent_ref = tb.consent_ref
-       WHERE cr.purpose = 'C4' AND cr.revoked_at IS NULL
-         AND ($1::text IS NULL OR cr.tenant_id IS NULL OR cr.tenant_id = $1::text)
-       GROUP BY tb.retailer
-       HAVING COUNT(DISTINCT tb.shopper_ref) >= $2 AND COUNT(*) >= 10`,
-      [tenantId || null, kMin],
+  async treatmentRelationship(tenant, clinician, subject) {
+    return inTenant(
+      this.pool,
+      tenant,
+      async (db) => {
+        const { rows } = await db.query(
+          `SELECT true AS active, can_write FROM clinical.treatment_relationships
+         WHERE tenant_id=$1 AND clinician_id::text=$2 AND patient_ref=$3
+           AND established_at<=now() AND (ended_at IS NULL OR ended_at>now())`,
+          [tenant, clinician, subject],
+        )
+        return rows[0] ?? null
+      },
+      clinician,
     )
-    return {
-      programmes: res.rows.map((r) => ({
-        label: `${r.retailer} Consented Cohort (n=${r.shoppers})`,
-        adherencePct: Number(r.adherence_pct),
-        cohortCount: Number(r.shoppers),
-      })),
-      small_cell_k: kMin,
-    }
   }
 
-  async getDieticianInsights(tenantId) {
-    const res = await this.pool.query(
-      `SELECT to_char(tb.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS ts,
-              ROUND(AVG((tb.payload->>'sodiumMg')::numeric))::int AS sodium,
-              ROUND(AVG((tb.payload->>'sugarsG')::numeric), 1)::float AS sugar
-       FROM public.telemetry_bronze tb
-       JOIN public.consent_register cr ON cr.consent_ref = tb.consent_ref
-       WHERE cr.purpose = 'C2' AND cr.revoked_at IS NULL
-         AND ($1::text IS NULL OR cr.tenant_id IS NULL OR cr.tenant_id = $1::text)
-       GROUP BY 1 ORDER BY 1 ASC`,
-      [tenantId || null],
-    )
-    return res.rows.map((r) => ({
-      ts: r.ts,
-      label: r.ts,
-      sodium: r.sodium,
-      sugar: r.sugar,
-      hasData: r.sodium !== null || r.sugar !== null,
-    }))
+  async activeGrant(actor, subject, tenant, zone) {
+    if (!actor || !subject || !tenant || ![1, 2].includes(zone)) return null
+    return inTenant(this.pool, tenant, async (db) => {
+      const { rows } = await db.query(
+        `SELECT grant_id, reason, ttl_seconds AS ttl_s, approver_id FROM iam.break_glass_grants
+         WHERE tenant_id=$1 AND requester_id=$2 AND patient_ref=$3 AND scope=$4
+           AND status='active' AND approver_id<>requester_id AND alerted_at IS NOT NULL
+           AND granted_at<=now() AND expires_at>now() AND ttl_seconds BETWEEN 60 AND 14400
+         ORDER BY expires_at DESC LIMIT 1`,
+        [tenant, actor, subject, 'zone' + zone + '_read'],
+      )
+      return rows[0] ?? null
+    })
   }
-
-  // --- Consent Register ---
 
   async saveConsent(entry) {
     const res = await this.pool.query(
@@ -682,20 +758,7 @@ export class PostgresTelemetryStore {
          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text[], $12, $13,
          COALESCE($14::timestamptz, now()), $15::timestamptz, $16::timestamptz
        )
-       ON CONFLICT (consent_ref) DO UPDATE SET
-         purpose = EXCLUDED.purpose,
-         scope = EXCLUDED.scope,
-         notice_hash = EXCLUDED.notice_hash,
-         language = EXCLUDED.language,
-         method = EXCLUDED.method,
-         witness_staff_id = EXCLUDED.witness_staff_id,
-         guardian_ref = EXCLUDED.guardian_ref,
-         recipients = EXCLUDED.recipients,
-         evidence_hash = EXCLUDED.evidence_hash,
-         state = EXCLUDED.state,
-         expires_at = EXCLUDED.expires_at,
-         revoked_at = EXCLUDED.revoked_at,
-         updated_at = now()
+       ON CONFLICT (consent_ref) DO NOTHING
        RETURNING *`,
       [
         String(entry.consent_ref),
@@ -716,6 +779,7 @@ export class PostgresTelemetryStore {
         entry.revoked_at || null,
       ],
     )
+    if (!res.rows[0]) throw new Error('CONSENT_RECEIPT_IMMUTABLE')
     return res.rows[0]
   }
 
@@ -727,52 +791,31 @@ export class PostgresTelemetryStore {
     return res.rows[0] || null
   }
 
-  async listConsentsByPatient(patientRef) {
+  async listConsentsByPatient(patientRef, tenantId) {
     const res = await this.pool.query(
-      'SELECT * FROM public.consent_register WHERE patient_ref = $1 ORDER BY granted_at DESC',
-      [String(patientRef || '')],
+      'SELECT * FROM public.consent_register WHERE patient_ref=$1 AND tenant_id=$2 ORDER BY granted_at DESC',
+      [patientRef, tenantId],
     )
     return res.rows
   }
 
-  async listPatientTelemetry({ consentRefs = [], shopperIds = [] } = {}) {
-    const cArr = Array.isArray(consentRefs) ? consentRefs : []
-    const sArr = Array.isArray(shopperIds) ? shopperIds : []
-    if (cArr.length === 0 && sArr.length === 0) return []
+  async listPatientTelemetry({ consentRefs = [], tenantId, subjectRef } = {}) {
+    if (!tenantId || !subjectRef || !consentRefs.length) return []
     const res = await this.pool.query(
-      `SELECT * FROM public.telemetry_bronze
-       WHERE (cardinality($1::text[]) > 0 AND consent_ref = ANY($1::text[]))
-          OR (cardinality($2::text[]) > 0 AND shopper_ref = ANY($2::text[]))
-       ORDER BY occurred_at DESC
-       LIMIT 500`,
-      [cArr, sArr],
+      `SELECT tb.* FROM public.telemetry_bronze tb
+       JOIN public.consent_register c ON c.consent_ref=tb.consent_ref
+       WHERE c.tenant_id=$1 AND c.patient_ref=$2 AND c.purpose='C2'
+         AND c.consent_ref=ANY($3::text[]) AND tb.occurred_at>=now()-interval '90 days'
+       ORDER BY tb.occurred_at DESC LIMIT 500`,
+      [tenantId, subjectRef, consentRefs],
     )
     return res.rows
   }
 
-  async revokeConsent(consentRef, revokedAt = new Date().toISOString()) {
-    const res = await this.pool.query(
-      `UPDATE public.consent_register
-       SET revoked_at = $2::timestamptz, state = 'revoked', updated_at = now()
-       WHERE consent_ref = $1
-       RETURNING *`,
-      [consentRef, revokedAt],
-    )
-    if (!res.rows[0]) return null
-    if (res.rows[0].purpose === 'C1') {
-      await this.pool.query(
-        `INSERT INTO exchange.token_revocations (jti, subject_ref, consent_ref, reason)
-         VALUES ($1, $2, $3, 'c1_consent_revoked')
-         ON CONFLICT (jti) DO NOTHING`,
-        [`consent:${consentRef}`, res.rows[0].patient_ref, consentRef],
-      )
-    }
-    await this.pool.query(
-      `INSERT INTO exchange.revocation_notices (consent_ref, recipient, status)
-       SELECT $1, unnest(COALESCE($2::text[], ARRAY['platform-enclave']::text[])), 'pending'`,
-      [consentRef, res.rows[0].recipients?.length ? res.rows[0].recipients : ['platform-enclave']],
-    )
-    return res.rows[0]
+  async revokeConsent(consentRef) {
+    const entry = await this.getConsent(consentRef)
+    if (!entry || entry.revoked_at) return entry
+    return this.revokeTenantConsent(entry.tenant_id, entry.patient_ref, entry.purpose, consentRef)
   }
 
   // --- Revocations & Sessions ---
@@ -825,10 +868,16 @@ export class PostgresTelemetryStore {
     await this.pool.query(
       `INSERT INTO public.session_store (
          sid, user_id, tenant_id, app_role, acr, amr, encrypted_tokens,
-         csrf_secret, idle_expires_at, absolute_expires_at
-       ) VALUES ($1, $2, $3, $4, $5, $6::text[], $7::jsonb, $8, $9::timestamptz, $10::timestamptz)
+         csrf_secret, idle_expires_at, absolute_expires_at, roles, org_kind, org_id, lic_ok
+       ) VALUES ($1, $2, $3, $4, $5, $6::text[], $7::jsonb, $8, $9::timestamptz, $10::timestamptz,
+                 $11::text[], $12, $13, $14)
        ON CONFLICT (sid) DO UPDATE SET
          tenant_id = EXCLUDED.tenant_id,
+         app_role = EXCLUDED.app_role,
+         roles = EXCLUDED.roles,
+         org_kind = EXCLUDED.org_kind,
+         org_id = EXCLUDED.org_id,
+         lic_ok = EXCLUDED.lic_ok,
          acr = EXCLUDED.acr,
          amr = EXCLUDED.amr,
          idle_expires_at = EXCLUDED.idle_expires_at,
@@ -844,6 +893,10 @@ export class PostgresTelemetryStore {
         session.csrf_secret,
         toIso(session.idle_expires_at, 15 * 60 * 1000),
         toIso(session.absolute_expires_at, 8 * 60 * 60 * 1000),
+        session.roles ?? [session.app_role],
+        session.org_kind ?? 'unknown',
+        session.org_id ?? null,
+        session.lic_ok === true,
       ],
     )
   }
@@ -855,8 +908,8 @@ export class PostgresTelemetryStore {
     if (deny.rowCount > 0) return null
     const res = await this.pool.query(
       `SELECT sid, user_id, tenant_id, app_role, acr, amr, encrypted_tokens, csrf_secret,
-              idle_expires_at, absolute_expires_at
-       FROM public.session_store WHERE sid = $1`,
+              idle_expires_at, absolute_expires_at, roles, org_kind, org_id, lic_ok
+       FROM public.session_store WHERE sid = $1 AND idle_expires_at > now() AND absolute_expires_at > now() AND cardinality(roles) > 0`,
       [sid],
     )
     return res.rows[0] || null
@@ -900,15 +953,7 @@ export class PostgresTelemetryStore {
   }
 
   async ingestBatch(events, isShadow = false) {
-    const normalized = events.map((ev) => ({
-      ...ev,
-      schema_ver: ev.schema || ev.schema_ver || 'nutriscore.telemetry/1.1',
-    }))
-    const res = await this.pool.query(
-      'SELECT public.ingest_telemetry_batch($1::jsonb, $2::boolean) AS results',
-      [JSON.stringify(normalized), Boolean(isShadow)],
-    )
-    return res.rows[0]?.results || []
+    return ingestVerifiedBatch(this.pool, events, isShadow)
   }
 
   async getBronzeCount() {
@@ -1026,35 +1071,38 @@ export class PostgresTelemetryStore {
 
   async addCareLog(tenantId, patientUuid, entry) {
     const logId = entry.log_id || randomUUID()
-    await this.pool.query(
-      `INSERT INTO clinical.care_logs (
+    await inTenant(this.pool, tenantId, (db) =>
+      db.query(
+        `INSERT INTO clinical.care_logs (
          log_id, tenant_id, patient_uuid, staff_id, channel, duration_minutes, notes, logged_at, source, realtime_ts, note_type
        ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::timestamptz, $9, $10::timestamptz, $11)`,
-      [
-        logId,
-        tenantId,
-        patientUuid,
-        String(entry.staff_id || entry.author_id),
-        String(entry.channel),
-        Number(entry.duration_minutes),
-        String(entry.summary || ''),
-        entry.created_at || new Date().toISOString(),
-        String(entry.source || 'cad_clinician'),
-        entry.realtime_ts || entry.created_at || new Date().toISOString(),
-        String(entry.note_type || 'consultation'),
-      ],
+        [
+          logId,
+          tenantId,
+          patientUuid,
+          String(entry.staff_id || entry.author_id),
+          String(entry.channel),
+          Number(entry.duration_minutes),
+          String(entry.summary || ''),
+          entry.created_at || new Date().toISOString(),
+          String(entry.source || 'cad_clinician'),
+          entry.realtime_ts || entry.created_at || new Date().toISOString(),
+          String(entry.note_type || 'consultation'),
+        ],
+      ),
     )
     return { ...entry, log_id: logId }
   }
 
-  async listCareLogs(patientUuid, { cursor = 0, limit = 20 } = {}) {
-    const res = await this.pool.query(
-      `SELECT log_id, tenant_id, patient_uuid, staff_id, channel, duration_minutes, notes AS summary, logged_at AS created_at, source, realtime_ts, note_type
+  async listCareLogs(patientUuid, { tenantId, cursor = 0, limit = 20 } = {}) {
+    const res = await inTenant(this.pool, tenantId, (db) =>
+      db.query(
+        `SELECT log_id, tenant_id, patient_uuid, staff_id, channel, duration_minutes, notes AS summary, logged_at AS created_at, source, realtime_ts, note_type
        FROM clinical.care_logs
-       WHERE patient_uuid = $1::uuid
-       ORDER BY logged_at DESC
-       OFFSET $2 LIMIT $3`,
-      [patientUuid, cursor, limit + 1],
+       WHERE patient_uuid=$1::uuid AND tenant_id=$4::uuid
+       ORDER BY logged_at DESC OFFSET $2 LIMIT $3`,
+        [patientUuid, cursor, limit + 1, tenantId],
+      ),
     )
     const hasMore = res.rows.length > limit
     const items = res.rows.slice(0, limit)

@@ -26,7 +26,7 @@ describe('D-20 — advisory fields race into cache', () => {
     const src = read('src/extension/background.js');
     const gpStart = src.indexOf('async function getProductInfo(');
     expect(gpStart).toBeGreaterThan(-1);
-    const gpBody = src.slice(gpStart, gpStart + 3500);
+    const gpBody = src.slice(gpStart).split(/\n}/)[0];
     const cloneIdx  = gpBody.indexOf('structuredClone(result)');
     const enrichIdx = gpBody.indexOf('appendThresholdAdvisories(result');
     expect(cloneIdx).toBeGreaterThan(-1);

@@ -38,27 +38,37 @@ export const PatientTargetsView: React.FC = () => {
   const [patientRef, setPatientRef] = useState('')
   const [nutrientCode, setNutrientCode] = useState('SodiumMG')
   const [comparator, setComparator] = useState<'lte' | 'lt' | 'gte' | 'gt'>('lte')
-  const [value, setValue] = useState(2000)
+  const [value, setValue] = useState('')
+  const [basis, setBasis] = useState<'per_day' | 'per_100g'>('per_day')
   const [unit, setUnit] = useState<'mg' | 'g'>('mg')
   const [severity, setSeverity] = useState<'info' | 'caution' | 'critical'>('critical')
   const [reason, setReason] = useState('')
 
+  const [subject, setSubject] = useState('')
+  const [selection, setSelection] = useState('')
+  const request = useRef(0)
   const loadTargets = useCallback(async () => {
-    setLoading(true)
+    const seq = ++request.current
+    setTargets([])
     setLoadError(null)
-    try {
-      const data = await cadApi.getTargets()
-      setTargets(data)
-    } catch (err: any) {
-      setTargets([])
-      setLoadError(err?.message || 'Unable to load prescribed clinical targets.')
-    } finally {
+    if (!subject && claims.role !== 'role:patient') {
       setLoading(false)
+      return
     }
-  }, [])
+    setLoading(true)
+    try {
+      const data = await cadApi.getTargets(subject)
+      if (seq === request.current) setTargets(data)
+    } catch (err: any) {
+      if (seq === request.current) setLoadError(err?.message || 'Unable to load clinical targets.')
+    } finally {
+      if (seq === request.current) setLoading(false)
+    }
+  }, [subject, claims.role])
 
   useEffect(() => {
-    loadTargets()
+    void loadTargets()
+    return () => { request.current++ }
   }, [loadTargets, claims.tenantId])
 
   useEffect(() => {
@@ -73,7 +83,7 @@ export const PatientTargetsView: React.FC = () => {
 
   const handleCreateTarget = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!reason || !patientRef || submitting) return
+    if (!value.trim() || !reason.trim() || !patientRef.trim() || submitting) return
 
     setSubmitting(true)
     setActionError(null)
@@ -83,16 +93,19 @@ export const PatientTargetsView: React.FC = () => {
         subject_ref: patientRef.trim(),
         nutrient_code: nutrientCode,
         unit,
-        basis: 'per_day',
+        basis,
         comparator,
         value: Number(value),
         severity,
         reason: reason.trim(),
       })
-      setTargets((prev) => [created, ...prev])
+      setSelection(patientRef.trim())
+      setSubject(patientRef.trim())
+      if (subject === patientRef.trim()) setTargets((prev) => [created, ...prev])
       setShowModal(false)
       setPatientRef('')
       setReason('')
+      setValue('')
     } catch (err: any) {
       setActionError(err?.message || 'Failed to prescribe clinical target.')
     } finally {
@@ -117,8 +130,7 @@ export const PatientTargetsView: React.FC = () => {
         title="Nutrient targets and signed bundles"
         description={
           <>
-            Clinic: <strong>{activeTenant?.name || claims.tenantId}</strong>. Targets are compiled
-            into ES256-signed client bundles.
+            Clinic <strong>{activeTenant?.name || claims.tenantId}</strong>. Review targets for one patient at a time.
           </>
         }
         actions={
@@ -135,6 +147,18 @@ export const PatientTargetsView: React.FC = () => {
           </div>
         }
       />
+
+      {claims.role !== 'role:patient' && (
+        <form className="flex items-end gap-2" onSubmit={(event) => {
+          event.preventDefault()
+          if (subject === selection.trim()) void loadTargets()
+          else setSubject(selection.trim())
+        }}>
+          <Input required label="Patient reference" value={selection}
+            onChange={(event) => setSelection(event.currentTarget.value)} />
+          <Button type="submit" disabled={!selection.trim() || loading}>View targets</Button>
+        </form>
+      )}
 
       {(loadError || actionError) && (
         <div
@@ -266,6 +290,15 @@ export const PatientTargetsView: React.FC = () => {
             value={patientRef}
             onChange={(e) => setPatientRef(e.currentTarget.value)}
           />
+          <label>Target basis
+            <select value={basis} onChange={(event) => {
+              setBasis(event.currentTarget.value as 'per_day' | 'per_100g')
+              setValue('')
+            }}>
+              <option value="per_day">Daily target</option>
+              <option value="per_100g">Per 100 g limit</option>
+            </select>
+          </label>
 
           <div className="grid grid-cols-2 gap-3">
             <Select
@@ -305,9 +338,9 @@ export const PatientTargetsView: React.FC = () => {
                 <input
                   aria-label="Target numeric limit"
                   type="number"
-                  required
+                  required min="0" step="any"
                   value={value}
-                  onChange={(e) => setValue(Number(e.currentTarget.value))}
+                  onChange={(e) => setValue(e.currentTarget.value)}
                   className="h-10 px-3 bg-surface text-foreground font-bold text-[12px] rounded-xl border border-border-control outline-none focus-visible:ring-2 focus-visible:ring-focus w-full"
                 />
               </div>

@@ -42,8 +42,9 @@ class NutriScoreContentEngine {
     if (!href) return true;
     try {
       const u = new URL(href);
-      const path = (u.pathname || "/").toLowerCase();
-      if (EXCLUDED_ROUTE_PREFIXES.some((prefix) => path === prefix || path.startsWith(prefix + "/"))) {
+      const path = decodeURIComponent(u.pathname || "/").toLowerCase().replace(/\/{2,}/g, "/");
+      if (EXCLUDED_ROUTE_PREFIXES.some((prefix) => path === prefix || path.startsWith(prefix + "/") ||
+          path.includes(prefix + "/") || path.endsWith(prefix))) {
         return true;
       }
       if (this.adapter && typeof this.adapter.matchesUrl === "function" && !this.adapter.matchesUrl(href)) {
@@ -56,6 +57,7 @@ class NutriScoreContentEngine {
   }
 
   _safeSend(message, callback) {
+    if (this._isExcludedRoute()) { callback?.({ ok: false, error: "ROUTE_EXCLUDED" }); return; }
     try {
       chrome.runtime.sendMessage(message, response => {
         if (chrome.runtime.lastError) { callback?.({ ok: false, error: "EXTENSION_CONTEXT_INVALIDATED" }); return; }

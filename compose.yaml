@@ -6,6 +6,7 @@
 #            api, gateway, cad, mailpit)
 #   ci    — quality-gate runner (ci service, postgres, keycloak, postgrest, api)
 #   e2e   — adds mock-retailers and e2e Playwright runner
+#   jobs  — opt-in signed local imports against an explicitly configured database
 #
 # Usage:
 #   docker compose --profile dev up --build
@@ -42,12 +43,31 @@ services:
   # ---------------------------------------------------------------------------
   # CI quality-gate runner
   # ---------------------------------------------------------------------------
+  db-check:
+    image: postgres:16-bookworm@sha256:5264710be20f409750ac6dc4e5706dcef929c87e241605463f0f9aefa932a8d9
+    profiles: [ci]
+    user: postgres
+    network_mode: none
+    working_dir: /app
+    environment:
+      NUT_DB_SCRATCH: isolated
+    volumes:
+      - ./db:/app/db:ro
+      - ./scripts/db-test.sh:/app/scripts/db-test.sh:ro
+    tmpfs:
+      - /tmp:mode=1777
+    entrypoint: ['/bin/bash', '-ec']
+    command: ["sed 's/\\r$$//' scripts/db-test.sh | bash"]
+
   ci:
     build:
       context: .
       dockerfile: docker/toolchain.Dockerfile
       target: ci
     profiles: [ci]
+    depends_on:
+      db-check:
+        condition: service_completed_successfully
     environment:
       <<: *common-env
       NODE_ENV: test
@@ -114,27 +134,46 @@ services:
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://postgres:5432/nutriscore
       KC_DB_USERNAME: nutriscore_app
-      KC_DB_PASSWORD: ${KC_DB_PASSWORD:-nutriscore_dev_secret_pg_pass_2026}
+      KC_HOSTNAME: ${KC_HOSTNAME:-https://localhost:8443/auth}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: 'true'
       KC_HOSTNAME_STRICT: 'false'
       KC_HTTP_RELATIVE_PATH: /auth
       KC_HTTP_ENABLED: 'true'
       KC_PROXY_HEADERS: xforwarded
       KC_HEALTH_ENABLED: 'true'
-      KEYCLOAK_ADMIN: admin
-      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-nutriscore_dev_secret_kc_admin_2026}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:-kc_dev_ops}
     volumes:
       - ./infra/keycloak-realm.json:/opt/keycloak/data/import/nutriscore-realm.json:ro
     secrets:
       - pg_password
       - kc_admin_password
-    command: ['start-dev', '--import-realm']
+    entrypoint: ['/bin/sh', '-c']
+    command:
+      - 'export KC_DB_PASSWORD=$(tr -d "\r\n" < /run/secrets/pg_password); export KC_BOOTSTRAP_ADMIN_PASSWORD=$(tr -d "\r\n" < /run/secrets/kc_admin_password); exec /opt/keycloak/bin/kc.sh start-dev --import-realm'
     healthcheck:
       test: ['CMD', '/usr/bin/bash', '-c', 'exec 3<>/dev/tcp/127.0.0.1/8080']
       interval: 10s
       timeout: 5s
-      retries: 15
-      start_period: 30s
+      retries: 20
+      start_period: 90s
     expose: ['8080']
+
+  keycloak-init:
+    image: node:22-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d
+    profiles: [dev, e2e]
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    volumes:
+      - .:/app:delegated
+    working_dir: /app
+    environment:
+      <<: *common-env
+      KEYCLOAK_INTERNAL_URL: http://keycloak:8080/auth
+      KEYCLOAK_REALM: nutriscore
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:-kc_dev_ops}
+    command: ['node', 'scripts/bootstrap-keycloak-dev.mjs']
+    restart: 'no'
 
   # ---------------------------------------------------------------------------
   # PostgREST — TODO(stage-a §4.7.2)
@@ -152,7 +191,6 @@ services:
       PGRST_DB_SCHEMA: public
       PGRST_DB_ANON_ROLE: anon
       PGRST_JWT_SECRET_IS_BASE64: 'false'
-      PGRST_JWT_ROLE_CLAIM_KEY: '.app_role'
     secrets:
       - pg_password
     expose: ['3000']
@@ -195,9 +233,23 @@ services:
       NODE_ENV: production
       OPA_URL: ${OPA_URL:-http://opa:8181}
       ALLOW_STAGE_A_CRYPTO: ${ALLOW_STAGE_A_CRYPTO:-true}
+      NUT_RELEASES: ${NUT_RELEASES:-disabled}
+      NUT_RELEASE_PUBLIC_KEY: ${NUT_RELEASE_PUBLIC_KEY:-}
+      NUT_TELEMETRY_MODE: ${NUT_TELEMETRY_MODE:-shadow}
       DATABASE_URL: ${DATABASE_URL:-postgres://nutriscore_app:nutriscore_dev_secret_pg_pass_2026@postgres:5432/nutriscore}
       KEYCLOAK_INTERNAL_URL: http://keycloak:8080/auth
       KEYCLOAK_REALM: nutriscore
+      OIDC_EXPECTED_ISS: ${OIDC_EXPECTED_ISS:-https://localhost:8443/auth/realms/nutriscore}
+      OIDC_EXPECTED_AUD: ${OIDC_EXPECTED_AUD:-nutriscore-api}
+      PUBLIC_OIDC_ISSUER: ${PUBLIC_OIDC_ISSUER:-https://localhost:8443/auth/realms/nutriscore}
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-https://localhost:8443/api}
+      OPA_ENFORCE_AUTH: ${OPA_ENFORCE_AUTH:-enforce}
+      OPA_ENFORCE_CONSENT: ${OPA_ENFORCE_CONSENT:-enforce}
+      OPA_ENFORCE_EXCHANGE: ${OPA_ENFORCE_EXCHANGE:-enforce}
+      OPA_ENFORCE_CLINICAL: ${OPA_ENFORCE_CLINICAL:-enforce}
+      OPA_ENFORCE_ENCLAVE: ${OPA_ENFORCE_ENCLAVE:-enforce}
+      OPA_ENFORCE_ADMIN: ${OPA_ENFORCE_ADMIN:-enforce}
+      OPA_ENFORCE_V1_LEGACY: ${OPA_ENFORCE_V1_LEGACY:-enforce}
       POSTGREST_URL: http://postgrest:3000
       SMTP_HOST: ${SMTP_HOST:-mailpit}
       SMTP_PORT: ${SMTP_PORT:-1025}
@@ -274,22 +326,76 @@ services:
   # ---------------------------------------------------------------------------
   # E2E Playwright runner
   # ---------------------------------------------------------------------------
-  e2e:
+  orders:
     build:
       context: .
       dockerfile: docker/toolchain.Dockerfile
       target: ci
+    profiles: [jobs]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    volumes:
+      - type: bind
+        source: ${NUT_EVIDENCE_DIR:-./.secrets/nut04-input}
+        target: /evidence
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      DATABASE_URL: ${NUT_JOB_DATABASE_URL:-}
+      NUT_IMPORT_TENANT: ${NUT_IMPORT_TENANT:-}
+      NUT_ORDER_FILE: /evidence/orders.json
+      NUT_APPROVED_FEED: /evidence/products.json
+      NUT_ORDER_PUBLIC_KEY: ${NUT_ORDER_PUBLIC_KEY:-}
+      NUT_FEED_PUBLIC_KEY: ${NUT_FEED_PUBLIC_KEY:-}
+      NUT_IMPORT_INTERVAL_SECONDS: ${NUT_IMPORT_INTERVAL_SECONDS:-0}
+    command: ['node', 'scripts/order-worker.mjs']
+
+  evidence:
+    build:
+      context: .
+      dockerfile: docker/toolchain.Dockerfile
+      target: ci
+    profiles: [jobs]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    volumes:
+      - type: bind
+        source: ${NUT_APPROVAL_DIR:-./.secrets/nut04-approval}
+        target: /evidence
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      DATABASE_URL: ${NUT_EVIDENCE_DATABASE_URL:-}
+      NUT_IMPORT_TENANT: ${NUT_IMPORT_TENANT:-}
+      NUT_EVIDENCE_FILE: /evidence/record.json
+      NUT_EVALUATOR_PUBLIC_KEY: ${NUT_EVALUATOR_PUBLIC_KEY:-}
+      NUT_FINANCE_PUBLIC_KEY: ${NUT_FINANCE_PUBLIC_KEY:-}
+      NUT_COUNTERSIGN_PUBLIC_KEY: ${NUT_COUNTERSIGN_PUBLIC_KEY:-}
+      NUT_RELEASE_PUBLIC_KEY: ${NUT_RELEASE_PUBLIC_KEY:-}
+    command: ['node', 'scripts/record-evidence.mjs']
+
+  e2e:
+    build:
+      context: .
+      dockerfile: docker/toolchain.Dockerfile
+      target: e2e
     profiles: [e2e]
-    depends_on:
-      - gateway
-      - mock-retailers
+    # Both suites create their own loopback fixture servers.
     environment:
       <<: *common-env
-      PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: /usr/bin/chromium
+      VITE_API_URL: https://api.nutriscore.co.ke/api
+      VITE_OIDC_ISSUER: https://auth.nutriscore.co.ke/realms/nutriscore
+      VITE_CLINICAL_RETENTION_YEARS: '20'
       CI: 'true'
     volumes:
       - ./e2e/results:/app/e2e/results
-    command: ['npx', 'playwright', 'test']
+    command: ['sh', '-ec', 'npm run build && npx playwright test']
 
 # ---------------------------------------------------------------------------
 # Volumes

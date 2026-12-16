@@ -11,6 +11,9 @@ import type { AddressInfo } from 'node:net'
 import { createApiApp } from '../../../../../services/api/src/server.mjs'
 import { TelemetryStore } from '../../../../../services/api/src/store.mjs'
 import { ConsentRegisterService } from '../../../../../services/api/src/consent-register.mjs'
+import { ORG_KIND_BY_ROLE } from '../../../../shared/rbac-generated'
+import { clinicalFixture } from './support/clinical'
+import { releaseFixture } from './support/release'
 
 type RoleFixture = {
   sub: string
@@ -22,12 +25,13 @@ type RoleFixture = {
 }
 
 async function createMultiActorHarness() {
-  const store = new TelemetryStore()
+  const store = clinicalFixture(new TelemetryStore())
   const consentService = new ConsentRegisterService(store)
 
   await consentService.registerConsent({
     consent_ref: 'cr_char_c1',
     patient_ref: 'patient-test-01',
+    tenant_id: 'tenant-test-01',
     purpose: 'C1',
     notice_hash: 'char-h1',
   })
@@ -113,6 +117,9 @@ async function createMultiActorHarness() {
     },
   }
 
+  for (const key of ['clinician1', 'clinician2', 'dietitian1']) {
+    store.assignClinician('tenant-test-01', actors[key].sub, 'patient-test-01')
+  }
   const { server } = createApiApp({
     store,
     consentService,
@@ -124,6 +131,8 @@ async function createMultiActorHarness() {
         sub: a.sub,
         email: a.email,
         tenant_id: 'tenant-test-01',
+        org_kind: ORG_KIND_BY_ROLE[a.role as keyof typeof ORG_KIND_BY_ROLE] || 'hospital',
+        org_id: a.role === 'role:retailer_enclave_consumer' ? 'naivas' : undefined,
         app_role: a.role,
         lic_ok: Boolean(a.licOk),
         auditor_scope: a.auditorScope,
@@ -211,6 +220,14 @@ describe('Characterization Suite: Legacy 7 Roles Golden Masters (Baseline)', () 
       })
       expect(peerCosign.status).toBe(200)
 
+      const ingest = await fetch(h.baseUrl + '/bff/clinical/cia/ingest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: c1.cookie, 'x-ns-csrf': c1.csrf },
+        body: JSON.stringify({ patient_uuid: 'patient-test-01', c1_consent_ref: 'cr_char_c1',
+          mode: 'structured_form', form: { patient_uuid: 'patient-test-01', conditions: ['I10'],
+            sbp_mmhg: 145, observed_at: new Date().toISOString() } }),
+      })
+      expect(ingest.status).toBe(200)
       const compileRes = await fetch(`${h.baseUrl}/bff/clinical/profile/compile`, {
         method: 'POST',
         headers: {
@@ -222,7 +239,7 @@ describe('Characterization Suite: Legacy 7 Roles Golden Masters (Baseline)', () 
         body: JSON.stringify({
           patient_uuid: 'patient-test-01',
           c1_consent_ref: 'cr_char_c1',
-          canonical: { conditions: [{ code: 'I10', active: true }] },
+          approved_bounds: { sodium_mg_per_100g_max: 400 },
           clinician_constraints: [
             {
               nutrient: 'sodium_mg',
@@ -246,7 +263,7 @@ describe('Characterization Suite: Legacy 7 Roles Golden Masters (Baseline)', () 
     try {
       const d = await h.signInAs('dietitian1')
       const targetsRes = await fetch(`${h.baseUrl}/v1/targets`, {
-        headers: { Cookie: d.cookie, Connection: 'close' },
+        headers: { Cookie: d.cookie, 'x-ns-subject': 'patient-test-01', Connection: 'close' },
       })
       expect(targetsRes.status).toBe(200)
 
@@ -265,6 +282,7 @@ describe('Characterization Suite: Legacy 7 Roles Golden Masters (Baseline)', () 
         },
         body: JSON.stringify({
           patient_uuid: 'patient-test-01',
+          c1_consent_ref: 'cr_char_c1',
           note_type: 'dietary_review',
           channel: 'in_person',
           duration_minutes: 20,
@@ -357,12 +375,13 @@ describe('Characterization Suite: Legacy 7 Roles Golden Masters (Baseline)', () 
   it('commercial_stakeholder: reads k>=20 T5 retail enclave report', async () => {
     const h = await createMultiActorHarness()
     try {
-      h.store.seedEnclaveT5CategoryStats('naivas', '2026Q4', [
+      const sign = releaseFixture(h.store, 'tenant-test-01')
+      sign('T5', 'naivas', '2026-Q4', [
         {
           category: 'beverages',
           shopper_count: 20,
           order_count: 15,
-          impression_count: 120,
+          impression_count: 100,
           swap_acceptance_rate: 0.25,
           bhi_mean: 75,
         },
@@ -376,10 +395,7 @@ describe('Characterization Suite: Legacy 7 Roles Golden Masters (Baseline)', () 
           'x-ns-csrf': m.csrf,
           Connection: 'close',
         },
-        body: JSON.stringify({
-          retailer_id: 'naivas',
-          window: '2026Q4',
-        }),
+        body: JSON.stringify({ window: '2026-Q4' }),
       })
       expect(enclaveRes.status).toBe(200)
     } finally {

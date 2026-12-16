@@ -64,6 +64,12 @@ export async function enforcePdpWithAudit({
   purpose = 'care',
   auditAllow = false,
   failClosedOnAuditErr = false,
+  release,
+  protocol,
+  contact,
+  orgId,
+  level,
+  authorId,
 }) {
   if (typeof enforce === 'function') {
     try {
@@ -82,6 +88,12 @@ export async function enforcePdpWithAudit({
         purpose,
         auditAllow,
         failClosedOnAuditErr,
+        release,
+        protocol,
+        contact,
+        orgId,
+        level,
+        authorId,
         legacyEvaluator: () =>
           pdp.evaluate({
             actor,

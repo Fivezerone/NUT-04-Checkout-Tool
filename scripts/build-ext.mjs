@@ -21,14 +21,9 @@ cpSync('src/extension', extOutDir, {
   filter: (src) => !src.endsWith('.xlsx') && !src.includes('data\\') && !src.includes('data/'),
 })
 
-// 2. Copy curated catalog JSON fallback data files
-mkdirSync(`${extOutDir}/data`, { recursive: true })
-const dataFiles = ['quickmart_products.json', 'naivas_products.json', 'carrefour_products.json']
-for (const file of dataFiles) {
-  if (existsSync(`src/extension/data/${file}`)) {
-    copyFileSync(`src/extension/data/${file}`, `${extOutDir}/data/${file}`)
-  }
-}
+// A missing or changed required input blocks packaging.
+const { packageCatalogues } = await import('./catalogue-v2.mjs')
+await packageCatalogues(`${extOutDir}/data`)
 
 // 3. Inject runtime configuration into background/extension config.js (never leak localhost in dist/)
 const configPath = `${extOutDir}/config.js`
@@ -50,6 +45,16 @@ if (existsSync(configPath)) {
 
   configContent = configContent.replace('__VITE_API_URL__', rawApi)
   configContent = configContent.replace('__VITE_OIDC_ISSUER__', rawIssuer)
+  if (process.env.DPT_PUBLIC_JWK) {
+    const { kty, crv, x, kid } = JSON.parse(process.env.DPT_PUBLIC_JWK)
+    if (kty !== 'OKP' || crv !== 'Ed25519' || !/^[\w-]{43}$/.test(x) || !kid) {
+      throw new Error('Invalid pinned DPT key')
+    }
+    configContent = configContent.replace(
+      'DPT_PUBLIC_KEY: null',
+      () => 'DPT_PUBLIC_KEY: ' + JSON.stringify({ kty, crv, x, kid }),
+    )
+  }
   writeFileSync(configPath, configContent, 'utf8')
 }
 

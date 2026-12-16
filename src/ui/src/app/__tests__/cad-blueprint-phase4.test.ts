@@ -9,6 +9,7 @@ import {
   SOD_CONFLICT_PAIRS,
 } from '../../../../../services/api/src/bff/rbac-generated.mjs'
 import { PolicyDecisionPoint } from '../../../../../services/api/src/bff/pdp.mjs'
+import { TelemetryStore } from '../../../../../services/api/src/store.mjs'
 import { createEnforcer, PolicyDeniedError } from '../../../../../services/api/src/bff/policy-middleware.mjs'
 
 describe('CAD Blueprint Phase 4: Zero-Trust SSOT RBAC & ABAC Policy Engine', () => {
@@ -94,6 +95,7 @@ describe('CAD Blueprint Phase 4: Zero-Trust SSOT RBAC & ABAC Policy Engine', () 
 
   it('enforces ABAC relationship check, break-glass read-only & fail-closed PEP decisions', async () => {
     const enforce = createEnforcer({
+      store: new TelemetryStore(),
       opa: {
         async decide(input: any) {
           if (input.relationship && !input.relationship.active && !input.break_glass) {
@@ -122,7 +124,7 @@ describe('CAD Blueprint Phase 4: Zero-Trust SSOT RBAC & ABAC Policy Engine', () 
         recordsFor: async (patientRef: string) => (patientRef === 'patient-linked' ? [{ purpose: 'C1', status: 'active' }] : []),
       },
       grants: {
-        activeFor: async (userId: string) => (userId === 'bg-clinician' ? { grant_id: 'g-1', active: true, read_only: true } : null),
+        activeFor: async (userId: string) => (userId === 'bg-clinician' ? { approver_id: 'independent-reviewer', grant_id: 'g-1', active: true, read_only: true } : null),
       },
       enforceGroups: { CLINICAL: 'enforce' },
     })

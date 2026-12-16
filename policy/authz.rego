@@ -7,7 +7,7 @@ import rego.v1
 
 default allow := false
 
-policy_ver := "nutriscore-rbac@2026-12-09"
+policy_ver := "nutriscore-rbac@2026-12-10"
 
 # ---------------------------------------------------------------- vocabulary
 clinical_staff := {"role:writing_clinician", "role:clinical_staff_dietitian"}
@@ -188,7 +188,7 @@ weights_within_bounds if {
 }
 
 # P-06 consent gate, bound to the subject and (for C3) to the named recipient
-required_purpose := "C1" if input.resource in {"clinical_profile", "dietary_profile_token", "care_timelog"}
+required_purpose := "C1" if input.resource in {"clinical_profile", "dietary_profile_token", "care_timelog", "outcome_record", "hospital_digest"}
 
 required_purpose := "C2" if input.resource == "telemetry_event"
 
@@ -204,11 +204,19 @@ required_purpose := "C4" if {
 
 required_purpose := "C4" if input.resource == "retail_report"
 
-recipient_ok(c) if not input.recipient
+recipient_ok(_) if required_purpose != "C3"
 
-recipient_ok(c) if input.recipient in c.recipients
+recipient_ok(c) if {
+	required_purpose == "C3"
+	count(input.actor.org_id) > 0
+	input.recipient == input.actor.org_id
+	count(c.recipients) == 1
+	input.recipient in c.recipients
+}
 
 consent_ok if {
+	required_purpose != "C4"
+	count(input.patient_ref) > 0
 	some c in input.consent.records
 	c.purpose == required_purpose
 	c.active == true
@@ -216,9 +224,32 @@ consent_ok if {
 	recipient_ok(c)
 }
 
+consent_ok if {
+	input.resource in {"payer_report", "retail_report"}
+	input.level == "cohort"
+	input.release.consent_verified == true
+	input.release.org_id == input.actor.org_id
+	count(input.actor.org_id) > 0
+}
+
+self_access if {
+	actor_roles == {"role:patient"}
+	input.subject_is_actor
+	input.action == "read"
+	input.resource in t0_resources
+}
+
+care_token_withdrawal if {
+	"svc:token_exchange" in actor_roles
+	input.resource == "dietary_profile_token"
+	input.action == "revoke"
+	input.cause_purpose == "C1"
+}
+
 deny contains {"rule": "P06_CONSENT", "reason": sprintf("active %s consent bound to subject required", [required_purpose])} if {
 	required_purpose
-	not input.subject_is_actor
+	not care_token_withdrawal
+	not self_access
 	not is_consent_pdp
 	not consent_ok
 }
@@ -246,8 +277,11 @@ deny contains {"rule": "P08_K_ANONYMITY", "reason": "retail release must be a fi
 release_t4_ok if {
 	input.release.template_fixed == true
 	count(input.release.expert_cert_ref) > 0
+	is_number(input.release.linkage_risk)
+	input.release.linkage_risk >= 0
 	input.release.linkage_risk <= 0.09
 	input.release.min_cell_shoppers >= 20
+	input.release.min_cell_orders >= 10
 }
 
 deny contains {"rule": "P09_EXPERT_DETERMINATION", "reason": "payer release needs Expert Determination and linkage risk <= 0.09"} if {
@@ -329,7 +363,7 @@ deny contains {"rule": "P14_INDEPENDENT_REVOCATION", "reason": "revoking C2, C3 
 # P-15 residency
 deny contains {"rule": "P15_RESIDENCY", "reason": "zone 1-4 access only from Kenya"} if {
 	input.zone in {1, 2, 3, 4}
-	input.network.region != "KE"
+	object.get(input, ["network", "region"], "") != "KE"
 }
 
 deny contains {"rule": "P15_RESIDENCY", "reason": "remote foreign support requires a transfer assessment"} if {

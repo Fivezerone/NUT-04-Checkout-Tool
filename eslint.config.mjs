@@ -10,6 +10,9 @@ export default [
     ignores: [
       'dist/**',
       'dist-ui/**',
+      'dist-dev/**',
+      '.snapshots/**',
+      '.secrets/**',
       'node_modules/**',
       'coverage/**',
       'android/**',

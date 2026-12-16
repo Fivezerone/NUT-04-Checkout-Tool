@@ -39,13 +39,13 @@ export function evaluateDailyDqGates({
   const pct = (num, den, emptyDefault = 100) =>
     den <= 0 ? emptyDefault : Number(((num / den) * 100).toFixed(4))
 
-  const schemaConfPct = pct(schemaValidEvents, totalEventsReceived, 100)
-  const consentLinkPct = pct(eventsWithActiveConsent, schemaValidEvents, 100)
+  const schemaConfPct = pct(schemaValidEvents, totalEventsReceived, 0)
+  const consentLinkPct = pct(eventsWithActiveConsent, schemaValidEvents, 0)
   const postDedupDupPct = pct(postDedupDuplicateEvents, schemaValidEvents, 0)
   const latenessP95Hours = Number(percentile95(latenessHoursSamples).toFixed(4))
-  const catalogueCompPct = pct(catalogueCoreCompleteSkus, catalogueTotalSkus, 100)
+  const catalogueCompPct = pct(catalogueCoreCompleteSkus, catalogueTotalSkus, 0)
   const unitFailPct = pct(unitConversionFailures, unitConversionsAttempted, 0)
-  const lineagePct = pct(goldRecordsWithFullLineage, goldRecordsTotal, 100)
+  const lineagePct = pct(goldRecordsWithFullLineage, goldRecordsTotal, 0)
 
   const gates = {
     schema_conformance: {
@@ -85,10 +85,21 @@ export function evaluateDailyDqGates({
     },
   }
 
-  const allPassed = Object.values(gates).every((g) => g.passed)
+  const populated =
+    [
+      totalEventsReceived,
+      schemaValidEvents,
+      catalogueTotalSkus,
+      unitConversionsAttempted,
+      goldRecordsTotal,
+    ].every((n) => Number.isSafeInteger(n) && n > 0) &&
+    latenessHoursSamples.length > 0 &&
+    latenessHoursSamples.every((n) => Number.isFinite(n) && n >= 0)
+  const allPassed = populated && Object.values(gates).every((g) => g.passed)
 
   return {
     run_date: runDate || new Date().toISOString().slice(0, 10),
+    populated,
     schema_conf_pct: schemaConfPct,
     consent_link_pct: consentLinkPct,
     post_dedup_dup_pct: postDedupDupPct,

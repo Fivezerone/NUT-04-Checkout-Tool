@@ -94,16 +94,16 @@ const ROLE_ACTION_ALLOW_MATRIX = {
       'approve',
       'propose',
     ]),
-    clinical_ingestion: new Set(['read', 'write']),
+    clinical_ingestion: new Set(['read', 'write', 'create']),
     clinical_digest: new Set(['read', 'export']),
     patient_directory: new Set(['read']),
     target: new Set(['read', 'write', 'create', 'cosign', 'approve']),
     health_mode: new Set(['read', 'write']),
     patient_link: new Set(['read', 'write', 'create']),
     consent: new Set(['read', 'create', 'revoke']),
-    dsr: new Set(['read', 'write']),
-    adaptation_proposal: new Set(['read', 'write', 'propose', 'approve']),
-    care_log: new Set(['read', 'write']),
+    dsr: new Set(['read', 'write', 'create']),
+    adaptation_proposal: new Set(['read', 'write', 'propose', 'approve', 'update', 'sign']),
+    care_log: new Set(['read', 'write', 'create']),
   },
   'role:clinical_staff_dietitian': {
     clinical_profile: new Set(['read', 'propose']),
@@ -113,7 +113,7 @@ const ROLE_ACTION_ALLOW_MATRIX = {
     health_mode: new Set(['read']),
     patient_link: new Set(['read']),
     consent: new Set(['read']),
-    care_log: new Set(['read', 'write']),
+    care_log: new Set(['read', 'write', 'create']),
     adaptation_proposal: new Set(['read', 'propose']),
   },
   'role:retailer_enclave_consumer': {
@@ -128,7 +128,7 @@ const ROLE_ACTION_ALLOW_MATRIX = {
   },
   'role:patient': {
     consent: new Set(['read', 'create', 'revoke']),
-    dsr: new Set(['read', 'write']),
+    dsr: new Set(['read', 'write', 'create']),
     telemetry_viewer: new Set(['read']),
     token_exchange: new Set(['write']),
     patient_self: new Set(['read']),
@@ -137,6 +137,8 @@ const ROLE_ACTION_ALLOW_MATRIX = {
 
 const STEP_UP_REQUIRED_ACTIONS = new Set([
   'write',
+  'create',
+  'update',
   'sign',
   'approve',
   'cosign',
@@ -155,7 +157,15 @@ const CLINICAL_WRITE_RESOURCES = new Set([
   'target',
   'adaptation_proposal',
 ])
-const CLINICAL_WRITE_ACTIONS = new Set(['write', 'sign', 'compile', 'cosign', 'approve', 'create'])
+const CLINICAL_WRITE_ACTIONS = new Set([
+  'write',
+  'sign',
+  'compile',
+  'cosign',
+  'approve',
+  'create',
+  'update',
+])
 
 export class PolicyDecisionPoint {
   constructor(options = {}) {
@@ -375,7 +385,7 @@ export class PolicyDecisionPoint {
         consentRef,
         requiredPurpose,
         Date.now(),
-        subjectRef ? { subjectRef } : {},
+        { subjectRef, tenantId },
       )
       if (!active) {
         return {

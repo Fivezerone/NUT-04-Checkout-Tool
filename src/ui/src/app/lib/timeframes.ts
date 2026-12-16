@@ -23,7 +23,7 @@ export interface Timeframe {
 export const RETENTION_MONTHS = 3;
 
 export function retentionCutoff(now: Date = new Date()): number {
-  return subMonths(startOfDay(now), RETENTION_MONTHS).getTime();
+  return now.getTime() - 90 * 86_400_000;
 }
 
 export function getTimeframe(key: TimeframeKey, nowMs: number = Date.now()): Timeframe {
@@ -81,11 +81,11 @@ export function getTimeframe(key: TimeframeKey, nowMs: number = Date.now()): Tim
       const start = retentionCutoff(now);
       return {
         key,
-        label: 'Past 3 Months',
+        label: 'Past 90 Days',
         start,
         end: nowMs,
         bucket: 'week',
-        previous: null, // Older data does not exist under 3-month retention policy
+        previous: null, // Older data does not exist under 90-day retention policy
       };
     }
   }
@@ -95,6 +95,6 @@ export const TIMEFRAME_OPTIONS: { key: TimeframeKey; label: string }[] = [
   { key: 'today', label: 'Today' },
   { key: 'week', label: 'This Week' },
   { key: 'month', label: 'This Month' },
-  { key: '3months', label: 'Past 3 Months' },
+  { key: '3months', label: 'Past 90 Days' },
 ];
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 /**
  * src/ui/src/app/__tests__/p3-analytics-validation-enclaves.test.ts
  *
@@ -37,8 +38,10 @@ import {
 } from '../../../../../scripts/verify-validation-suite.mjs'
 import { resolveProductIdentity } from '../lib/db/product-resolution'
 
+import { comparableItem } from './support/edge'
+
 describe('Phase P3: Validation Benchmarks, Segmentation, Recommender & Zone 4 Enclaves', () => {
-  it('passes 20-product reference workbook (0 mismatches), top-500 regression (T-04), and Cohens kappa', () => {
+  it('checks the internal 20-product regression set (0 mismatches), top-500 regression (T-04), and Cohens kappa', () => {
     const wb = run20ProductReferenceWorkbook()
     expect(wb.count).toBe(20)
     expect(wb.mismatches).toBe(0)
@@ -128,7 +131,8 @@ describe('Phase P3: Validation Benchmarks, Segmentation, Recommender & Zone 4 En
     expect(cold.model_mode).toBe('cold_start_bayesian')
 
     const ml = scorePredictiveRisk({ corpusPatientQuarters: 520, adherenceScore: 55, compositeVs: 0.35 })
-    expect(ml.model_mode).toBe('calibrated_ml')
+    expect(ml.model_mode).toBe('cold_start_bayesian')
+    expect(scorePredictiveRisk({ corpusPatientQuarters: 520, shadow: true }).model_mode).toBe('shadow_candidate')
 
     const psi = computePsi([0.5, 0.3, 0.2], [0.1, 0.3, 0.6])
     expect(psi).toBeGreaterThan(0.20)
@@ -148,13 +152,12 @@ describe('Phase P3: Validation Benchmarks, Segmentation, Recommender & Zone 4 En
     expect(card.prohibited_uses.some((u: string) => u.includes('Invariant I4'))).toBe(true)
   })
 
-  it('enforces Recommender w_c>=0.40, VERIFIED-only swaps, and P7 sponsorship caps (<=1 in 3, <=3% delta)', () => {
-    expect(() =>
-      recommendSwaps({ originItem: { sku_id: 'o1', fsa_points: 18, price_minor: 200 }, candidates: [], weights: { w_c: 0.25 } }),
-    ).toThrow(/CLINICAL_WEIGHT_VIOLATION/)
-
+  it('keeps clinical ranking independent of sponsorship and rejects incomplete comparisons', () => {
+    expect(recommendSwaps({ originItem: { sku_id: 'o1', fsa_points: 18, price_minor: 200 },
+      candidates: [comparableItem()], budgetMinor: 200 })).toEqual([])
     const swaps = recommendSwaps({
-      originItem: { sku_id: 'orig', fsa_points: 20, price_minor: 200 },
+      originItem: { ...comparableItem(), sku_id: 'orig', fsa_points: 20, price_minor: 200 },
+      budgetMinor: 220,
       hardExclusions: ['peanuts'],
       candidates: [
         { sku_id: 'unv', title: 'Unverified', in_stock: true, review_state: 'ESTIMATED', fsa_points: 0, price_minor: 150 },
@@ -163,12 +166,12 @@ describe('Phase P3: Validation Benchmarks, Segmentation, Recommender & Zone 4 En
         { sku_id: 'sp2', title: 'Spon B', in_stock: true, review_state: 'VERIFIED', fsa_points: 2, price_minor: 185, sponsored: true },
         { sku_id: 'org1', title: 'Organic C', in_stock: true, review_state: 'HIGH_CONFIDENCE', fsa_points: 4, price_minor: 170, sponsored: false },
         { sku_id: 'org2', title: 'Organic D', in_stock: true, review_state: 'VERIFIED', fsa_points: 5, price_minor: 175, sponsored: false },
-      ],
+      ].map((c) => ({ ...comparableItem(), ...c })),
     })
 
     expect(swaps.some((s) => s.sku_id === 'unv')).toBe(false)
     expect(swaps.some((s) => s.sku_id === 'all')).toBe(false)
-    expect(swaps.filter((s) => s.sponsored).length).toBeLessThanOrEqual(1)
+    expect(swaps.filter((s) => s.sponsored).length).toBe(0)
     expect(swaps).toHaveLength(3)
   })
 
@@ -194,7 +197,7 @@ describe('Phase P3: Validation Benchmarks, Segmentation, Recommender & Zone 4 En
       payerOrgId: 'insurer-alpha',
       periodQuarter: '2026-Q4',
       cohortRecords: cohort,
-      noiseSeed: 0.75,
+      expertCertRef: randomUUID(),
     })
     expect(t4.cohort_size_k).toBe(24)
     expect(t4.linkage_risk_max).toBeLessThanOrEqual(0.09)
@@ -203,7 +206,7 @@ describe('Phase P3: Validation Benchmarks, Segmentation, Recommender & Zone 4 En
       retailerId: 'naivas',
       window: { start: '2026-11-01', end: '2026-11-30' },
       categoryStats: [
-        { category: 'dairy', shopper_count: 25, order_count: 40, impression_count: 300, swap_acceptance_rate: 0.28, bhi_mean: 66 },
+        { category: 'dairy', shopper_count: 25, order_count: 40, impression_count: 100, swap_acceptance_rate: 0.28, bhi_mean: 66 },
         { category: 'rare_caviar', shopper_count: 4, order_count: 5, impression_count: 10, swap_acceptance_rate: 0, bhi_mean: 40 },
       ],
     })

@@ -11,11 +11,14 @@ import { createApiApp } from '../../../../../services/api/src/server.mjs'
 import { TelemetryStore } from '../../../../../services/api/src/store.mjs'
 import { HsmSigner } from '../../../../../services/api/src/crypto/hsm-signer.mjs'
 import { createEnforcer } from '../../../../../services/api/src/bff/policy-middleware.mjs'
+import { clinicalFixture } from './support/clinical'
+import { releaseFixture } from './support/release'
+import { randomUUID } from 'node:crypto'
 
 const TENANT_ID = 'tenant-test-01'
 
 async function startWave4Harness() {
-  const store = new TelemetryStore()
+  const store = clinicalFixture(new TelemetryStore())
   const actors: Record<string, any> = {
     insurer: {
       sub: 'ins-w4-01',
@@ -43,7 +46,7 @@ async function startWave4Harness() {
       sub: 'cpg-w4-01',
       email: 'cpg-sponsor@example.test',
       app_role: 'role:cpg_brand_sponsor',
-      org_kind: 'cpg_brand',
+      org_kind: 'cpg',
       org_id: 'cpg-01',
       tenant_id: TENANT_ID,
       acr: '2',
@@ -126,7 +129,7 @@ async function startWave4Harness() {
       sub: 'cust-w4-01',
       email: 'custodian1-w4@example.test',
       app_role: 'role:key_custodian',
-      org_kind: 'platform',
+      org_kind: 'independent',
       tenant_id: TENANT_ID,
       acr: '2',
       amr: ['pwd', 'otp'],
@@ -136,7 +139,7 @@ async function startWave4Harness() {
       sub: 'cust-w4-02',
       email: 'custodian2-w4@example.test',
       app_role: 'role:key_custodian',
-      org_kind: 'platform',
+      org_kind: 'independent',
       tenant_id: TENANT_ID,
       acr: '2',
       amr: ['pwd', 'otp'],
@@ -146,7 +149,7 @@ async function startWave4Harness() {
       sub: 'patient-test-01',
       email: 'patient-w4@example.test',
       app_role: 'role:patient',
-      org_kind: 'consumer',
+      org_kind: 'hospital',
       tenant_id: TENANT_ID,
       acr: '1',
       amr: ['pwd'],
@@ -161,7 +164,7 @@ async function startWave4Harness() {
 
   const { server } = createApiApp({
     store,
-    hsmSigner,
+    signer: hsmSigner,
     codeExchanger: async ({ code }) => ({ access_token: code }),
     jwtVerifier: async (token) => {
       if (!actors[token]) throw new Error('Unknown token')
@@ -180,6 +183,7 @@ async function startWave4Harness() {
       body: JSON.stringify({ code: key, code_verifier: 'v', redirect_uri: 'http://localhost/cb' }),
     })
     const body = await res.json().catch(() => ({}))
+    expect(res.status, key).toBe(200)
     const cookie = (res.headers.get('set-cookie') || '').split(';')[0]
     return { status: res.status, body, cookie, csrf: body.csrf_token as string }
   }
@@ -212,8 +216,9 @@ describe('Wave 4 T-4.1..T-4.3: Enclave Isolation, Catalogue Veto, Care-Logs, Quo
         swap_rate: 0.28,
         order_count: 2,
       }))
-      await h.store.seedEnclaveT4Cohorts('insurer-org-01', '2026-Q4', t4Cohorts)
-      await h.store.seedEnclaveT5CategoryStats('naivas', '2026-Q4', [
+      const sign = releaseFixture(h.store, TENANT_ID)
+      sign('T4', 'insurer-org-01', '2026-Q4', t4Cohorts)
+      sign('T5', 'naivas', '2026-Q4', [
         { category: 'dairy', shopper_count: 24, order_count: 14, impression_count: 90, swap_acceptance_rate: 0.3, bhi_mean: 71 },
       ])
 
@@ -248,21 +253,21 @@ describe('Wave 4 T-4.1..T-4.3: Enclave Isolation, Catalogue Veto, Care-Logs, Quo
       const crossT5 = await fetch(`${h.baseUrl}/bff/enclave/t5/retail-insights`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: ins.cookie, 'x-ns-csrf': ins.csrf, Connection: 'close' },
-        body: JSON.stringify({ retailer_id: 'naivas', window: '2026-Q4' }),
+        body: JSON.stringify({ window: '2026-Q4' }),
       })
       expect(crossT5.status).toBe(403)
 
       const crossT4 = await fetch(`${h.baseUrl}/bff/enclave/t4/outcomes`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: ret.cookie, 'x-ns-csrf': ret.csrf, Connection: 'close' },
-        body: JSON.stringify({ payer_org_id: 'insurer-org-01', period_quarter: '2026-Q4' }),
+        body: JSON.stringify({ period_quarter: '2026-Q4' }),
       })
       expect(crossT4.status).toBe(403)
 
       const compT5 = await fetch(`${h.baseUrl}/bff/enclave/t5/retail-insights`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: comp.cookie, 'x-ns-csrf': comp.csrf, Connection: 'close' },
-        body: JSON.stringify({ retailer_id: 'naivas', window: '2026-Q4' }),
+        body: JSON.stringify({ window: '2026-Q4' }),
       })
       expect(compT5.status).toBe(403)
 
@@ -270,25 +275,32 @@ describe('Wave 4 T-4.1..T-4.3: Enclave Isolation, Catalogue Veto, Care-Logs, Quo
       const okT4 = await fetch(`${h.baseUrl}/bff/enclave/t4/outcomes`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: ins.cookie, 'x-ns-csrf': ins.csrf, Connection: 'close' },
-        body: JSON.stringify({ payer_org_id: 'insurer-org-01', period_quarter: '2026-Q4', level: 'L1' }),
+        body: JSON.stringify({ period_quarter: '2026-Q4' }),
       })
       expect(okT4.status).toBe(200)
 
       const okT5 = await fetch(`${h.baseUrl}/bff/enclave/t5/retail-insights`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: ret.cookie, 'x-ns-csrf': ret.csrf, Connection: 'close' },
-        body: JSON.stringify({ retailer_id: 'naivas', window: '2026-Q4' }),
+        body: JSON.stringify({ window: '2026-Q4' }),
       })
       expect(okT5.status).toBe(200)
+      const artifact = await okT5.json()
+      const replay = await fetch(h.baseUrl + '/bff/enclave/t5/retail-insights', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: ret.cookie, 'x-ns-csrf': ret.csrf },
+        body: JSON.stringify({ window: '2026-Q4' }),
+      })
+      expect(await replay.json()).toEqual(artifact)
+      expect(artifact).toMatchObject({ tier: 'T5', schema: 'StakeholderRelease/1' })
 
       // Below k=20 suppresses report (S9)
-      await h.store.seedEnclaveT5CategoryStats('naivas', '2026-Q4-SMALL', [
+      sign('T5', 'naivas', '2026-Q3', [
         { category: 'dairy', shopper_count: 19, order_count: 15, impression_count: 50, swap_acceptance_rate: 0.2, bhi_mean: 60 },
       ])
       const smallT5 = await fetch(`${h.baseUrl}/bff/enclave/t5/retail-insights`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: ret.cookie, 'x-ns-csrf': ret.csrf, Connection: 'close' },
-        body: JSON.stringify({ retailer_id: 'naivas', window: '2026-Q4-SMALL' }),
+        body: JSON.stringify({ window: '2026-Q3' }),
       })
       expect(smallT5.status).toBe(403)
     } finally {
@@ -401,11 +413,16 @@ describe('Wave 4 T-4.1..T-4.3: Enclave Isolation, Catalogue Veto, Care-Logs, Quo
       const doc = await h.login('clinician')
       const pat = await h.login('patient')
 
+      const receipt = randomUUID()
+      h.store.assignClinician(TENANT_ID, 'doc-w4-01', 'patient-test-01')
+      await h.store.saveConsent({ tenant_id: TENANT_ID, patient_ref: 'patient-test-01',
+        consent_ref: receipt, purpose: 'C1', notice_hash: randomUUID() })
       // P-16 rejects patient_app_telemetry in care logs
       const passiveLog = await fetch(`${h.baseUrl}/bff/clinical/care-logs`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: doc.cookie, 'x-ns-csrf': doc.csrf, Connection: 'close' },
         body: JSON.stringify({
+          c1_consent_ref: receipt,
           patient_uuid: 'patient-test-01',
           channel: 'async_review',
           duration_minutes: 15,
@@ -421,6 +438,7 @@ describe('Wave 4 T-4.1..T-4.3: Enclave Isolation, Catalogue Veto, Care-Logs, Quo
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: doc.cookie, 'x-ns-csrf': doc.csrf, Connection: 'close' },
         body: JSON.stringify({
+          c1_consent_ref: receipt,
           patient_uuid: 'patient-test-01',
           summary: 'Missing billing integrity fields',
         }),
@@ -432,6 +450,7 @@ describe('Wave 4 T-4.1..T-4.3: Enclave Isolation, Catalogue Veto, Care-Logs, Quo
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: doc.cookie, 'x-ns-csrf': doc.csrf, Connection: 'close' },
         body: JSON.stringify({
+          c1_consent_ref: receipt,
           patient_uuid: 'patient-test-01',
           note_type: 'dietary_review',
           channel: 'video',

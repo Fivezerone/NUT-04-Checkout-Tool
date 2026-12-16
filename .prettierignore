@@ -1,5 +1,8 @@
 dist/
 dist-ui/
+dist-dev/
+.snapshots/
+.secrets/
 node_modules/
 coverage/
 src/extension/

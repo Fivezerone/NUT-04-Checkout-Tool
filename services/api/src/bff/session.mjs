@@ -86,8 +86,9 @@ export class SessionManager {
 
   async updateSession(sid, patch = {}) {
     const existing =
-      this.sessions.get(sid) ||
-      (typeof this.store?.loadSession === 'function' ? await this.store.loadSession(sid) : null)
+      typeof this.store?.loadSession === 'function'
+        ? await this.store.loadSession(sid)
+        : this.sessions.get(sid)
     if (!existing) return null
     const updated = {
       ...existing,
@@ -108,12 +109,15 @@ export class SessionManager {
       return null
     }
 
-    let session = this.sessions.get(sid)
-    if (!session && typeof this.store?.loadSession === 'function') {
-      session = await this.store.loadSession(sid)
-      if (session) this.sessions.set(sid, session)
+    // Consult shared revocation state on every replica.
+    const session =
+      typeof this.store?.loadSession === 'function'
+        ? await this.store.loadSession(sid)
+        : this.sessions.get(sid)
+    if (!session) {
+      this.sessions.delete(sid)
+      return null
     }
-    if (!session) return null
 
     // Check absolute expiration
     if (new Date(session.absolute_expires_at).getTime() <= now) {

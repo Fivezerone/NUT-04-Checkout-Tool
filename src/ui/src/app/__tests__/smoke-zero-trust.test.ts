@@ -7,6 +7,7 @@
 
 import { describe, it, expect, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
+import { comparableItem, testDevice } from './support/edge'
 import type { AddressInfo } from 'node:net'
 import { JSDOM } from 'jsdom'
 import { computeGradeFromProduct, interpretProduct } from '../lib/db'
@@ -61,9 +62,10 @@ describe('NUT-04 Objective Smoke Suite (S2-S10)', () => {
     try {
       const oatCereal = {
         Identity: { ProductID: 'smoke-oat-01', ProductName: 'Wholegrain Rolled Oats' },
-        Classification: { NutritionCategory: 'GeneralFoods' },
+        Classification: { NutritionCategory: 'Cereals & Grains' },
         Validation: { ReviewState: 'VERIFIED' },
         NutritionInformation: {
+          Basis: 'per_100',
           EnergyKcal: 365,
           SugarsG: 1.2,
           SaturatedFatG: 1.1,
@@ -77,6 +79,7 @@ describe('NUT-04 Objective Smoke Suite (S2-S10)', () => {
         Classification: { NutritionCategory: 'Beverages' },
         Validation: { ReviewState: 'VERIFIED' },
         NutritionInformation: {
+          Basis: 'per_100',
           EnergyKcal: 42,
           SugarsG: 10.6,
           SaturatedFatG: 0,
@@ -137,11 +140,12 @@ describe('NUT-04 Objective Smoke Suite (S2-S10)', () => {
     const signer = new HsmSigner({ kid: 'ks-smoke-01' })
     const consentService = new ConsentRegisterService(store)
     const exchange = new Zone2TokenExchangeService({ signer, consentService, store })
-    const patientUuid = 'patient-test-01'
+    const patientUuid = randomUUID()
+    const tenantId = randomUUID()
 
     await consentService.registerConsent({
       consent_ref: 'cr_smoke_c1',
-      patient_ref: patientUuid,
+      patient_ref: patientUuid, tenant_id: tenantId,
       purpose: 'C1',
       notice_hash: 'notice-smoke-hash',
     })
@@ -164,17 +168,18 @@ describe('NUT-04 Objective Smoke Suite (S2-S10)', () => {
       signer,
     })
 
+    const deviceJkt = testDevice().jkt
     const issued = await exchange.issueDietaryProfileToken({
-      patientUuid,
+      patientUuid, tenantId,
       retailerId: 'naivas',
       semanticProjection: compiled.semanticProjection,
       c1ConsentRef: 'cr_smoke_c1',
-      deviceJkt: 'dpop-jkt-smoke-01',
+      deviceJkt,
     })
 
     const rawClaims = JSON.stringify(issued.claims)
     expect(rawClaims).not.toMatch(/hypertension|diabetes|renal|I10|E11|patient_uuid/i)
-    expect(issued.claims.policy.telemetry_enabled).toBe(false)
+    expect(issued.claims.c2).toBeNull()
 
     const keyEntry = signer.keys.get('ks-smoke-01')
     expect(keyEntry?.publicJwk).toBeDefined()
@@ -182,7 +187,7 @@ describe('NUT-04 Objective Smoke Suite (S2-S10)', () => {
       publicKey: keyEntry.publicJwk,
       expectedIssuer: exchange.issuer,
       expectedAudience: 'ext:naivas',
-      deviceJkt: 'dpop-jkt-smoke-01',
+      deviceJkt,
     })
     expect(verified.valid, `${verified.code}: ${verified.error}`).toBe(true)
     expect(verified.claims?.sub).toBe(issued.shopper_id)
@@ -203,6 +208,7 @@ describe('NUT-04 Objective Smoke Suite (S2-S10)', () => {
         sub: 'patient-test-01',
         email: 'patient1@example.test',
         tenant_id: 'tenant-test-01',
+        org_kind: 'hospital',
         app_role: 'role:patient',
         lic_ok: false,
         acr: '1',
@@ -254,24 +260,15 @@ describe('NUT-04 Objective Smoke Suite (S2-S10)', () => {
     })
 
     const shopperId = deriveShopperId(Buffer.alloc(32, 7), 'patient-test-01', 'naivas', 'e90-230')
-    const validEvent = {
-      event_id: generateUlid(),
-      occurred_at: new Date().toISOString(),
-      shopper_ref: shopperId,
-      retailer: 'naivas',
-      type: 'product_impression',
-      consent_ref: 'cr_smoke_c2_s6',
-      client_seq: 1,
-      schema: 'nutriscore.telemetry/1.1',
-      payload: { sku: 'sku-01', grade: 'A' },
-    }
+    const device = testDevice(shopperId, 'cr_smoke_c2_s6')
+    const validEvent = device.event({ retailer: 'naivas' })
     const okRes = await gateway.handleBatch({ events: [validEvent] })
     expect(okRes.status).toBe(200)
     expect(okRes.body.results[0].status).toBe('accepted')
 
     await consentService.revokeConsent('cr_smoke_c2_s6', new Date().toISOString())
     const rejRes = await gateway.handleBatch({
-      events: [{ ...validEvent, event_id: generateUlid(), client_seq: 2 }],
+      events: [device.event({ retailer: 'naivas' })],
     })
     expect(rejRes.body.results[0].status).toBe('rejected')
     expect(rejRes.body.results[0].code).toBe('CONSENT')
@@ -381,7 +378,8 @@ describe('NUT-04 Objective Smoke Suite (S2-S10)', () => {
       },
     ]
 
-    const swaps = recommendSwaps({ originItem: origin, candidates })
+    const swaps = recommendSwaps({ originItem: { ...comparableItem(), ...origin },
+      budgetMinor: 210, candidates: candidates.map((c) => ({ ...comparableItem(), ...c })) })
     expect(swaps).toHaveLength(1)
     expect(swaps[0].sku_id).toBe('safe-verified')
     expect(randomUUID()).toBeTruthy()

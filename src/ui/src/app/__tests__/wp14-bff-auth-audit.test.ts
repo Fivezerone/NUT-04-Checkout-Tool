@@ -430,6 +430,7 @@ describe('WP-14: BFF, Auth, PDP Enforcement & Audit Verifier', () => {
           sub: 'clinician-wp14-01',
           email: 'clinician1@example.test',
           tenant_id: 'tenant-test-01',
+          org_kind: 'hospital',
           app_role: 'role:writing_clinician',
           lic_ok: true,
           acr: 2,

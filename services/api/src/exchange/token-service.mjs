@@ -1,7 +1,7 @@
 // services/api/src/exchange/token-service.mjs
 // Zone 2 Token Exchange / Privacy Broker.
 // Derives per-retailer/per-epoch Shopper_IDs, checks C1/C2 consent via PDP,
-// mints audience- & DPoP-bound Dietary_Profile_Token (ns-profile+jwt, 30d TTL),
+// Issues short-lived, proof-bound tokens for a single audience.
 // and executes blind joins for Zone 4 hospital scoring enclaves.
 // References: Spec §1.2, §5.3, §5.4; Acceptance Tests T-01, T-02.
 
@@ -46,7 +46,9 @@ export class Zone2TokenExchangeService {
     c1ConsentRef,
     c2ConsentRef = null,
     deviceJkt = null,
-    ttlSeconds = 30 * 24 * 60 * 60, // 30 days default (Spec §1.2)
+    ttlSeconds = 900,
+    surface = 'ext',
+    tenantId,
     nowSeconds = null,
   }) {
     if (!patientUuid || !retailerId || !semanticProjection) {
@@ -58,6 +60,7 @@ export class Zone2TokenExchangeService {
       !c1ConsentRef ||
       !(await this.consentService.hasActiveConsent(c1ConsentRef, 'C1', nowMs, {
         subjectRef: patientUuid,
+        tenantId,
       }))
     ) {
       const err = new Error(
@@ -72,6 +75,7 @@ export class Zone2TokenExchangeService {
     if (c2ConsentRef) {
       telemetryEnabled = await this.consentService.hasActiveConsent(c2ConsentRef, 'C2', nowMs, {
         subjectRef: patientUuid,
+        tenantId,
       })
       if (!telemetryEnabled) {
         const err = new Error('C2 consent reference is revoked, expired, or unbound to subject')
@@ -82,36 +86,62 @@ export class Zone2TokenExchangeService {
     }
 
     const r = String(retailerId).toLowerCase().trim()
+    if (
+      !['naivas', 'carrefour', 'quickmart'].includes(r) ||
+      !['ext', 'android'].includes(surface) ||
+      !tenantId ||
+      !/^[A-Za-z0-9_-]{43}$/.test(deviceJkt || '') ||
+      !Number.isInteger(ttlSeconds) ||
+      ttlSeconds <= 0 ||
+      ttlSeconds > 900
+    ) {
+      throw new Error('INVALID_DEVICE_BINDING')
+    }
+    const expires = Math.min(
+      issuedAtSec + ttlSeconds,
+      Math.floor(Date.parse(semanticProjection.expires_at) / 1000),
+    )
+    if (
+      !(expires > issuedAtSec) ||
+      !(Date.parse(semanticProjection.effective_from) <= nowMs) ||
+      !Number.isSafeInteger(semanticProjection.profile_ver)
+    )
+      throw new Error('PROFILE_EXPIRED')
+    const bounds = semanticProjection.bounds
+    if (
+      !bounds ||
+      Object.entries(bounds).some(
+        ([k, v]) =>
+          !/^(sodium_mg|sugars_g|sat_fat_g|potassium_mg)_per_100g_max$/.test(k) ||
+          !Number.isFinite(v) ||
+          v < 0,
+      )
+    )
+      throw new Error('INVALID_BOUNDS')
     const epoch = current90DayEpoch(nowMs)
-    const shopperId = deriveShopperId(this.signer.masterRetailKey, patientUuid, r, epoch)
+    const shopperId = deriveShopperId(
+      this.signer.masterRetailKey,
+      JSON.stringify([tenantId, patientUuid, surface, deviceJkt]),
+      r,
+      epoch,
+    )
     const jti = `tok_${randomBytes(12).toString('hex')}`
 
     const claims = {
       iss: this.issuer,
       sub: shopperId,
-      aud: `ext:${r}`,
+      schema: 'Dietary_Profile_Token/2',
+      aud: `${surface}:${r}`,
       iat: issuedAtSec,
       nbf: issuedAtSec,
-      exp: issuedAtSec + ttlSeconds,
+      exp: expires,
+      lease_until: Math.min(expires, issuedAtSec + 300),
       jti,
       profile_ver: Number(semanticProjection.profile_ver),
-      ctr: semanticProjection.ctr,
-      household: semanticProjection.household || { adult_eq: 1.0 },
-      consent: {
-        ref: c1ConsentRef,
-        purposes: telemetryEnabled ? ['C1', 'C2'] : ['C1'],
-      },
-      policy: {
-        ...(semanticProjection.policy || {
-          block_mode: 'confirm',
-          min_conf: 'verified',
-          sponsored: true,
-        }),
-        min_conf: String(semanticProjection.policy?.min_conf || 'verified').toLowerCase(),
-        telemetry_enabled: telemetryEnabled,
-      },
+      bounds,
+      c2: telemetryEnabled ? c2ConsentRef : null,
       kid: this.signer.kid,
-      ...(deviceJkt ? { cnf: { jkt: deviceJkt } } : {}),
+      cnf: { jkt: deviceJkt },
     }
 
     // Fail-closed red-team invariant T-01: assert zero forbidden fields exist anywhere in claims
@@ -134,7 +164,7 @@ export class Zone2TokenExchangeService {
       jti,
       shopper_id: shopperId,
       epoch,
-      expires_at: new Date((issuedAtSec + ttlSeconds) * 1000).toISOString(),
+      expires_at: new Date(expires * 1000).toISOString(),
       claims,
     }
   }

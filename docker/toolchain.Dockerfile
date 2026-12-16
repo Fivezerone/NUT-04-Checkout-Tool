@@ -7,7 +7,8 @@
 #   base   — OS + non-root user + npm globals
 #   deps   — npm ci with BuildKit cache mount
 #   dev    — dev server, watchers, CLI tools
-#   ci     — all gates (lint, typecheck, test, build, audit, e2e-less)
+#   e2e    — Chromium and the Playwright runner
+#   ci     — lint, typecheck, unit and integration tests, build, audit
 
 # ---------------------------------------------------------------------------
 # base
@@ -71,8 +72,11 @@ RUN --mount=type=cache,target=/home/appuser/.npm,uid=1001,gid=1001 \
   && knip --version \
   && depcheck --version
 
-# Playwright + Chromium for e2e / coverage
-RUN npx --yes playwright install --with-deps chromium 2>/dev/null || true
+# Playwright + Chromium for e2e / coverage (shared world-readable path for appuser)
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN mkdir -p /opt/ms-playwright \
+  && npx --yes playwright install --with-deps chromium \
+  && chmod -R a+rX /opt/ms-playwright
 
 USER appuser
 
@@ -81,16 +85,22 @@ EXPOSE 5173 5174
 CMD ["npm", "run", "dev"]
 
 # ---------------------------------------------------------------------------
-# ci — runs all quality gates; source is COPY'd (not bind-mounted)
+# Only the browser suite requires Chromium. Its source is copied for isolated runs.
 # ---------------------------------------------------------------------------
-FROM deps AS ci
-
-# Install CI-only global tools before copying source so source edits keep layer cache warm
+FROM deps AS e2e
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN --mount=type=cache,target=/home/appuser/.npm,uid=1001,gid=1001 \
     npm install -g knip@5 depcheck@1 madge@8 jscpd@4 \
-  && npx --yes playwright install --with-deps chromium 2>/dev/null || true
+  && mkdir -p /opt/ms-playwright \
+  && npx --yes playwright install --with-deps chromium \
+  && chmod -R a+rX /opt/ms-playwright
 
-# Copy full source (excluding .dockerignore patterns)
+COPY --chown=appuser:appgroup . .
+USER appuser
+CMD ["npx", "playwright", "test"]
+
+# npm run ci uses the lockfile tools and the pinned OPA binary in base.
+FROM deps AS ci
 COPY --chown=appuser:appgroup . .
 
 USER appuser

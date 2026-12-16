@@ -10,7 +10,9 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { createHash, generateKeyPairSync } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
+import { clinicalFixture } from './support/clinical'
+import { releaseFixture } from './support/release'
 import { createDpopProof, type JwkPublicKey } from '../../../../shared/dpop'
 import { computeWeeklyAdherence, computeBasketHealthIndexBhi } from '../../../../../services/api/src/scoring/adherence-engine.mjs'
 import { classifyBiomarkerTrend, proposeAdaptation } from '../../../../../services/api/src/scoring/adaptation-engine.mjs'
@@ -43,7 +45,7 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
     const lowCov = computeWeeklyAdherence({
       constraints: [{ nutrient: 'sodium_mg', weight: 1, max: 2000, h_k: 0.25 }],
       items: [
-        { sku_id: 's1', spend_minor: 600, quantity: 1, matched: true, nutrients_per_100g: { sodium_mg: 400 } },
+        { sku_id: 's1', spend_minor: 600, quantity: 1, matched: true, pack_mass_g: 100, nutrients_per_100g: { sodium_mg: 400 } },
         { sku_id: 's2', spend_minor: 400, quantity: 1, matched: false, nutrients_per_100g: null },
       ],
     })
@@ -138,8 +140,8 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
   })
 
   it('serves Zero-Residue BFF endpoints (/bff/clinical, /bff/consent, /bff/edge, /bff/enclave) without cross-zone leakage', async () => {
-    const store = new TelemetryStore()
-    const tenantId = '00000000-0000-0000-0000-000000000001'
+    const store = clinicalFixture(new TelemetryStore())
+    const tenantId = randomUUID()
     const app = createApiApp({ store, strictAuth: false })
     const clinicianSession = await app.sessionManager.createSession({
       userId: 'doc-test-01',
@@ -150,8 +152,10 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
       amr: ['otp'],
     })
     const commercialSession = await app.sessionManager.createSession({
-      userId: 'payer-test-01',
+      userId: 'retailer-test-01',
       tenantId,
+      orgId: 'naivas',
+      orgKind: 'retailer',
       appRole: 'role:retailer_enclave_consumer',
       acr: 2,
       amr: ['otp'],
@@ -197,19 +201,27 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
       return { status, body: JSON.parse(data || '{}') }
     }
 
-    const patientUuid = '55555555-5555-4555-8555-555555555555'
+    const patientUuid = randomUUID()
+    store.assignClinician(tenantId, 'doc-test-01', patientUuid)
+    const patientSession = await app.sessionManager.createSession({
+      userId: patientUuid, tenantId, appRole: 'role:patient', acr: 2, amr: ['pwd', 'otp'],
+    })
     const c1NoticeHash = createHash('sha256').update('notice-c1').digest('hex')
     await app.consentService.registerConsent({
       consent_ref: 'cr_c1_p2',
       patient_ref: patientUuid,
+      tenant_id: tenantId,
       purpose: 'C1',
       notice_hash: c1NoticeHash,
     })
 
     // 1. CIA Structured Form -> Canonical (<2s)
     const ciaRes = await call('/api/bff/clinical/cia/ingest', 'POST', {
+      patient_uuid: patientUuid,
+      c1_consent_ref: 'cr_c1_p2',
       mode: 'structured_form',
       form: {
+        observed_at: new Date().toISOString(),
         patient_uuid: patientUuid,
         conditions: ['E11.9', 'I10'],
         hba1c_pct: 7.4,
@@ -224,8 +236,8 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
     const compileRes = await call('/api/bff/clinical/profile/compile', 'POST', {
       patient_uuid: patientUuid,
       c1_consent_ref: 'cr_c1_p2',
-      canonical: ciaRes.body.canonical,
-      clinician_constraints: ciaRes.body.proposed.proposals,
+      approved_bounds: { sodium_mg_per_100g_max: 400 },
+      clinician_constraints: [{ nutrient: 'sodium_mg', basis: 'per_day', weight: 1, max: 2000, mode: 'hard' }],
     })
     expect(compileRes.status).toBe(200)
 
@@ -252,7 +264,7 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
         c1_consent_ref: 'cr_c1_p2',
       },
       null,
-      { DPoP: dpopProof },
+      { dpop: dpopProof },
     )
     expect(tokenRes.status).toBe(200)
     expect(tokenRes.body.schema).toBe('nutriscore.edge_token_bundle/1.0')
@@ -260,19 +272,16 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
     expect(JSON.stringify(tokenRes.body)).not.toContain('hba1c')
 
     // 3. Hospital Digest + FHIR export
-    const digestRes = await call('/api/bff/clinical/digest', 'POST', {
-      patient_uuid: patientUuid,
-      constraints: [{ nutrient: 'sodium_mg', weight: 1, max: 2000, h_k: 0.25 }],
-      nutrient_variances_override: { sodium_mg: 0.1 },
+    const scope = { patient_uuid: patientUuid, c1_consent_ref: 'cr_c1_p2' }
+    const injected = await call('/api/bff/clinical/digest', 'POST', {
+      ...scope, nutrient_variances_override: { sodium_mg: 0.1 },
     })
+    expect(injected.status).toBe(400)
+    const digestRes = await call('/api/bff/clinical/digest', 'POST', scope)
     expect(digestRes.status).toBe(200)
     expect(digestRes.body.schema).toBe('nutriscore.hospital_digest/1.0')
 
-    const fhirRes = await call('/api/bff/clinical/digest?format=fhir', 'POST', {
-      patient_uuid: patientUuid,
-      constraints: [{ nutrient: 'sodium_mg', weight: 1, max: 2000, h_k: 0.25 }],
-      nutrient_variances_override: { sodium_mg: 0.1 },
-    })
+    const fhirRes = await call('/api/bff/clinical/digest?format=fhir', 'POST', scope)
     expect(fhirRes.status).toBe(200)
     expect(fhirRes.body.resourceType).toBe('Bundle')
 
@@ -281,7 +290,7 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
     expect(swNotices.status).toBe(200)
     expect(swNotices.body.notice.purposes.C2).toContain('Telemetri')
 
-    const dsrRes = await call('/api/bff/consent/dsr', 'POST', { request_type: 'erasure' })
+    const dsrRes = await call('/api/bff/consent/dsr', 'POST', { request_type: 'erasure' }, patientSession)
     expect(dsrRes.status).toBe(201)
     expect(dsrRes.body.sla_due_at).toBeTruthy()
 
@@ -294,9 +303,8 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
     )
     expect(blockedI4.status).toBe(403)
 
-    await store.seedEnclaveT5CategoryStats(
-      'naivas',
-      { start: '2026-11-01', end: '2026-11-07' },
+    const sign = releaseFixture(store, tenantId)
+    sign('T5', 'naivas', '2026-Q4',
       [
         {
           category: 'beverages',
@@ -311,10 +319,10 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
     const validT5 = await call(
       '/api/bff/enclave/t5/retail-insights',
       'POST',
-      { retailer_id: 'naivas', window: { start: '2026-11-01', end: '2026-11-07' }, epsilon: 1.0 },
+      { window: '2026-Q4' },
       commercialSession,
     )
     expect(validT5.status).toBe(200)
-    expect(validT5.body.schema).toBe('nutriscore.retail_insight/1.0')
+    expect(validT5.body).toMatchObject({ tier: 'T5', schema: 'StakeholderRelease/1' })
   })
 })

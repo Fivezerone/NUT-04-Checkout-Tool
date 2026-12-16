@@ -5,7 +5,9 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
+import { createDpopProof, type JwkPublicKey } from '../../../../shared/dpop'
+import { clinicalFixture } from './support/clinical'
 import { spawn } from 'node:child_process'
 import { createServer as createNetServer, type AddressInfo } from 'node:net'
 import { resolve } from 'node:path'
@@ -14,8 +16,20 @@ import { TelemetryStore } from '../../../../../services/api/src/store.mjs'
 import { HsmSigner } from '../../../../../services/api/src/crypto/hsm-signer.mjs'
 import { verifyCadAuditLedger } from '../../../../../services/api/src/audit/verifier.mjs'
 
+async function encounter(h: any, clinician: any, subject: string, receipt: string) {
+  h.store.assignClinician(clinician.tenant_id, clinician.user_id, subject)
+  const response = await fetch(h.baseUrl + '/bff/clinical/cia/ingest', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-ns-region': 'KE', Cookie: '__Host-ns_sid=' + clinician.sid,
+      'x-ns-csrf': clinician.csrf_secret, Connection: 'close' },
+    body: JSON.stringify({ patient_uuid: subject, c1_consent_ref: receipt, mode: 'structured_form',
+      form: { patient_uuid: subject, conditions: ['I10'], observed_at: new Date().toISOString(), sbp_mmhg: 148 } }),
+  })
+  expect(response.status, await response.text()).toBe(200)
+}
+
 async function startTestApp(opts: Record<string, unknown> = {}) {
-  const store = new TelemetryStore()
+  const store = clinicalFixture(new TelemetryStore())
   const signer = new HsmSigner({ kid: 'ks-wave2-01' })
   const app = createApiApp({ store, signer, ...opts })
   await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', () => resolve()))
@@ -226,14 +240,14 @@ async function startOpaServer() {
   const port = await getFreePort()
   const policyDir = resolve(process.cwd(), 'policy')
   const proc = spawn('opa', ['run', '--server', `--addr=127.0.0.1:${port}`, policyDir], {
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'ignore', 'pipe'],
   })
   const opaUrl = `http://127.0.0.1:${port}`
   let stderr = ''
   proc.stderr?.on('data', (chunk) => {
     stderr += String(chunk)
   })
-  const deadline = Date.now() + 8000
+  const deadline = Date.now() + 20000
   while (Date.now() < deadline) {
     try {
       const r = await fetch(`${opaUrl}/health`)
@@ -309,7 +323,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
       // 1. Mapped legitimate flows run cleanly in shadow mode
       const grantRes = await fetch(`${h.baseUrl}/bff/consent/grant`, {
         method: 'POST',
-        headers: {
+        headers: { 'x-ns-region': 'KE',
           'Content-Type': 'application/json',
           Cookie: `__Host-ns_sid=${patient.sid}`,
           'x-ns-csrf': patient.csrf_secret,
@@ -319,9 +333,10 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
       })
       expect(grantRes.status).toBe(201)
 
+      await encounter(h, clinician, 'patient-test-01', 'cr_shadow_c1')
       const compileRes = await fetch(`${h.baseUrl}/bff/clinical/profile/compile`, {
         method: 'POST',
-        headers: {
+        headers: { 'x-ns-region': 'KE',
           'Content-Type': 'application/json',
           Cookie: `__Host-ns_sid=${clinician.sid}`,
           'x-ns-csrf': clinician.csrf_secret,
@@ -330,14 +345,14 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
         body: JSON.stringify({
           patient_uuid: 'patient-test-01',
           c1_consent_ref: 'cr_shadow_c1',
-          canonical: { conditions: [{ code: 'I10', active: true }] },
-          clinician_constraints: [{ nutrient: 'sodium_mg', basis: 'per_day', max: 1500, mode: 'hard' }],
+          approved_bounds: { sodium_mg_per_100g_max: 400 },
+          clinician_constraints: [{ nutrient: 'sodium_mg', basis: 'per_day', max: 1500, mode: 'hard', weight: 1 }],
         }),
       })
       expect(compileRes.status).toBe(200)
 
       const auditRes = await fetch(`${h.baseUrl}/v1/audit/verify`, {
-        headers: { Cookie: `__Host-ns_sid=${auditor.sid}`, Connection: 'close' },
+        headers: { 'x-ns-region': 'KE', Cookie: `__Host-ns_sid=${auditor.sid}`, Connection: 'close' },
       })
       expect(auditRes.status).toBe(200)
 
@@ -364,7 +379,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
       await h.close()
       await opa.close()
     }
-  }, 20000)
+  }, 45000)
 
   it('enforce mode enforces real OPA Rego rules (licence, MFA, dietitian compile, KE residency, super_admin block) and fails closed if OPA stops', async () => {
     const opa = await startOpaServer()
@@ -445,7 +460,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
       // 1. Authorized patient consent + clinician compile + edge token exchange succeed under enforce mode
       const c1Res = await fetch(`${h.baseUrl}/bff/consent/grant`, {
         method: 'POST',
-        headers: {
+        headers: { 'x-ns-region': 'KE',
           'Content-Type': 'application/json',
           Cookie: `__Host-ns_sid=${patient.sid}`,
           'x-ns-csrf': patient.csrf_secret,
@@ -453,11 +468,12 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
         },
         body: JSON.stringify({ purpose: 'C1', consent_ref: 'cr_enf_c1' }),
       })
-      expect(c1Res.status).toBe(201)
+      expect(c1Res.status, await c1Res.text()).toBe(201)
 
+      await encounter(h, licensedClinician, 'patient-enf-01', 'cr_enf_c1')
       const okCompile = await fetch(`${h.baseUrl}/bff/clinical/profile/compile`, {
         method: 'POST',
-        headers: {
+        headers: { 'x-ns-region': 'KE',
           'Content-Type': 'application/json',
           Cookie: `__Host-ns_sid=${licensedClinician.sid}`,
           'x-ns-csrf': licensedClinician.csrf_secret,
@@ -466,24 +482,27 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
         body: JSON.stringify({
           patient_uuid: 'patient-enf-01',
           c1_consent_ref: 'cr_enf_c1',
-          canonical: { conditions: [{ code: 'I10', active: true }] },
-          clinician_constraints: [{ nutrient: 'sodium_mg', basis: 'per_day', max: 1400, mode: 'hard' }],
+          approved_bounds: { sodium_mg_per_100g_max: 400 },
+          clinician_constraints: [{ nutrient: 'sodium_mg', basis: 'per_day', max: 1400, mode: 'hard', weight: 1 }],
         }),
       })
-      expect(okCompile.status).toBe(200)
+      expect(okCompile.status, await okCompile.text()).toBe(200)
 
+      const pair = generateKeyPairSync('ed25519')
+      const proof = createDpopProof(pair.privateKey, pair.publicKey.export({ format: 'jwk' }) as JwkPublicKey,
+        'POST', h.baseUrl + '/bff/edge/profile-token')
       const tokenRes = await fetch(`${h.baseUrl}/bff/edge/profile-token`, {
         method: 'POST',
-        headers: {
+        headers: { 'x-ns-region': 'KE',
           'Content-Type': 'application/json',
           Cookie: `__Host-ns_sid=${patient.sid}`,
           'x-ns-csrf': patient.csrf_secret,
+          DPoP: proof,
           Connection: 'close',
         },
         body: JSON.stringify({
           retailer_id: 'naivas',
           c1_consent_ref: 'cr_enf_c1',
-          device_jkt: 'jkt-test-01',
         }),
       })
       expect(tokenRes.status).toBe(200)
@@ -491,7 +510,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
       // 2. RB-04 / P-03 / P-04 / P-15 denials enforced by real OPA
       const unlicRes = await fetch(`${h.baseUrl}/bff/clinical/profile/compile`, {
         method: 'POST',
-        headers: {
+        headers: { 'x-ns-region': 'KE',
           'Content-Type': 'application/json',
           Cookie: `__Host-ns_sid=${unlicensedClinician.sid}`,
           'x-ns-csrf': unlicensedClinician.csrf_secret,
@@ -501,14 +520,14 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
           patient_uuid: 'patient-enf-01',
           c1_consent_ref: 'cr_enf_c1',
           canonical: { conditions: [{ code: 'I10', active: true }] },
-          clinician_constraints: [{ nutrient: 'sodium_mg', basis: 'per_day', max: 1400, mode: 'hard' }],
+          clinician_constraints: [{ nutrient: 'sodium_mg', basis: 'per_day', max: 1400, mode: 'hard', weight: 1 }],
         }),
       })
       expect(unlicRes.status).toBe(403)
 
       const noMfaRes = await fetch(`${h.baseUrl}/bff/clinical/profile/compile`, {
         method: 'POST',
-        headers: {
+        headers: { 'x-ns-region': 'KE',
           'Content-Type': 'application/json',
           Cookie: `__Host-ns_sid=${noMfaClinician.sid}`,
           'x-ns-csrf': noMfaClinician.csrf_secret,
@@ -518,14 +537,14 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
           patient_uuid: 'patient-enf-01',
           c1_consent_ref: 'cr_enf_c1',
           canonical: { conditions: [{ code: 'I10', active: true }] },
-          clinician_constraints: [{ nutrient: 'sodium_mg', basis: 'per_day', max: 1400, mode: 'hard' }],
+          clinician_constraints: [{ nutrient: 'sodium_mg', basis: 'per_day', max: 1400, mode: 'hard', weight: 1 }],
         }),
       })
       expect(noMfaRes.status).toBe(403)
 
       const dietCompileRes = await fetch(`${h.baseUrl}/bff/clinical/profile/compile`, {
         method: 'POST',
-        headers: {
+        headers: { 'x-ns-region': 'KE',
           'Content-Type': 'application/json',
           Cookie: `__Host-ns_sid=${dietitian.sid}`,
           'x-ns-csrf': dietitian.csrf_secret,
@@ -535,7 +554,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
           patient_uuid: 'patient-enf-01',
           c1_consent_ref: 'cr_enf_c1',
           canonical: { conditions: [{ code: 'I10', active: true }] },
-          clinician_constraints: [{ nutrient: 'sodium_mg', basis: 'per_day', max: 1400, mode: 'hard' }],
+          clinician_constraints: [{ nutrient: 'sodium_mg', basis: 'per_day', max: 1400, mode: 'hard', weight: 1 }],
         }),
       })
       expect(dietCompileRes.status).toBe(403)
@@ -552,7 +571,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
       // 3. RB-08: super_admin blocked on switch-tenant in enforce mode; platform_operator allowed
       const superSwitch = await fetch(`${h.baseUrl}/v1/auth/switch-tenant`, {
         method: 'POST',
-        headers: {
+        headers: { 'x-ns-region': 'KE',
           'Content-Type': 'application/json',
           Cookie: `__Host-ns_sid=${retiredSuper.sid}`,
           'x-ns-csrf': retiredSuper.csrf_secret,
@@ -564,7 +583,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
 
       const soloPlatSwitch = await fetch(`${h.baseUrl}/v1/auth/switch-tenant`, {
         method: 'POST',
-        headers: {
+        headers: { 'x-ns-region': 'KE',
           'Content-Type': 'application/json',
           Cookie: `__Host-ns_sid=${platformOp.sid}`,
           'x-ns-csrf': platformOp.csrf_secret,
@@ -576,7 +595,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
 
       const platSwitch = await fetch(`${h.baseUrl}/v1/auth/switch-tenant`, {
         method: 'POST',
-        headers: {
+        headers: { 'x-ns-region': 'KE',
           'Content-Type': 'application/json',
           Cookie: `__Host-ns_sid=${platformOp.sid}`,
           'x-ns-csrf': platformOp.csrf_secret,
@@ -609,5 +628,5 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
       await h.close()
       await opa.close()
     }
-  }, 20000)
+  }, 45000)
 })

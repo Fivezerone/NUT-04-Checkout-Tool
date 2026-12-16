@@ -174,14 +174,10 @@ const CadMainContent: React.FC = () => {
     ) {
       return <AuditLogView />
     }
-    if (
-      claims.role === 'role:retailer_enclave_consumer' ||
-      claims.role === 'role:insurer_enclave_consumer' ||
-      claims.role === 'role:cpg_brand_sponsor' ||
-      claims.role === 'role:lead_data_scientist'
-    ) {
-      return <CommercialInsightsView />
+    if (claims.role === 'role:retailer_enclave_consumer' || claims.role === 'role:insurer_enclave_consumer') {
+      return <CommercialInsightsView tier={claims.role === 'role:insurer_enclave_consumer' ? 'T4' : 'T5'} />
     }
+    if (claims.role !== 'role:patient') return <p role="status">No approved reports available.</p>
     return <PatientCareSummaryView />
   })()
 

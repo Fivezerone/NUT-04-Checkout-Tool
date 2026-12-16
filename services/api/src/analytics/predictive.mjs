@@ -46,9 +46,10 @@ export function computeCalibrationEce(predictions = [], nBins = 5) {
 /**
  * Predicts adverse nutritional risk probability:
  * - Uses hierarchical Bayesian Beta-Binomial shrinkage when corpusPatientQuarters < 500
- * - Unlocks calibrated linear-logistic scorer once corpusPatientQuarters >= 500.
+ * - The candidate is limited to offline evaluation.
  */
 export function scorePredictiveRisk({
+  shadow = false,
   corpusPatientQuarters = 0,
   adherenceScore = 70,
   compositeVs = 0.1,
@@ -58,7 +59,7 @@ export function scorePredictiveRisk({
   observedAdverseEvents = 0,
   observedWeeks = 4,
 } = {}) {
-  const canUseMl = Number(corpusPatientQuarters) >= MIN_PATIENT_QUARTERS_FOR_ML
+  const canUseMl = shadow === true && Number(corpusPatientQuarters) >= MIN_PATIENT_QUARTERS_FOR_ML
 
   if (!canUseMl) {
     const postAlpha = priorAlpha + observedAdverseEvents + (adherenceScore < 60 ? 1.5 : 0)
@@ -68,12 +69,13 @@ export function scorePredictiveRisk({
     return {
       model_mode: 'cold_start_bayesian',
       risk_score: Number(risk.toFixed(4)),
-      ml_gated_reason: `Corpus (${corpusPatientQuarters} patient-quarters) below threshold ${MIN_PATIENT_QUARTERS_FOR_ML}`,
+      serving: false,
+      ml_gated_reason: 'Candidate requires shadow evaluation and independent review',
       model_version: PREDICTIVE_VERSION,
     }
   }
 
-  // Calibrated logistic risk predictor unlocked at >= 500 patient-quarters
+  // Offline candidate coefficients require prospective validation.
   const z =
     -1.1 +
     (70 - Number(adherenceScore)) * 0.045 +
@@ -81,7 +83,8 @@ export function scorePredictiveRisk({
     Number(swapAcceptanceRate) * 0.7
   const risk = sigmoid(z)
   return {
-    model_mode: 'calibrated_ml',
+    model_mode: 'shadow_candidate',
+    serving: false,
     risk_score: Number(risk.toFixed(4)),
     ml_gated_reason: null,
     model_version: PREDICTIVE_VERSION,

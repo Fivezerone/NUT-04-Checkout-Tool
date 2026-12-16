@@ -1,5 +1,35 @@
 # infra/caddy/Caddyfile
 # NUT-04 Checkout Tool — API Gateway (Caddy)
+# Canonical local origin: https://localhost:8443 (required for __Host-ns_sid Secure cookies)
+
+(cors_headers) {
+    @cors_allowed_origin header_regexp Origin ^(https://localhost:8443|chrome-extension://adjcbphipfbnodpecceefndijfldgmkm)$
+    @cors_preflight {
+        method OPTIONS
+        header_regexp Origin ^(https://localhost:8443|chrome-extension://adjcbphipfbnodpecceefndijfldgmkm)$
+    }
+
+    handle @cors_preflight {
+        header Access-Control-Allow-Origin "{http.request.header.Origin}"
+        header Access-Control-Allow-Credentials "true"
+        header Access-Control-Allow-Methods "GET, POST, PATCH, PUT, DELETE, OPTIONS"
+        header Access-Control-Allow-Headers "Content-Type, Authorization, X-NS-CSRF, X-NS-Subject, DPoP, Idempotency-Key, X-Consent-Ref"
+        header Access-Control-Max-Age "600"
+        header Vary "Origin"
+        respond 204
+    }
+
+    header @cors_allowed_origin Access-Control-Allow-Origin "{http.request.header.Origin}"
+    header @cors_allowed_origin Access-Control-Allow-Credentials "true"
+    header @cors_allowed_origin Vary "Origin"
+}
+
+(api_proxy_trust) {
+    # Enforce proxy-asserted Kenyan residency & remote-support posture (P-15 / G5):
+    # strip/overwrite any client-supplied headers before forwarding to API PEP.
+    header_up x-ns-region "KE"
+    header_up x-ns-remote-support "0"
+}
 
 (gateway_routes) {
     # Health probes for Docker Compose healthcheck
@@ -15,46 +45,65 @@
 
     # Dedicated Node.js API service (Telemetry Gateway, Consent Register, BFF)
     handle /v1/* {
-        reverse_proxy api:4000
+        import cors_headers
+        reverse_proxy api:4000 {
+            import api_proxy_trust
+        }
     }
     handle /api/v1/* {
+        import cors_headers
         uri strip_prefix /api
-        reverse_proxy api:4000
+        reverse_proxy api:4000 {
+            import api_proxy_trust
+        }
     }
     handle /bff/* {
-        reverse_proxy api:4000
+        import cors_headers
+        reverse_proxy api:4000 {
+            import api_proxy_trust
+        }
     }
     handle /api/bff/* {
+        import cors_headers
         uri strip_prefix /api
-        reverse_proxy api:4000
+        reverse_proxy api:4000 {
+            import api_proxy_trust
+        }
     }
 
-    # API → PostgREST
+    # API -> PostgREST
     handle /api/* {
+        import cors_headers
         uri strip_prefix /api
-        reverse_proxy postgrest:3000
+        reverse_proxy postgrest:3000 {
+            import api_proxy_trust
+        }
     }
 
-    # Auth → Keycloak
+    # Auth -> Keycloak (Admin Console restricted to local/dev profile; disable outside dev per K12/RB-14)
     handle /auth/* {
         reverse_proxy keycloak:8080
     }
 
-    # CAD → Clinic Admin Dashboard Nginx container
+    # CAD -> Clinic Admin Dashboard Nginx container
     handle /cad/* {
         uri strip_prefix /cad
         reverse_proxy cad:8080
     }
 
-    # Fallback
+    # Fallback (internal services like OPA :8181 and Postgres :5432 are never exposed)
     respond 404
 }
 
-http://:8080 {
-    import gateway_routes
+http://localhost:8080, http://127.0.0.1:8080, http://:8080 {
+    respond /healthz 200
+    respond /health 200
+    redir https://localhost:8443{uri} 308
 }
 
-:8443 {
+localhost:8443 {
     tls internal
+    header Strict-Transport-Security "max-age=31536000"
+    header X-Content-Type-Options "nosniff"
     import gateway_routes
 }

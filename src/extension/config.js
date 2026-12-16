@@ -19,6 +19,8 @@
 self.NUTRI_CONFIG = {
   // Injected at build time from VITE_API_URL in .env
   API_URL:     "__VITE_API_URL__",
+  DPT_ISSUER: "https://exchange.nutriscore.co.ke",
+  DPT_PUBLIC_KEY: null,
   // Injected at build time from VITE_OIDC_ISSUER in .env
   OIDC_ISSUER: "__VITE_OIDC_ISSUER__",
 

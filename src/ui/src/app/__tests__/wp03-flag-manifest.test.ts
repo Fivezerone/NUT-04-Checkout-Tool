@@ -56,7 +56,7 @@ describe('WP-03: Signed Feature Flag Manifest Client', () => {
 
     test('rejects tampered signature (fail-closed)', async () => {
       const manifest = mintFlagManifest({
-        flags: { 'ns.scoring.v5': { enabled: true, cohort_pct: 100 } },
+        flags: { 'ns.telemetry.v2': { enabled: true, cohort_pct: 100 } },
         seq: 1,
         privateKey: keyPair.privateKey,
       })
@@ -70,12 +70,12 @@ describe('WP-03: Signed Feature Flag Manifest Client', () => {
       const res = await NutriFlags.applyManifest(tamperedManifest)
       expect(res.valid).toBe(false)
       expect(res.error).toMatch(/signature/i)
-      expect(NutriFlags.isEnabled('ns.scoring.v5')).toBe(false)
+      expect(NutriFlags.isEnabled('ns.telemetry.v2')).toBe(false)
     })
 
     test('rejects tampered flag payload (fail-closed)', async () => {
       const manifest = mintFlagManifest({
-        flags: { 'ns.scoring.v5': { enabled: false, cohort_pct: 0 } },
+        flags: { 'ns.telemetry.v2': { enabled: false, cohort_pct: 0 } },
         seq: 1,
         privateKey: keyPair.privateKey,
       })
@@ -83,13 +83,13 @@ describe('WP-03: Signed Feature Flag Manifest Client', () => {
       // Tamper payload after signing
       const tamperedManifest = {
         ...manifest,
-        flags: { 'ns.scoring.v5': { enabled: true, cohort_pct: 100 } },
+        flags: { 'ns.telemetry.v2': { enabled: true, cohort_pct: 100 } },
       }
 
       const res = await NutriFlags.applyManifest(tamperedManifest)
       expect(res.valid).toBe(false)
       expect(res.error).toMatch(/signature/i)
-      expect(NutriFlags.isEnabled('ns.scoring.v5')).toBe(false)
+      expect(NutriFlags.isEnabled('ns.telemetry.v2')).toBe(false)
     })
   })
 
@@ -306,7 +306,9 @@ describe('WP-03: Signed Feature Flag Manifest Client', () => {
       NutriFlags.resetForTest()
       await NutriFlags.loadFlags()
 
-      expect(NutriFlags.isEnabled('ns.scoring.v5')).toBe(false)
+      expect(NutriFlags.isEnabled('ns.scoring.v5')).toBe(true)
+      expect(NutriFlags.isEnabled('ns.telemetry.v2')).toBe(false)
+      expect(NutriFlags.isEnabled('ns.ledger.v2')).toBe(true)
       expect(NutriFlags.isEnabled('ns.global.neutral')).toBe(false)
       expect(NutriFlags.isEnabled('ns.retailer.carrefour.enabled')).toBe(true)
       expect(NutriFlags.isEnabled('ns.retailer.naivas.enabled')).toBe(true)

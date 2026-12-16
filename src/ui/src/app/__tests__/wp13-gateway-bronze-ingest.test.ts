@@ -9,7 +9,8 @@
  * - Rule 5 & ADR-012 (Append-only WORM ledger)
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { testDevice } from './support/edge'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 
 let activeDbMock: any = null
 
@@ -51,6 +52,11 @@ class FakeTelemetryQueueStore {
     return Array.from(this.records.values())
   }
 
+  async add(record: QueuedTelemetryRecord) {
+    if (this.records.has(record.event_id)) throw new Error('Duplicate event')
+    await this.put(record)
+  }
+
   async put(record: QueuedTelemetryRecord) {
     this.records.set(record.event_id, JSON.parse(JSON.stringify(record)))
   }
@@ -84,6 +90,7 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
   let gatewayService: TelemetryGatewayService
 
   beforeEach(() => {
+    vi.stubEnv('NUT_TELEMETRY_MODE', 'live')
     store = new TelemetryStore()
     consentService = new ConsentRegisterService(store)
     gatewayService = new TelemetryGatewayService(store, consentService)
@@ -91,26 +98,22 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
     ;(globalThis as any).__NUTRI_FLAGS__ = { 'ns.telemetry.v2': true }
   })
 
-  // Helper to generate a valid test event
-  function createTestEvent(overrides: Record<string, any> = {}) {
-    return {
-      event_id: generateUlid(),
-      occurred_at: new Date().toISOString(),
-      shopper_ref: 'shopper-test-01',
-      retailer: 'carrefour',
-      type: 'cart_item_added',
-      consent_ref: 'consent-test-01',
-      profile_ver: 1,
-      client_seq: 1,
-      schema: 'nutriscore.telemetry/1.1',
-      payload: {
-        product_ref: 'sku-123',
-        quantity: 1,
-        coverage_c: 0.95,
-      },
-      ...overrides,
-    }
-  }
+  let createTestEvent: ReturnType<typeof testDevice>['event']
+  beforeEach(() => {
+    createTestEvent = testDevice('shopper-test-01', 'consent-test-01').event
+  })
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+    delete (globalThis as any).__NUTRI_FLAGS__
+  })
+
+  it('rejects a signed envelope changed after signing', async () => {
+    const event = { ...createTestEvent(), retailer: 'quickmart' }
+    const result = await gatewayService.handleBatch({ events: [event] })
+    expect(result.body.results[0].code).toBe('BINDING')
+    expect(store.getBronzeCount()).toBe(0)
+  })
 
   describe('1. ULID & Shared Schema Validation', () => {
     it('generates valid 26-character Crockford Base32 ULIDs', () => {
@@ -141,6 +144,15 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
       const res = validateTelemetryEventSchema(invalid)
       expect(res.valid).toBe(false)
       expect(res.code).toBe('SCHEMA')
+    })
+
+    it('rejects extra nested fields and incompatible event actions', () => {
+      for (const payload of [
+        { action: 'inferred', lines: [] },
+        { action: 'snapshot', lines: [{ sku: 'item', qty: 1, unit_minor: null, extra: true }] },
+      ]) {
+        expect(validateTelemetryEventSchema(createTestEvent({ type: 'cart_snapshot', payload })).valid).toBe(false)
+      }
     })
 
     it('rejects unsupported schema version', () => {
@@ -244,7 +256,7 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
 
     it('permits up to 20 events per second per shopper', async () => {
       const events = Array.from({ length: MAX_DEVICE_RATE_PER_SEC }, (_, i) =>
-        createTestEvent({ client_seq: i, event_id: generateUlid() }),
+        createTestEvent({ client_seq: i + 1, event_id: generateUlid() }),
       )
 
       const res = await gatewayService.handleBatch({ events })
@@ -254,7 +266,7 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
 
     it('rejects events beyond 20 per second with code RATE', async () => {
       const events = Array.from({ length: MAX_DEVICE_RATE_PER_SEC + 5 }, (_, i) =>
-        createTestEvent({ client_seq: i, event_id: generateUlid() }),
+        createTestEvent({ client_seq: i + 1, event_id: generateUlid() }),
       )
 
       const res = await gatewayService.handleBatch({ events })
@@ -269,7 +281,7 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
 
     it('tracks rate limits per shopper independently', async () => {
       const shopperAEvents = Array.from({ length: MAX_DEVICE_RATE_PER_SEC }, (_, i) =>
-        createTestEvent({ shopper_ref: 'shopper-A', client_seq: i, event_id: generateUlid() }),
+        createTestEvent({ shopper_ref: 'shopper-A', client_seq: i + 1, event_id: generateUlid() }),
       )
       const shopperBEvent = createTestEvent({
         shopper_ref: 'shopper-B',
@@ -363,7 +375,7 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
         notice_hash: 'notice-123',
       })
 
-      // 1. Initial event is accepted and cached
+      // 1. Initial event is accepted
       const event1 = createTestEvent({
         consent_ref: 'consent-revoke-race',
         event_id: generateUlid(),
@@ -464,7 +476,7 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
       })
     })
 
-    it('short-circuits retry using Idempotency-Key returning cached batch response', async () => {
+    it('rechecks consent on every retry and deduplicates by event ID', async () => {
       const event = createTestEvent({ event_id: generateUlid() })
       const idempotencyKey = 'sha256-idempotency-key-001'
 
@@ -481,13 +493,16 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
         { events: [event] },
         { 'idempotency-key': idempotencyKey },
       )
-      expect(res2.cached).toBe(true)
-      expect(res2.body.batch_id).toBe(res1.body.batch_id)
-      expect(res2.body.results).toEqual(res1.body.results)
+      expect(res2.cached).toBe(false)
+      expect(res2.body.results[0].status).toBe('duplicate')
+      await consentService.revokeConsent(event.consent_ref)
+      const retry = await gatewayService.handleBatch({ events: [event] }, { 'idempotency-key': idempotencyKey })
+      expect(retry.body.results[0].code).toBe('CONSENT')
+      expect(store.getBronzeCount()).toBe(1)
     })
   })
 
-  describe('9. Shadow Mode (X-NS-Shadow: 1)', () => {
+  describe('9. Server-controlled shadow mode', () => {
     beforeEach(async () => {
       await consentService.registerConsent({
         consent_ref: 'consent-test-01',
@@ -498,11 +513,12 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
     })
 
     it('routes ingested events to shadow store and leaves bronze untouched', async () => {
+      vi.stubEnv('NUT_TELEMETRY_MODE', 'shadow')
       const event = createTestEvent({ event_id: generateUlid() })
 
       const res = await gatewayService.handleBatch(
         { events: [event] },
-        { 'X-NS-Shadow': '1' },
+        { 'X-NS-Shadow': '0' },
       )
 
       expect(res.body.results[0].status).toBe('accepted')
@@ -651,22 +667,23 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
         notice_hash: 'hash-client-notice',
       })
 
-      // 2. Enqueue 2 events on device
+      vi.stubGlobal('NutriDevice', testDevice('shopper-c1', 'client-consent-01'))
+      vi.stubEnv('NUT_TELEMETRY_MODE', 'shadow')
       await enqueueTelemetryEvent({
-        type: 'cart_item_added',
+        type: 'cart_snapshot', consentActive: true,
         shopperRef: 'shopper-c1',
         retailer: 'carrefour',
         cartEpisodeId: 'ep-001',
         consentRef: 'client-consent-01',
-        payload: { product_ref: 'item-1' },
+        payload: { action: 'snapshot', lines: [{ sku: 'item-1', qty: 1, unit_minor: null }] },
       })
       await enqueueTelemetryEvent({
-        type: 'cart_item_added',
+        type: 'cart_snapshot', consentActive: true,
         shopperRef: 'shopper-c1',
         retailer: 'carrefour',
         cartEpisodeId: 'ep-001',
         consentRef: 'client-consent-01',
-        payload: { product_ref: 'item-2' },
+        payload: { action: 'snapshot', lines: [{ sku: 'item-2', qty: 1, unit_minor: null }] },
       })
 
       const queueBefore = await activeDbMock._queueStore.getAll()
@@ -719,7 +736,7 @@ describe('WP-13: Gateway, Bronze Ingest & Consent Register', () => {
       const queueAfter = await activeDbMock._queueStore.getAll()
       expect(queueAfter.length).toBe(0)
 
-      // Ingested into gateway shadow store (default header X-NS-Shadow: 1)
+      // Ingested into gateway shadow store (server configuration)
       expect(store.getShadowCount()).toBe(2)
     })
   })

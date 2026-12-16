@@ -11,14 +11,16 @@ import './styles/sidepanel.css'
 interface SwapCandidate {
   name: string
   grade: 'A' | 'B'
-  savingLabel?: string
-  reviewStateVerified: boolean
+  priceMinor: number
+  savingMinor: number
+  packGrams: number
+  until: number
 }
 
 interface BasketItem {
   id: string
   name: string
-  price: number
+  price: number | null
   grade: Grade | 'UNKNOWN' | null
   scoringStatus?: ScoringStatus
   flags: string[]
@@ -28,10 +30,45 @@ interface BasketItem {
 function isVerifiedSwap(candidate?: SwapCandidate | null): candidate is SwapCandidate {
   return Boolean(
     candidate &&
-      candidate.reviewStateVerified === true &&
+      candidate.until > Date.now() &&
+      Number.isSafeInteger(candidate.priceMinor) && candidate.priceMinor > 0 &&
+      Number.isSafeInteger(candidate.savingMinor) && candidate.savingMinor >= 0 &&
+      Number.isFinite(candidate.packGrams) && candidate.packGrams > 0 &&
       (candidate.grade === 'A' || candidate.grade === 'B') &&
       candidate.name,
   )
+}
+
+function PairDevice() {
+  const [message, setMessage] = useState('')
+  async function submit(event: Event) {
+    event.preventDefault()
+    const form = event.currentTarget as HTMLFormElement
+    const payload = Object.fromEntries(new FormData(form))
+    form.reset()
+    const result = await chrome.runtime.sendMessage({ action: 'PAIR_DEVICE', payload }).catch(() => null)
+    setMessage(result?.ok ? 'Linked for up to five minutes. Reconnect to refresh advice.' :
+      'Could not verify this link. General product information is still available.')
+  }
+  return <details className="rounded-xl border border-border-subtle p-3">
+    <summary>Link care plan</summary>
+    <form className="flex flex-col gap-2" autoComplete="off" onSubmit={submit}>
+      <label>Store <select name="store">
+        <option value="naivas">Naivas</option><option value="carrefour">Carrefour</option>
+        <option value="quickmart">Quickmart</option>
+      </select></label>
+      <label>Single-use code <input name="code" type="password" required /></label>
+      <label>Care receipt <input name="care" type="password" required /></label>
+      <label>Optional shopping receipt <input name="upload" type="password" /></label>
+      <p>Leave the shopping receipt blank to keep this basket on your device.</p>
+      <button type="submit">Verify link</button>
+      <button type="button" onClick={async () => {
+        const result = await chrome.runtime.sendMessage({ action: 'UNPAIR_DEVICE' })
+        setMessage(result?.ok ? 'Disconnected on this device.' : 'Could not disconnect.')
+      }}>Disconnect device</button>
+      <p role="status">{message}</p>
+    </form>
+  </details>
 }
 
 export function SidePanelApp() {
@@ -41,13 +78,20 @@ export function SidePanelApp() {
   const [items, setItems] = useState<BasketItem[]>([])
   const [focusedItemKey, setFocusedItemKey] = useState<string | null>(null)
 
+  useEffect(() => {
+    const deadlines = items.flatMap((item) => item.swapCandidate ? [item.swapCandidate.until] : [])
+    if (!deadlines.length) return
+    const timer = setTimeout(() => setItems((rows) => rows.map((row) =>
+      isVerifiedSwap(row.swapCandidate) ? row : { ...row, swapCandidate: null }
+    )), Math.max(0, Math.min(...deadlines) - Date.now()))
+    return () => clearTimeout(timer)
+  }, [items])
+
   const readSessionBasket = useCallback(() => {
     if (typeof chrome === 'undefined' || !chrome.storage?.session) return
     chrome.storage.session.get(['current_basket', 'basket_grade'], (data) => {
       setBasketGrade((data?.basket_grade as Grade | null) || null)
-      if (Array.isArray(data?.current_basket)) {
-        setItems(data.current_basket as BasketItem[])
-      }
+      setItems(Array.isArray(data?.current_basket) ? data.current_basket as BasketItem[] : [])
     })
   }, [])
 
@@ -95,8 +139,9 @@ export function SidePanelApp() {
         if (changes['basket_grade']) {
           setBasketGrade((changes['basket_grade'].newValue as Grade | null) || null)
         }
-        if (changes['current_basket'] && Array.isArray(changes['current_basket'].newValue)) {
-          setItems(changes['current_basket'].newValue as BasketItem[])
+        if (changes['current_basket']) {
+          const rows = changes['current_basket'].newValue
+          setItems(Array.isArray(rows) ? rows as BasketItem[] : [])
         }
       }
     }
@@ -147,6 +192,7 @@ export function SidePanelApp() {
       </header>
 
       <main className="flex-1 flex flex-col gap-4">
+      <PairDevice />
       <section className="bg-surface rounded-2xl border border-border-subtle p-4 shadow-xs">
         <div className="flex items-center justify-between">
           <div>
@@ -219,10 +265,15 @@ export function SidePanelApp() {
                     <div className="mt-1 bg-surface-raised rounded-lg p-2.5 border border-border-subtle flex items-center justify-between gap-2">
                       <div className="flex flex-col min-w-0">
                         <span className="text-[12px] text-muted-foreground font-medium">
-                          Verified Alternative
+                          Compare per pack and per 100 g
                         </span>
                         <span className="text-[12px] font-semibold text-strong break-words">
                           {item.swapCandidate.name}
+                        </span>
+                        <span className="text-xs">
+                          KES {(item.swapCandidate.priceMinor / 100).toFixed(2)} for {item.swapCandidate.packGrams} g
+                          {' · '}KES {(item.swapCandidate.priceMinor / item.swapCandidate.packGrams).toFixed(2)} per 100 g
+                          {' · '}Save KES {(item.swapCandidate.savingMinor / 100).toFixed(2)} per pack
                         </span>
                       </div>
                       <span className="inline-flex items-center gap-1 text-[12px] font-bold text-status-success shrink-0">

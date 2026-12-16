@@ -63,7 +63,7 @@ if (typeof (globalThis as any).IntersectionObserver === 'undefined') {
 }
 
 // Load scanner module into evaluation scope
-const scannerFn = new Function('self', 'chrome', `${scannerSrc}; return NutriScanner;`);
+const scannerFn = new Function('self', 'chrome', 'location', `${scannerSrc}; return NutriScanner;`);
 const MockNutriScanner = scannerFn(
   {
     NutriObs: {
@@ -74,7 +74,8 @@ const MockNutriScanner = scannerFn(
       startTrace: () => 'trace-wp08-01',
     },
   },
-  { runtime: { getURL: (p: string) => `chrome-extension://mock/${p}` } }
+  { runtime: { getURL: (p: string) => `chrome-extension://mock/${p}` } },
+  new URL('https://shop.example.test/products'),
 );
 
 // Load shared-ui module into evaluation scope

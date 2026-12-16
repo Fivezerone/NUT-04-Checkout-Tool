@@ -5,7 +5,16 @@
  * Reference: Blueprint §2.1 (E-01..E-07, X-07, X-12, ADR-8, Invariant T20)
  */
 import type { Grade, ReviewState, ScoringStatus } from "../nutriscore";
-import { checkNutrientCompleteness } from "../../../../../shared/nutrient-completeness";
+import "../../../../../extension/engine/fsa-nps.js";
+
+const scoringKernel = (globalThis as typeof globalThis & {
+  NutriFsaNps: {
+    NUTRITION_CATEGORY_TO_FSA: Record<string, string>;
+    fsaNps2023(vec: NutrientVector, category: string, options: { isWater: boolean }): {
+      grade: Grade | "UNKNOWN"; score: number | null; assumptions: GradeResult["assumptions"]; missing?: string[];
+    };
+  };
+}).NutriFsaNps;
 
 // ── Types and Interfaces ─────────────────────────────────────────────────────
 
@@ -88,7 +97,7 @@ export interface ItemEvaluation {
 
 // Spec §2.5: Stoichiometric NaCl salt to sodium factor (mg sodium per g salt)
 export const SALT_TO_SODIUM_FACTOR_MG_PER_G = 393.4;
-export const KJ_TO_KCAL_FACTOR = 0.2390;
+export const KJ_TO_KCAL_FACTOR = 1 / 4.184;
 
 export const PLAUSIBILITY_BOUNDS = Object.freeze({
   energyKj:   { min: 0, max: 4000 },
@@ -116,22 +125,7 @@ const VALID_VALUE_SPECIFICITIES = new Set<string>([
   "generic_reference", "unknown",
 ]);
 
-export const NUTRITION_CATEGORY_TO_FSA: Record<string, string> = {
-  "Beverages":           "BEVERAGE",
-  "Fats & Oils":         "ADDED_FAT",
-  "Dairy":               "GENERAL_FOOD",
-  "Cereals & Grains":    "GENERAL_FOOD",
-  "Confectionery":       "GENERAL_FOOD",
-  "Meat & Eggs":         "GENERAL_FOOD",
-  "Condiments & Spices": "GENERAL_FOOD",
-  "Vegetables":          "GENERAL_FOOD",
-  "Fruit":               "GENERAL_FOOD",
-  "Nuts & Seeds":        "GENERAL_FOOD",
-  "Legumes":             "GENERAL_FOOD",
-  "Mixed Dishes":        "GENERAL_FOOD",
-  "Fish & Seafood":      "GENERAL_FOOD",
-  "Starchy Roots":       "GENERAL_FOOD",
-};
+export const NUTRITION_CATEGORY_TO_FSA = scoringKernel.NUTRITION_CATEGORY_TO_FSA;
 
 export function resolveDisplayCategory(record: any): string {
   if (!record || !record.Classification) return "Uncategorized";
@@ -191,53 +185,6 @@ function putInCache(key: string, val: ItemEvaluation): void {
   evaluationLruCache.set(key, val);
 }
 
-// ── Category Scoring Strategies ──────────────────────────────────────────────
-
-type ScoringCtx = {
-  nEnergy: number; nSugars: number; nSatFat: number; nSodium: number;
-  pFibre: number; pProtein: number; pFVL: number;
-  nPoints: number;
-  computeFinalScore: () => number;
-  computeLetter: (score: number) => Grade;
-};
-
-const CATEGORY_ADJUSTMENTS: Record<string, (n: any, ctx: ScoringCtx, p?: any) => Partial<ScoringCtx>> = {
-  BEVERAGE: (n, ctx, p) => {
-    const isWater =
-      p?.Classification?.NutritionCategory === "Water" ||
-      p?.Classification?.FSACategoryCode === "WATER" ||
-      String(p?.Identity?.ProductName || "").toLowerCase().includes("water") ||
-      String(p?.name || "").toLowerCase().includes("water");
-    const energyKj = n.EnergyKJ ?? (n.EnergyKcal != null ? n.EnergyKcal * 4.184 : 0);
-    const sugars = n.SugarsG ?? n.sugars_g ?? 0;
-    return {
-      nEnergy: energyKj <= 0 ? 0 : Math.min(Math.floor(energyKj / 30) + 1, 10),
-      nSugars: sugars <= 0 ? 0 : Math.min(Math.floor(sugars / 1.5) + 1, 15),
-      computeLetter: (score: number): Grade => {
-        if (isWater) return "A";
-        if (score <= 1) return "B";
-        if (score <= 5) return "C";
-        if (score <= 9) return "D";
-        return "E";
-      },
-    };
-  },
-  ADDED_FAT: (n, ctx) => {
-    const scoreSatFat = n.SaturatedFatG ?? n.satfat_g ?? 0;
-    const totalFat = (n.FatG ?? n.fat_g ?? 0) || (scoreSatFat * 1.5);
-    const ratio = totalFat > 0 ? (scoreSatFat / totalFat) * 100 : 0;
-    return { nSatFat: Math.min(Math.floor(ratio / 10), 10) };
-  },
-  RED_MEAT: (_n, ctx) => ({ pProtein: Math.min(ctx.pProtein, 2) }),
-};
-
-const GENERAL_LETTER = (score: number): Grade => {
-  if (score <= -1) return "A";
-  if (score <= 2)  return "B";
-  if (score <= 10) return "C";
-  if (score <= 18) return "D";
-  return "E";
-};
 
 // ── Canonicalisation & Gate ──────────────────────────────────────────────────
 
@@ -249,12 +196,8 @@ function parseNumber(val: any): number | null {
     if ("ValueKcal" in val) return parseNumber(val.ValueKcal);
     if ("value" in val) return parseNumber(val.value);
   }
-  if (typeof val === "string") {
-    const trimmed = val.trim().toLowerCase();
-    if (trimmed === "trace" || trimmed === "tr") return 0;
-    const ltMatch = trimmed.match(/^<\s*([0-9]+(?:\.[0-9]+)?)\s*(?:g|mg|kj|kcal)?$/);
-    if (ltMatch) return Number(ltMatch[1]) * 0.5;
-  }
+  if (typeof val !== "number" && typeof val !== "string") return null;
+  if (typeof val === "string" && !/^\d+(?:\.\d+)?$/.test(val.trim())) return null;
   const n = Number(val);
   if (isNaN(n) || !isFinite(n) || n < 0) return null;
   return n;
@@ -271,7 +214,9 @@ export function canonicalise(record: any): NutrientVector {
     };
   }
 
-  const n = record.Nutrition || record.per_100g || record.NutritionInformation || {};
+  const raw = record.Nutrition || record.per_100g || record.NutritionInformation || {};
+  const basis = raw.Basis ?? raw.basis ?? (record.per_100g === raw ? "per_100g" : null);
+  const n = ["per_100", "per_100g", "per_100ml"].includes(basis) ? raw : {};
   const pkg = record.Packaging || {};
   const identity = record.Identity || {};
   const safety = record.Safety || {};
@@ -387,8 +332,13 @@ export function gateNutrients(record: any, vec: NutrientVector): {
     (vec.satFatG !== null && vec.fatG !== null && vec.satFatG > vec.fatG + 0.01) ||
     ((vec.fatG || 0) + (vec.carbsG || 0) + (vec.proteinG || 0) + (vec.fibreG || 0) > 102);
 
-  const g1 = plausibleFields.length > 0 && !componentInvalid;
-  const g2 = missing.length === 0;
+  const invalid = Object.entries(PLAUSIBILITY_BOUNDS).some(([key, bounds]) => {
+    const value = vec[key as keyof NutrientVector];
+    return typeof value === "number" && (!Number.isFinite(value) || value < bounds.min || value > bounds.max);
+  });
+  const g1 = plausibleFields.length > 0 && !componentInvalid && !invalid && !vec.sodiumSaltInconsistent;
+  const g2 = g1 && missing.length === 0;
+  if (!g1) missing.push("invalid_or_inconsistent");
 
   return { g1, g2, missing, plausibleFields };
 }
@@ -521,8 +471,9 @@ export function evaluateItem(
     const profileVer = policy ? policy.profileVer ?? 1 : null;
     const productId = record?.Identity?.ProductID || record?.productId || record?.GroceryProductID || null;
 
-    if (productId && !options.bypassCache) {
-      const cacheKey = `${productId}:${catVersion}:v5:${profileVer ?? "none"}`;
+    const cacheKey = productId && !policy && !options.bypassCache
+      ? JSON.stringify([catVersion, "v5.1", record]) : null;
+    if (cacheKey) {
       const cached = getFromCache(cacheKey);
       if (cached) return cached;
     }
@@ -574,32 +525,30 @@ export function evaluateItem(
         decision: { ...NONE_POLICY_DECISION, triggers: [] },
         versions,
       };
-      if (productId && !options.bypassCache) {
-        putInCache(`${productId}:${catVersion}:v5:${profileVer ?? "none"}`, evalResult);
-      }
+      if (cacheKey) putInCache(cacheKey, evalResult);
       return evalResult;
     }
 
     // Grade computation via computeGradeFromProduct with v5 forced
     const gradeRes = computeGradeFromProduct(record, { scoringVersion: "v5" });
-    const status: EvalStatus = tier === "estimated" ? "COMPUTED_PROVISIONAL" : "COMPUTED_CONFIRMED";
-    const decision = policy ? evaluatePolicy(vec, gate, tier, policy) : { ...NONE_POLICY_DECISION, triggers: [] };
+    const status: EvalStatus = gradeRes.grade === "UNKNOWN" ? "INSUFFICIENT_DATA"
+      : tier === "estimated" ? "COMPUTED_PROVISIONAL" : "COMPUTED_CONFIRMED";
+    const decision = policy && gradeRes.grade !== "UNKNOWN" ? evaluatePolicy(vec, gate, tier, policy)
+      : { ...NONE_POLICY_DECISION, triggers: [] };
 
     const evalResult: ItemEvaluation = {
       status,
       grade: gradeRes.grade === "UNKNOWN" ? null : (gradeRes.grade as Grade),
       score: gradeRes.score ?? null,
       facts: gate.plausibleFields,
-      missing: [],
+      missing: gradeRes.missing ?? [],
       assumptions: gradeRes.assumptions || [],
       tier,
       decision,
       versions,
     };
 
-    if (productId && !options.bypassCache) {
-      putInCache(`${productId}:${catVersion}:v5:${profileVer ?? "none"}`, evalResult);
-    }
+    if (cacheKey) putInCache(cacheKey, evalResult);
     return evalResult;
   } catch (err: any) {
     try {
@@ -636,122 +585,30 @@ export function evaluateItem(
 
 export function computeGradeFromProduct(
   p: any,
-  options: { scoringVersion?: string } = {}
+  _options: { scoringVersion?: string } = {}
 ): GradeResult {
-  const plausibleFields: GradeResult["plausibleFields"] = [];
-
-  if (!p || (!p.Nutrition && !p.per_100g && !p.NutritionInformation)) {
-    return { grade: "UNKNOWN", status: "not_attempted", plausibleFields };
+  const vec = canonicalise(p);
+  const gate = gateNutrients(p, vec);
+  const plausibleFields = gate.plausibleFields.map(({ key, value, unit }) => ({ field: key, value, unit }));
+  const review = p?.Validation?.ReviewState ?? p?.review_state;
+  const specificity = p?.NutritionProvenance?.ValueSpecificity;
+  if (p?.display_only || p?.category_fallback || (specificity && !["product_specific", "pack_variant_specific"].includes(specificity)) ||
+      p?.Validation?.DataQualityFlags?.some?.((flag: string) => /fallback|borrowed|rejected/i.test(flag))) {
+    return { grade: "UNKNOWN", status: "insufficient_data", plausibleFields, missing: ["product_evidence"] };
   }
-
-  const n = p.Nutrition || p.per_100g || p.NutritionInformation;
-  const fsaCat: string =
-    p.Classification?.FSACategoryCode ||
-    NUTRITION_CATEGORY_TO_FSA[p.Classification?.NutritionCategory] ||
-    "GENERAL_FOOD";
-
-  const energy   = n.EnergyKJ ?? (n.EnergyKcal != null ? n.EnergyKcal * 4.184 : null);
-  const sugars   = n.SugarsG       ?? n.sugars_g ?? null;
-  const satFat   = n.SaturatedFatG ?? n.satfat_g ?? null;
-  const sodium   = n.SodiumMG      ?? n.sodium_mg
-                                   ?? (n.SaltG != null ? (n.SaltG * SALT_TO_SODIUM_FACTOR_MG_PER_G) : null)
-                                   ?? (n.salt_g != null ? (n.salt_g * SALT_TO_SODIUM_FACTOR_MG_PER_G) : null)
-                                   ?? n.Sodium?.ValueMG ?? null;
-  const fibre    = n.FibreG        ?? n.fibre_g ?? null;
-  const protein  = n.ProteinG      ?? n.protein_g ?? null;
-  const fvlPct   = n.FVL?.Percentage ?? n.fvl_pct ?? null;
-
-  const addField = (field: string, val: number | null, unit: string, lo: number, hi: number) => {
-    if (val != null && val >= lo && val <= hi) plausibleFields.push({ field, value: val, unit });
-  };
-  addField("Energy",        energy,  "kJ",  0, 4000);
-  addField("Sugars",        sugars,  "g",   0, 100);
-  addField("Saturated Fat", satFat,  "g",   0, 100);
-  addField("Sodium",        sodium,  "mg",  0, 40_000);
-  addField("Fibre",         fibre,   "g",   0, 100);
-  addField("Protein",       protein, "g",   0, 100);
-
-  const useV5 = options.scoringVersion === "v5" || isScoringV5Enabled();
-
-  if (useV5) {
-    const miss: string[] = [];
-    if (energy == null) miss.push("energy");
-    if (sugars == null) miss.push("sugars");
-    if (satFat == null) miss.push("saturated_fat");
-    if (sodium == null) miss.push("sodium_or_salt");
-
-    if (miss.length > 0) {
-      return { grade: "UNKNOWN", status: "insufficient_data", plausibleFields, missing: miss };
-    }
-
-    const assumptions = [
-      fibre == null && "fibre_zero",
-      protein == null && "protein_zero",
-      fvlPct == null && "fvl_zero",
-    ].filter(Boolean) as Array<"fibre_zero" | "protein_zero" | "fvl_zero">;
-
-    // v5: negative nutrients are guaranteed non-null, positive components default to 0 points safely
-    const ctx: ScoringCtx = {
-      nEnergy: Math.min(Math.floor(energy / 335), 10),
-      nSugars: Math.min(Math.floor((sugars as number) / 3.4), 15),
-      nSatFat: Math.min(Math.floor((satFat as number) / 1), 10),
-      nSodium: Math.min(Math.floor((sodium as number) / 80), 20),
-      pFibre:  fibre == null ? 0 : Math.min(Math.floor(fibre / 0.9), 5),
-      pProtein:protein == null ? 0 : Math.min(Math.floor(protein / 2.4), 7),
-      pFVL: (fvlPct == null || fvlPct <= 40 ? 0 : fvlPct > 80 ? 5 : fvlPct > 60 ? 2 : 1),
-      get nPoints() { return this.nEnergy + this.nSugars + this.nSatFat + this.nSodium; },
-      computeFinalScore() {
-        if (fsaCat === "CHEESE") return this.nPoints - this.pFibre - this.pProtein - this.pFVL;
-        if (this.nPoints >= 11 && this.pFVL < 5) return this.nPoints - this.pFibre - this.pFVL;
-        return this.nPoints - this.pFibre - this.pProtein - this.pFVL;
-      },
-      computeLetter: GENERAL_LETTER,
-    };
-
-    const adjust = CATEGORY_ADJUSTMENTS[fsaCat];
-    if (adjust) {
-      Object.assign(ctx, adjust(n, ctx, p));
-    }
-
-    const finalScore = ctx.computeFinalScore();
-    const letter = ctx.computeLetter(finalScore);
-
-    return { grade: letter, status: "computed", plausibleFields, missing: [], assumptions, score: finalScore };
+  const category = resolveFsaCategory(p?.Classification ?? {});
+  const isWater = category === "WATER" || p?.Classification?.NutritionCategory === "Water";
+  if (!gate.g2 || !["HIGH_CONFIDENCE", "VERIFIED", "ESTIMATED"].includes(review) ||
+      !category || !["GENERAL_FOOD", "CHEESE", "RED_MEAT", "BEVERAGE", "ADDED_FAT", "WATER"].includes(category)) {
+    return { grade: "UNKNOWN", status: p ? "insufficient_data" : "not_attempted",
+      plausibleFields, missing: gate.missing };
   }
-
-  // LEGACY(ns-p4): Gate 2 energy-only fallback removed in Phase 4
-  if (energy == null) {
-    return { grade: "UNKNOWN", status: "insufficient_data", plausibleFields };
+  const result = scoringKernel.fsaNps2023(vec, isWater ? "BEVERAGE" : category, { isWater });
+  if (result.score == null || result.grade === "UNKNOWN") {
+    return { grade: "UNKNOWN", status: "insufficient_data", plausibleFields, missing: result.missing };
   }
-
-  const safePos = (v: number | null) => (v == null ? 0 : v);
-
-  const ctx: ScoringCtx = {
-    nEnergy: Math.min(Math.floor(energy / 335), 10),
-    nSugars: Math.min(Math.floor(safePos(sugars) / 3.4), 15),
-    nSatFat: Math.min(Math.floor(safePos(satFat) / 1), 10),
-    nSodium: Math.min(Math.floor(safePos(sodium) / 80), 20),
-    pFibre:  Math.min(Math.floor(safePos(fibre) / 0.9), 5),
-    pProtein:Math.min(Math.floor(safePos(protein) / 2.4), 7),
-    pFVL: (safePos(fvlPct) > 80 ? 5 : safePos(fvlPct) > 60 ? 2 : safePos(fvlPct) > 40 ? 1 : 0),
-    get nPoints() { return this.nEnergy + this.nSugars + this.nSatFat + this.nSodium; },
-    computeFinalScore() {
-      if (fsaCat === "CHEESE") return this.nPoints - this.pFibre - this.pProtein - this.pFVL;
-      if (this.nPoints >= 11 && this.pFVL < 5) return this.nPoints - this.pFibre - this.pFVL;
-      return this.nPoints - this.pFibre - this.pProtein - this.pFVL;
-    },
-    computeLetter: GENERAL_LETTER,
-  };
-
-  const adjust = CATEGORY_ADJUSTMENTS[fsaCat];
-  if (adjust) {
-    Object.assign(ctx, adjust(n, ctx, p));
-  }
-
-  const finalScore = ctx.computeFinalScore();
-  const letter = ctx.computeLetter(finalScore);
-
-  return { grade: letter, status: "computed", plausibleFields };
+  return { grade: result.grade, status: "computed", score: result.score,
+    plausibleFields, assumptions: result.assumptions, missing: [] };
 }
 
 // ── interpretProduct ─────────────────────────────────────────────────────────
@@ -777,7 +634,7 @@ function resolveProvenance(prov: any): { evidenceLevel: string; valueSpecificity
 function resolveFsaCategory(classification: any): string | null {
   return (
     classification.FSACategoryCode ||
-    NUTRITION_CATEGORY_TO_FSA[classification.NutritionCategory] ||
+    (classification.NutritionCategory === "Water" ? "WATER" : NUTRITION_CATEGORY_TO_FSA[classification.NutritionCategory]) ||
     null
   );
 }
@@ -801,7 +658,7 @@ export function interpretProduct(
 
   const dataQualityFlags: string[] = [...(validation.DataQualityFlags || [])];
 
-  const reviewState = validateReviewState(validation.ReviewState ?? "", dataQualityFlags);
+  const reviewState = validateReviewState(validation.ReviewState ?? record.review_state ?? "", dataQualityFlags);
   const { evidenceLevel, valueSpecificity } = resolveProvenance(prov);
   const nutrientAlgorithmVariant = resolveFsaCategory(classification);
   const { novaLevel, novaConfidence } = resolveNovaInfo(classification);
@@ -824,24 +681,7 @@ export function interpretProduct(
   if (reviewState === "REJECTED" || reviewState === "UNVERIFIED") return baseEarlyReturn;
   if (!nutrientAlgorithmVariant || foodCategory === "Uncategorized") return baseEarlyReturn;
 
-  const n = record.Nutrition || record.per_100g || record.NutritionInformation || {};
-  const useV5 = options.scoringVersion === "v5" || isScoringV5Enabled();
-
-  let gate2Passed: boolean;
-  if (useV5) {
-    const completeness = checkNutrientCompleteness({
-      energyKj: n.EnergyKJ ?? n.energy_kj ?? null,
-      energyKcal: n.EnergyKcal ?? n.energy_kcal ?? null,
-      sugarsG: n.SugarsG ?? n.sugars_g ?? null,
-      satFatG: n.SaturatedFatG ?? n.satfat_g ?? null,
-      sodiumMg: n.SodiumMG ?? n.sodium_mg ?? (n.Sodium?.ValueMG ?? null),
-      saltG: n.SaltG ?? n.salt_g ?? null,
-    });
-    gate2Passed = completeness.computability === "COMPUTABLE";
-  } else {
-    // LEGACY(ns-p4): Gate 2 energy-only fallback removed in Phase 4
-    gate2Passed = n.EnergyKJ != null || n.EnergyKcal != null || n.energy_kj != null || n.energy_kcal != null;
-  }
+  const gate2Passed = computeGradeFromProduct(record, options).status === "computed";
 
   const checks = validation.ConsistencyChecks || {};
 

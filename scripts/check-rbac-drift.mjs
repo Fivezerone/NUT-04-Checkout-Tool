@@ -51,18 +51,94 @@ if (failed) {
   process.exit(1)
 }
 
-// Verify infra/keycloak-realm.json contains all 18 canonical human roles & org_kind mapper
+// Verify infra/keycloak-realm.json contains all 18 human + 11 svc:* roles, hardened clients, UserProfile, and MFA flow
 const realm = JSON.parse(readFileSync(resolve(rootDir, 'infra/keycloak-realm.json'), 'utf8'))
 const realmRoleNames = new Set((realm?.roles?.realm || []).map((r) => r.name))
-const expectedHumanRoles = Object.entries(registry.roles)
-  .filter(([, def]) => def.kind === 'human')
-  .map(([slug]) => slug)
-for (const slug of expectedHumanRoles) {
+const expectedAllRoles = Object.keys(registry.roles)
+const expectedHumanRoles = expectedAllRoles.filter((slug) => registry.roles[slug].kind === 'human')
+const expectedServiceRoles = expectedAllRoles.filter(
+  (slug) => registry.roles[slug].kind === 'service',
+)
+
+for (const slug of expectedAllRoles) {
   if (!realmRoleNames.has(slug)) {
     console.error(`❌ [check-rbac-drift] infra/keycloak-realm.json missing canonical role: ${slug}`)
     failed = true
   }
 }
+
+const clientById = new Map((realm?.clients || []).map((c) => [c.clientId, c]))
+for (const svcRole of expectedServiceRoles) {
+  const clientId = svcRole.replace('svc:', 'svc-').replaceAll('_', '-')
+  const sc = clientById.get(clientId)
+  if (
+    !sc ||
+    !sc.serviceAccountsEnabled ||
+    sc.standardFlowEnabled !== false ||
+    sc.fullScopeAllowed !== false
+  ) {
+    console.error(
+      `❌ [check-rbac-drift] infra/keycloak-realm.json missing/unhardened confidential client for ${svcRole}: ${clientId}`,
+    )
+    failed = true
+  }
+}
+
+for (const pubClientId of ['cad-web-ui', 'nutriscore-extension']) {
+  const pc = clientById.get(pubClientId)
+  if (
+    !pc ||
+    pc.publicClient !== true ||
+    pc.standardFlowEnabled !== true ||
+    pc.implicitFlowEnabled !== false ||
+    pc.directAccessGrantsEnabled !== false ||
+    pc.fullScopeAllowed !== false ||
+    pc.attributes?.['pkce.code.challenge.method'] !== 'S256' ||
+    (pc.redirectUris || []).some((u) => u.includes('*')) ||
+    (pc.webOrigins || []).some((o) => o === '*')
+  ) {
+    console.error(
+      `❌ [check-rbac-drift] infra/keycloak-realm.json public client ${pubClientId} violates K6 hardening`,
+    )
+    failed = true
+  }
+}
+
+const upRaw =
+  realm?.components?.['org.keycloak.userprofile.UserProfileProvider']?.[0]?.config?.[
+    'kc.user.profile.config'
+  ]?.[0]
+if (!upRaw) {
+  console.error(
+    '❌ [check-rbac-drift] infra/keycloak-realm.json missing declarative UserProfileProvider config',
+  )
+  failed = true
+} else {
+  const up = JSON.parse(upRaw)
+  if (up.unmanagedAttributePolicy) {
+    console.error(
+      '❌ [check-rbac-drift] infra/keycloak-realm.json enables unmanagedAttributePolicy (K3 violation)',
+    )
+    failed = true
+  }
+  const upNames = new Set((up.attributes || []).map((a) => a.name))
+  for (const attr of ['app_role', 'org_kind', 'tenant_id', 'org_id', 'lic_ok']) {
+    if (!upNames.has(attr)) {
+      console.error(
+        `❌ [check-rbac-drift] infra/keycloak-realm.json UserProfile missing attribute: ${attr}`,
+      )
+      failed = true
+    }
+  }
+}
+
+if (realm?.browserFlow !== 'browser-mfa-non-patient') {
+  console.error(
+    '❌ [check-rbac-drift] infra/keycloak-realm.json must bind browserFlow=browser-mfa-non-patient (K9)',
+  )
+  failed = true
+}
+
 const nsCoreScope = (realm?.clientScopes || []).find((s) => s.name === 'ns-core')
 const mapperNames = new Set((nsCoreScope?.protocolMappers || []).map((m) => m.name))
 for (const requiredMapper of [
@@ -73,6 +149,7 @@ for (const requiredMapper of [
   'lic_ok',
   'acr',
   'amr',
+  'aud',
 ]) {
   if (!mapperNames.has(requiredMapper)) {
     console.error(
@@ -87,5 +164,5 @@ if (failed) {
 }
 
 console.log(
-  `✅ [check-rbac-drift] SSOT parity verified across ${artifacts.length} generated files + policy/sod.rego (${registry.sod_conflicts.length} SoD pairs) + keycloak-realm.json (${expectedHumanRoles.length} human roles).`,
+  `✅ [check-rbac-drift] SSOT parity verified across ${artifacts.length} generated files + policy/sod.rego (${registry.sod_conflicts.length} SoD pairs) + keycloak-realm.json (${expectedHumanRoles.length} human + ${expectedServiceRoles.length} svc:* roles).`,
 )

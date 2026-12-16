@@ -75,7 +75,7 @@ The architecture adheres to the principle of **Data Protection by Design and by 
    - Prohibited terms (`diabetic_friendly`, `renal_safe`, `low_potassium`, diagnosis codes) are systematically barred and verified by CI tests.
    - Only minimum necessary banded nutritional bounds are communicated in DPTs.
 3. **Retention & Disposal (s. 39, Decision D5):**
-   - Commercial observed orders and transaction logs: **3 years from deactivation** (`retain_from = 'deactivation'`).
+   - Commercial order evidence requires an approved purpose-specific schedule. Three years after deactivation remains a proposal. The device history limit is 90 elapsed days.
    - Clinical and health records: Retention default is pending counsel determination (`[COUNSEL: Statutory retention period under Digital Health Act / Health Act]`). Purge job fail-safe refuses any class without an explicit retention policy.
    - Ledger integrity: Audit ledger rows are never purged; only encryption keys are destroyed via `clinical.crypto_shred_patient()`, rendering historical PHI permanently unrecoverable across all backups.
 
@@ -109,9 +109,9 @@ The architecture adheres to the principle of **Data Protection by Design and by 
 
 ## 7. Breach Notification & Incident Response (DPA s. 43)
 
-- **72-Hour Statutory Protocol:** Full procedures documented in `docs/compliance/BREACH_RUNBOOK.md`.
+- Follow the [incident runbook](../BREACH_RUNBOOK.md) from first awareness. Record separate controller, processor and digital health deadlines.
 - **Automated Detection Triggers:** Continuous verifier (`verify-audit-chain.mjs`), `AUTHZ_DENY` spikes, break-glass session anomalies, and leak-proof canary tests.
-- **Reporting:** Immediate assessment by DPO and notification to the ODPC within 72 hours of confirmation of any breach affecting sensitive personal data.
+- The DPO opens the assessment immediately. Record notice decisions, timestamps and receipts as the investigation proceeds.
 
 ---
 

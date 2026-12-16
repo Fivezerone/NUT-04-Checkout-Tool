@@ -50,6 +50,7 @@ async function startTestApiServer(options: {
         sub,
         email,
         tenant_id: 'tenant-test-01',
+        org_kind: sub === 'commercial-test-01' ? 'retailer' : 'hospital',
         app_role:
           sub === 'commercial-test-01'
             ? 'role:retailer_enclave_consumer'
@@ -162,10 +163,11 @@ describe('CAD Backend API (createApiApp HTTP Integration)', () => {
           Connection: 'close',
         },
         body: JSON.stringify({
+          subject_ref: 'patient-test-01',
           nutrient_code: 'sodium',
           value: 500,
           reason: 'Baseline ceiling',
-          diagnosis: 'renal-failure',
+          diagnosis: 'test-only',
         }),
       })
       expect(diagBlocked.status).toBe(400)
@@ -247,7 +249,7 @@ describe('CAD Backend API (createApiApp HTTP Integration)', () => {
       expect(auditRows.length).toBeGreaterThanOrEqual(4)
       expect(verifyCadAuditLedger(auditRows).status).toBe('verified')
 
-      // 7. Commercial insights enforce RBAC (clinician blocked 403) + k-anonymity small-cell suppression for commercial_stakeholder
+      // 7. Clinicians cannot read commercial data. Authorized consumers must use signed releases.
       const clinicianInsightsDenied = await fetch(`${api.baseUrl}/v1/insights/commercial`, {
         headers: { Cookie: sidCookie, Connection: 'close' },
       })
@@ -256,8 +258,8 @@ describe('CAD Backend API (createApiApp HTTP Integration)', () => {
       const insightsRes = await fetch(`${api.baseUrl}/v1/insights/commercial`, {
         headers: { Authorization: 'Bearer token-for-commercial-test-01', Connection: 'close' },
       })
-      expect(insightsRes.status).toBe(200)
-      expect((await insightsRes.json()).small_cell_k).toBe(20)
+      expect(insightsRes.status).toBe(410)
+      expect(await insightsRes.json()).toEqual({ error: 'APPROVED_RELEASE_REQUIRED' })
     } finally {
       await api.close()
     }

@@ -41,4 +41,9 @@ local.properties
 .secrets/*
 !.secrets/README.md
 
+# Local volume backups & Phase B dev extension bundle
+.snapshots/
+dist/extension-dev/
+dist-dev/
+
 

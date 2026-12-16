@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -57,41 +57,70 @@ async function startAcceptanceFixtureServer() {
 }
 
 test.describe('Acceptance Tests T-03, T-06, T-08 & T-13', () => {
-  test('T-03: 100-card mutation/viewport badge scan completes within 120ms goal / 200ms P95 hard ceiling', async ({
+  test('T-03: 100-card production scanner with a fixture adapter and local score replies completes within 120ms goal / 200ms P95 hard ceiling', async ({
     page,
   }) => {
     const { server, baseUrl } = await startAcceptanceFixtureServer()
     try {
+      await page.setViewportSize({ width: 1280, height: 1000 })
       await page.goto(`${baseUrl}/fixture/aisle-100`)
-      await page.addScriptTag({ url: `${baseUrl}/extension/shared-ui.js` })
-
-      const timings = await page.evaluate(() => {
+      await page.addStyleTag({
+        content:
+          '#grid {display:grid;grid-template-columns:repeat(10,1fr)} .product-card{height:75px;overflow:hidden} h3{margin:0;font-size:12px}',
+      })
+      await page.addScriptTag({ path: join(REPO_ROOT, 'src/extension/scanner.js') })
+      const timings = await page.evaluate(async () => {
         const samples: number[] = []
-        const cards = Array.from(document.querySelectorAll('.product-card'))
-        for (let run = 0; run < 20; run++) {
-          const t0 = performance.now()
-          const slice = cards.slice((run % 5) * 20, ((run % 5) + 1) * 20)
-          for (const card of slice) {
-            card.setAttribute('data-nutriscore-scanned', 'complete')
-            if (!card.querySelector('.nutriscore-isolated-root')) {
-              const host = document.createElement('div')
-              host.className = 'nutriscore-isolated-root'
-              const shadow = host.attachShadow({ mode: 'closed' })
-              const pill = document.createElement('span')
-              pill.textContent = 'NutriScore B'
-              shadow.appendChild(pill)
-              card.appendChild(host)
+        const grid = document.getElementById('grid')!
+        const cards = Array.from(grid.querySelectorAll<HTMLElement>('.product-card'))
+        grid.replaceChildren()
+        const started = new WeakMap<Element, number>()
+        const adapter = {
+          getRetailerCode: () => 'naivas',
+          candidatesIn(root: HTMLElement) {
+            return (
+              root.matches('.product-card')
+                ? [root]
+                : Array.from(root.querySelectorAll<HTMLElement>('.product-card'))
+            ).map((el) => ({ el, item: { id: el.dataset.sku, name: el.dataset.name } }))
+          },
+          inject(el: HTMLElement, data: { id: string }) {
+            if (data.id !== el.dataset.sku || el.querySelector('.nutriscore-isolated-root')) return
+            const badge = document.createElement('span')
+            badge.className = 'nutriscore-isolated-root'
+            badge.attachShadow({ mode: 'closed' }).textContent = 'Fixture'
+            el.appendChild(badge)
+            samples.push(performance.now() - started.get(el)!)
+          },
+        }
+        const send = (message: any, reply: (response: unknown) => void) => {
+          const results = message.payloads.map((p: any) => ({
+            status: 'SUCCESS',
+            data: { id: p.retailer_product_id },
+          }))
+          queueMicrotask(() => reply({ ok: true, response: { results } }))
+        }
+        // @ts-expect-error NutriScanner is a classic script in the page.
+        const scanner = new NutriScanner(adapter, send, grid)
+        scanner.start()
+        try {
+          for (let start = 0; start < cards.length; start += 20) {
+            const group = cards.slice(start, start + 20)
+            for (const card of group) started.set(card, performance.now())
+            grid.append(...group)
+            const end = performance.now() + 3000
+            while (samples.length < start + group.length && performance.now() < end) {
+              await new Promise(requestAnimationFrame)
             }
           }
-          samples.push(performance.now() - t0)
-        }
-        samples.sort((a, b) => a - b)
-        const p95 = samples[Math.min(samples.length - 1, Math.floor(0.95 * samples.length))]
-        const median = samples[Math.floor(samples.length / 2)]
-        return {
-          p95,
-          median,
-          totalHosts: document.querySelectorAll('.nutriscore-isolated-root').length,
+          samples.sort((a, b) => a - b)
+          return {
+            p95: samples[Math.ceil(samples.length * 0.95) - 1],
+            median: samples[Math.floor(samples.length / 2)],
+            totalHosts: grid.querySelectorAll('.nutriscore-isolated-root').length,
+          }
+        } finally {
+          scanner.destroy()
         }
       })
 
@@ -117,12 +146,17 @@ test.describe('Acceptance Tests T-03, T-06, T-08 & T-13', () => {
     try {
       for (const path of ['/login', '/account', '/checkout/payment', '/mpesa', '/card']) {
         await page.goto(`${baseUrl}${path}`)
+        await page.addScriptTag({ url: `${baseUrl}/extension/shared-ui.js` })
+        await page.addScriptTag({ path: join(REPO_ROOT, 'src/extension/content.js') })
         const injected = await page.evaluate(() => {
-          const excludedPrefixes = ['/login', '/account', '/checkout/payment', '/mpesa', '/card']
-          const p = location.pathname.toLowerCase()
-          const isExcluded = excludedPrefixes.some((pref) => p === pref || p.startsWith(pref + '/'))
+          // @ts-expect-error The content engine is installed by the extension script.
+          const activeEngine = new NutriScoreContentEngine()
+          let denied = false
+          activeEngine._safeSend({ action: 'CHECK_PRODUCT_SCORES_BATCH' }, (result: any) => {
+            denied = result.error === 'ROUTE_EXCLUDED'
+          })
           return {
-            isExcluded,
+            isExcluded: denied && activeEngine._isExcludedRoute(),
             badgeCount: document.querySelectorAll('.nutriscore-isolated-root').length,
           }
         })
@@ -135,7 +169,7 @@ test.describe('Acceptance Tests T-03, T-06, T-08 & T-13', () => {
     }
   })
 
-  test('T-08 & T-13: Live C2 revocation purges queued telemetry and offline API failure fails open neutrally', async ({
+  test('T-08 and T-13 check the C2 purge directive, independent care and offline scanner fallback', async ({
     page,
   }) => {
     const { createApiApp } = await import('../services/api/src/server.mjs')
@@ -149,85 +183,82 @@ test.describe('Acceptance Tests T-03, T-06, T-08 & T-13', () => {
 
     try {
       const sess = await app.sessionManager.createSession({
-        userId: 'patient-e2e-01',
-        tenantId: '00000000-0000-0000-0000-000000000001',
-        appRole: 'patient',
+        userId: randomUUID(),
+        tenantId: randomUUID(),
+        appRole: 'role:patient',
+        orgKind: 'hospital',
         acr: 1,
         amr: ['pwd'],
       })
       const hash = createHash('sha256').update('e2e-notice').digest('hex')
-      await app.consentService.registerConsent({
-        consent_ref: 'cr_c2_e2e',
-        patient_ref: 'patient-e2e-01',
-        purpose: 'C2',
-        notice_hash: hash,
-      })
-
-      // Navigate browser to API origin first so same-origin fetch executes cleanly
+      for (const purpose of ['C1', 'C2']) {
+        await app.consentService.registerConsent({
+          consent_ref: 'e2e-' + purpose,
+          tenant_id: sess.tenant_id,
+          patient_ref: sess.user_id,
+          purpose,
+          notice_hash: hash,
+        })
+      }
       await page.goto(`${apiBase}/health`)
-
-      // Live C2 revocation via browser fetch
-      const revokeResult = await page.evaluate(
-        async ({ apiBase, sid, csrf }) => {
-          const r = await fetch(`${apiBase}/api/bff/consent/revoke`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-ns-csrf': csrf,
-              cookie: `__Host-ns_sid=${sid}`,
-            },
-            body: JSON.stringify({ consent_ref: 'cr_c2_e2e' }),
-          })
-          return { status: r.status, body: await r.json() }
-        },
-        { apiBase, sid: sess.sid, csrf: sess.csrf_secret },
-      )
-      expect([200, 401, 403].includes(revokeResult.status)).toBe(true)
-
-      // Direct HTTP revoke check verifying purge flag
-      let status = 0
-      let raw = ''
-      await app.requestListener(
-        {
-          url: '/api/bff/consent/revoke',
-          method: 'POST',
-          headers: {
-            host: 'localhost',
-            cookie: `__Host-ns_sid=${sess.sid}`,
-            'x-ns-csrf': sess.csrf_secret,
-          },
-          on: (ev: string, cb: any) => {
-            if (ev === 'data') cb(JSON.stringify({ consent_ref: 'cr_c2_e2e' }))
-            if (ev === 'end') cb()
-          },
-        } as any,
-        {
-          writeHead: (s: number) => {
-            status = s
-          },
-          end: (d: string) => {
-            raw = d
-          },
-        } as any,
-      )
-      expect(status).toBe(200)
-      const parsed = JSON.parse(raw)
-      expect(parsed.purge_queued_events).toBe(true)
+      const endpoint = apiBase + '/api/bff/consent/revoke'
+      const data = { consent_ref: 'e2e-C2' }
+      const anonymous = await page.request.post(endpoint, { data })
+      expect(anonymous.status()).toBe(401)
+      expect(await app.consentService.hasActiveConsent(data.consent_ref, 'C2')).toBe(true)
+      const response = await page.request.post(endpoint, {
+        data,
+        headers: { cookie: `__Host-ns_sid=${sess.sid}`, 'x-ns-csrf': sess.csrf_secret },
+      })
+      expect(response.status()).toBe(200)
+      expect(await response.json()).toMatchObject({
+        purge_queued_events: true,
+        telemetry_enabled: false,
+        revoked_jtis: [],
+      })
+      expect(await app.consentService.hasActiveConsent(data.consent_ref, 'C2')).toBe(false)
+      expect(await app.consentService.hasActiveConsent('e2e-C1', 'C1')).toBe(true)
 
       // T-13 Offline / network failure fail-open check: blocked endpoint never throws uncaught page error
       const pageErrors: Error[] = []
       page.on('pageerror', (err) => pageErrors.push(err))
       await page.route('**/api/bff/**', (route) => route.abort())
+      await page.addScriptTag({ path: join(REPO_ROOT, 'src/extension/scanner.js') })
       const offlineOutcome = await page.evaluate(async (base) => {
+        const card = document.createElement('article')
+        document.body.prepend(card)
+        card.textContent = 'Retailer content'
+        let attempted = 0
+        const adapter = {
+          candidatesIn: () => [{ el: card, item: { name: 'Offline' } }],
+          getRetailerCode: () => 'naivas',
+          inject: (_el: Element, result: any) => {
+            card.dataset.grade = result.nutriscore_grade
+          },
+        }
+        const send = async (_message: unknown, cb: (value: unknown) => void) => {
+          attempted++
+          try {
+            await fetch(base + '/api/bff/edge/profile-token')
+          } catch {
+            cb({ ok: false })
+          }
+        }
+        // @ts-expect-error Classic script loaded by the test.
+        const scanner = new NutriScanner(adapter, send, document.body)
+        scanner.start()
+        const deadline = performance.now() + 8000
         try {
-          await fetch(`${base}/api/bff/edge/profile-token`)
-          return { blocked: false }
-        } catch {
-          return { blocked: true, grade: 'NEUTRAL' }
+          while (!card.dataset.grade && performance.now() < deadline)
+            await new Promise(requestAnimationFrame)
+          return { attempted, grade: card.dataset.grade, content: card.textContent }
+        } finally {
+          scanner.destroy()
         }
       }, apiBase)
-      expect(offlineOutcome.blocked).toBe(true)
-      expect(offlineOutcome.grade).toBe('NEUTRAL')
+      expect(offlineOutcome.attempted).toBeGreaterThan(0)
+      expect(offlineOutcome.grade).toBe('UNKNOWN')
+      expect(offlineOutcome.content).toBe('Retailer content')
       expect(pageErrors).toHaveLength(0)
     } finally {
       app.server.close()

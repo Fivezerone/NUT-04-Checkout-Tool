@@ -1,3 +1,4 @@
+import { testDevice } from './support/edge'
 /**
  * src/ui/src/app/__tests__/wave1-security-regressions.test.ts
  *
@@ -5,6 +6,11 @@
  * Covers RB-01, RB-02, RB-03, RB-04, RB-06, RB-12, RB-17, RB-18.
  */
 
+function patientProof(base: string) {
+  const pair = generateKeyPairSync('ed25519')
+  return createDpopProof(pair.privateKey, pair.publicKey.export({ format: 'jwk' }) as JwkPublicKey,
+    'POST', base + '/bff/edge/profile-token')
+}
 import { describe, it, expect } from 'vitest'
 import { createHash, generateKeyPairSync } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -13,6 +19,7 @@ import vm from 'node:vm'
 import type { AddressInfo } from 'node:net'
 import { createApiApp } from '../../../../../services/api/src/server.mjs'
 import { TelemetryStore } from '../../../../../services/api/src/store.mjs'
+import { clinicalFixture } from './support/clinical'
 import { ConsentRegisterService } from '../../../../../services/api/src/consent-register.mjs'
 import { PolicyDecisionPoint } from '../../../../../services/api/src/bff/pdp.mjs'
 import { normalizeVerifiedClaims } from '../../../../../services/api/src/bff/oidc.mjs'
@@ -20,7 +27,7 @@ import { HsmSigner } from '../../../../../services/api/src/crypto/hsm-signer.mjs
 import { computeJwkThumbprint, createDpopProof, type JwkPublicKey } from '../../../../shared/dpop'
 
 async function startTestApp(opts: Record<string, unknown> = {}) {
-  const store = new TelemetryStore()
+  const store = clinicalFixture(new TelemetryStore())
   const signer = new HsmSigner({ kid: 'ks-wave1-01' })
   const app = createApiApp({ store, signer, ...opts })
   await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', () => resolve()))
@@ -43,6 +50,7 @@ async function seedPatientProfile(
   consentRef: string,
   clinicianId = 'clinician-test-01',
 ) {
+  app.store.assignClinician('tenant-test-01', clinicianId, patientId)
   const c1 = await app.sessionManager.createSession({
     userId: clinicianId,
     email: 'clinician1@example.test',
@@ -55,9 +63,18 @@ async function seedPatientProfile(
   await app.consentService.registerConsent({
     consent_ref: consentRef,
     patient_ref: patientId,
+    tenant_id: 'tenant-test-01',
     purpose: 'C1',
     notice_hash: createHash('sha256').update('notice-c1').digest('hex'),
   })
+  const ingest = await fetch(`${baseUrl}/bff/clinical/cia/ingest`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: `__Host-ns_sid=${c1.sid}`, 'x-ns-csrf': c1.csrf_secret },
+    body: JSON.stringify({ mode: 'structured_form', patient_uuid: patientId, c1_consent_ref: consentRef,
+      form: { patient_uuid: patientId, conditions: ['I10'], sbp_mmhg: 146, dbp_mmhg: 92,
+        observed_at: new Date().toISOString() } }),
+  })
+  expect(ingest.status).toBe(200)
   const compileRes = await fetch(`${baseUrl}/bff/clinical/profile/compile`, {
     method: 'POST',
     headers: {
@@ -69,7 +86,7 @@ async function seedPatientProfile(
     body: JSON.stringify({
       patient_uuid: patientId,
       c1_consent_ref: consentRef,
-      canonical: { conditions: [{ code: 'I10', active: true }] },
+      approved_bounds: { sodium_mg_per_100g_max: 400 },
       clinician_constraints: [
         {
           nutrient: 'sodium_mg',
@@ -115,6 +132,7 @@ describe('Wave 1 T-1.1 (RB-01, DD-9): /bff/edge/profile-token authentication & c
       const res = await fetch(`${h.baseUrl}/bff/edge/profile-token`, {
         method: 'POST',
         headers: {
+          DPoP: patientProof(h.baseUrl),
           'Content-Type': 'application/json',
           Cookie: `__Host-ns_sid=${c1.sid}`,
           'x-ns-csrf': c1.csrf_secret,
@@ -150,6 +168,7 @@ describe('Wave 1 T-1.1 (RB-01, DD-9): /bff/edge/profile-token authentication & c
       const res = await fetch(`${h.baseUrl}/bff/edge/profile-token`, {
         method: 'POST',
         headers: {
+          DPoP: patientProof(h.baseUrl),
           'Content-Type': 'application/json',
           Cookie: `__Host-ns_sid=${p1.sid}`,
           'x-ns-csrf': p1.csrf_secret,
@@ -246,6 +265,7 @@ describe('Wave 1 T-1.1 (RB-01, DD-9): /bff/edge/profile-token authentication & c
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          DPoP: patientProof(h.baseUrl),
           Cookie: `__Host-ns_sid=${p1.sid}`,
           'x-ns-csrf': p1.csrf_secret,
           Connection: 'close',
@@ -271,6 +291,7 @@ describe('Wave 1 T-1.2 (RB-02): Session-derived subject binding on /bff/consent/
       await h.app.consentService.registerConsent({
         consent_ref: 'cr_rb02_victim',
         patient_ref: 'patient-test-02',
+        tenant_id: 'tenant-test-01',
         purpose: 'C1',
         notice_hash: createHash('sha256').update('notice-c1').digest('hex'),
       })
@@ -389,32 +410,14 @@ describe('Wave 1 T-1.2 (RB-02): Session-derived subject binding on /bff/consent/
       await h.app.consentService.registerConsent({
         consent_ref: 'cr_rb02_other_c2',
         patient_ref: 'patient-test-02',
+        tenant_id: 'tenant-test-01',
         purpose: 'C2',
         notice_hash: createHash('sha256').update('notice-c2').digest('hex'),
       })
+      const ownEventId = testDevice().event().event_id
       await h.store.ingestBatch([
-        {
-          event_id: 'evt-p1-001',
-          occurred_at: new Date().toISOString(),
-          shopper_ref: 'shp_own_placeholder',
-          retailer: 'naivas',
-          type: 'checkout_impression',
-          consent_ref: consent.consent_ref,
-          client_seq: 1,
-          schema: 'nutriscore.telemetry/1.1',
-          payload: { reason_class: 'sodium_cap' },
-        },
-        {
-          event_id: 'evt-p2-001',
-          occurred_at: new Date().toISOString(),
-          shopper_ref: 'shp_other_placeholder',
-          retailer: 'naivas',
-          type: 'checkout_impression',
-          consent_ref: 'cr_rb02_other_c2',
-          client_seq: 1,
-          schema: 'nutriscore.telemetry/1.1',
-          payload: { reason_class: 'sugar_cap' },
-        },
+        testDevice('shp_own_placeholder', consent.consent_ref).event({ event_id: ownEventId, retailer: 'naivas' }),
+        testDevice('shp_other_placeholder', 'cr_rb02_other_c2').event({ retailer: 'naivas' }),
       ])
 
       const stateRes = await fetch(`${h.baseUrl}/bff/consent/state?lang=en`, {
@@ -430,7 +433,7 @@ describe('Wave 1 T-1.2 (RB-02): Session-derived subject binding on /bff/consent/
       })
       expect(telRes.status).toBe(200)
       const telDto = await telRes.json()
-      expect(telDto.items.map((i: any) => i.event_id)).toEqual(['evt-p1-001'])
+      expect(telDto.items.map((i: any) => i.event_id)).toEqual([ownEventId])
     } finally {
       await h.close()
     }
@@ -461,7 +464,7 @@ describe('Wave 1 T-1.3 (RB-03, RB-17, DD-11): C1-C4 taxonomy, I5 revocation & ex
       // Issue active C1 DPT
       const tokRes = await fetch(`${h.baseUrl}/bff/edge/profile-token`, {
         method: 'POST',
-        headers: p1Headers,
+        headers: { ...p1Headers, DPoP: patientProof(h.baseUrl) },
         body: JSON.stringify({
           retailer_id: 'naivas',
           c1_consent_ref: 'cr_i5_c1',
@@ -558,7 +561,7 @@ describe('Wave 1 T-1.3 (RB-03, RB-17, DD-11): C1-C4 taxonomy, I5 revocation & ex
 
       const tokRes = await fetch(`${h.baseUrl}/bff/edge/profile-token`, {
         method: 'POST',
-        headers: p1Headers,
+        headers: { ...p1Headers, DPoP: patientProof(h.baseUrl) },
         body: JSON.stringify({
           retailer_id: 'naivas',
           c1_consent_ref: 'cr_i5_c1_b',
@@ -595,7 +598,7 @@ describe('Wave 1 T-1.3 (RB-03, RB-17, DD-11): C1-C4 taxonomy, I5 revocation & ex
 
       const reissueRes = await fetch(`${h.baseUrl}/bff/edge/profile-token`, {
         method: 'POST',
-        headers: p1Headers,
+        headers: { ...p1Headers, DPoP: patientProof(h.baseUrl) },
         body: JSON.stringify({
           retailer_id: 'naivas',
           c1_consent_ref: 'cr_i5_c1_b',
@@ -715,13 +718,14 @@ describe('Wave 1 T-1.3 (RB-03, RB-17, DD-11): C1-C4 taxonomy, I5 revocation & ex
             },
             remove: async () => {},
           },
-          session: { set: async () => {} },
+          session: { set: async () => {}, remove: async () => {} },
         },
       },
     }
     sandbox.self = sandbox
     sandbox.globalThis = sandbox
 
+    vm.runInNewContext(readFileSync(resolve(__dirname, '../../../../extension/device-lease.js'), 'utf8'), sandbox)
     vm.runInNewContext(bgSrc, sandbox)
     expect(typeof onMessageListener).toBe('function')
 
@@ -750,6 +754,7 @@ describe('Wave 1 T-1.4 (RB-04): Action-aware PDP, licensed profile signing, mand
       await h.app.consentService.registerConsent({
         consent_ref: 'cr_rb04_c1',
         patient_ref: 'patient-test-01',
+        tenant_id: 'tenant-test-01',
         purpose: 'C1',
         notice_hash: createHash('sha256').update('notice-c1').digest('hex'),
       })
@@ -813,7 +818,7 @@ describe('Wave 1 T-1.4 (RB-04): Action-aware PDP, licensed profile signing, mand
       expect(unlicCompile.status).toBe(403)
 
       // Dietitian also cannot decide/approve adaptations (only propose)
-      const c1 = await seedPatientProfile(h.app, h.baseUrl, 'patient-test-01', 'cr_rb04_c1')
+      const c1 = await seedPatientProfile(h.app, h.baseUrl, 'patient-test-01', 'cr_rb04_signed_c1')
       const propRes = await fetch(`${h.baseUrl}/bff/clinical/adaptation/evaluate`, {
         method: 'POST',
         headers: {
@@ -824,10 +829,10 @@ describe('Wave 1 T-1.4 (RB-04): Action-aware PDP, licensed profile signing, mand
         },
         body: JSON.stringify({
           patient_uuid: 'patient-test-01',
-          adherence_4w_median: 0.4,
-          current_constraints: [{ nutrient: 'sodium_mg', max: 1500 }],
+          c1_consent_ref: 'cr_rb04_signed_c1',
         }),
       })
+      expect(propRes.status).toBe(200)
       const propJson = await propRes.json()
       const dietDecide = await fetch(`${h.baseUrl}/bff/clinical/adaptation/decide`, {
         method: 'POST',
@@ -837,7 +842,8 @@ describe('Wave 1 T-1.4 (RB-04): Action-aware PDP, licensed profile signing, mand
           'x-ns-csrf': dietitian.csrf_secret,
           Connection: 'close',
         },
-        body: JSON.stringify({ proposal_id: propJson.proposal_id, approve: true }),
+        body: JSON.stringify({ proposal_id: propJson.proposal_id, patient_uuid: 'patient-test-01',
+          c1_consent_ref: 'cr_rb04_signed_c1', reason: 'Review requested', approve: true }),
       })
       expect(dietDecide.status).toBe(403)
     } finally {
@@ -860,12 +866,14 @@ describe('Wave 1 T-1.4 (RB-04): Action-aware PDP, licensed profile signing, mand
       await h.app.consentService.registerConsent({
         consent_ref: 'cr_rb04_c2_only',
         patient_ref: 'patient-test-01',
+        tenant_id: 'tenant-test-01',
         purpose: 'C2',
         notice_hash: createHash('sha256').update('notice-c2').digest('hex'),
       })
       await h.app.consentService.registerConsent({
         consent_ref: 'cr_rb04_other_p2',
         patient_ref: 'patient-test-02',
+        tenant_id: 'tenant-test-01',
         purpose: 'C1',
         notice_hash: createHash('sha256').update('notice-c1').digest('hex'),
       })
@@ -1003,12 +1011,18 @@ describe('Wave 1 T-1.5 (RB-06, RB-12, RB-18): Fail-closed claims, remove /v1/aut
       const p1List = await p1Targets.json()
       expect(p1List.map((t: any) => t.subject_ref)).toEqual(['patient-test-01'])
 
-      // Clinician sees both patients' targets cleanly
-      const c1Targets = await fetch(`${h.baseUrl}/v1/targets`, {
+      const unscoped = await fetch(`${h.baseUrl}/v1/targets`, {
         headers: { Cookie: `__Host-ns_sid=${c1.sid}`, Connection: 'close' },
       })
-      expect(c1Targets.status).toBe(200)
-      expect((await c1Targets.json()).length).toBe(2)
+      expect(unscoped.status).toBe(403)
+      for (const subject of ['patient-test-01', 'patient-test-02']) {
+        h.store.assignClinician(c1.tenant_id, c1.user_id, subject)
+        const scoped = await fetch(`${h.baseUrl}/v1/targets`, {
+          headers: { Cookie: `__Host-ns_sid=${c1.sid}`, 'x-ns-subject': subject, Connection: 'close' },
+        })
+        expect(scoped.status).toBe(200)
+        expect((await scoped.json()).map((target: any) => target.subject_ref)).toEqual([subject])
+      }
     } finally {
       await h.close()
     }
@@ -1019,6 +1033,7 @@ describe('Wave 1 T-1.5 (RB-06, RB-12, RB-18): Fail-closed claims, remove /v1/aut
       normalizeVerifiedClaims({
         sub: 'usr-unknown-1',
         tenant_id: 'tenant-test-01',
+        org_kind: 'hospital',
         app_role: 'unknown_rogue_role',
       }),
     ).toThrow(/UNKNOWN_ROLE/)
@@ -1027,8 +1042,36 @@ describe('Wave 1 T-1.5 (RB-06, RB-12, RB-18): Fail-closed claims, remove /v1/aut
       normalizeVerifiedClaims({
         sub: 'usr-missing-role',
         tenant_id: 'tenant-test-01',
+        org_kind: 'hospital',
       }),
     ).toThrow(/UNKNOWN_ROLE/)
+
+    expect(() =>
+      normalizeVerifiedClaims({
+        sub: 'usr-missing-orgkind',
+        tenant_id: 'tenant-test-01',
+        app_role: 'role:writing_clinician',
+      }),
+    ).toThrow(/MISSING_ORG_KIND/)
+
+    expect(() =>
+      normalizeVerifiedClaims({
+        sub: 'usr-missing-tenant',
+        org_kind: 'hospital',
+        app_role: 'role:writing_clinician',
+      }),
+    ).toThrow(/MISSING_TENANT_ID/)
+
+    const insurerClaims = normalizeVerifiedClaims({
+      sub: 'usr-insurer-ok',
+      org_kind: 'insurer',
+      org_id: 'insurer-dev-01',
+      app_role: 'role:insurer_enclave_consumer',
+      acr: '2',
+      amr: ['pwd', 'otp'],
+    })
+    expect(insurerClaims.orgKind).toBe('insurer')
+    expect(insurerClaims.tenantId).toBe('')
 
     // Even when strictAuth is false (default dev/test), /v1/auth/session must NOT mint cookies
     const h = await startTestApp({ strictAuth: false })

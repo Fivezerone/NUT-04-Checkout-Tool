@@ -4,7 +4,7 @@
 
 import { sendProblem } from '../bff/errors.mjs'
 import { DEFAULT_POLICY_VER, recordPolicyAudit } from '../bff/audit-pep.mjs'
-import { maskObject } from '../bff/masks.mjs'
+import { normalizePurpose } from '../consent-register.mjs'
 import { SOD_CONFLICT_PAIRS, VALID_HUMAN_ROLE_SET } from '../bff/rbac-generated.mjs'
 
 function normalizeRoleSlug(role) {
@@ -114,6 +114,10 @@ export async function handleCadRoutes({
           failClosedOnAuditErr,
           legacyEvaluator: legacyCheck,
         })
+        if (roles && !roles.includes(actor.app_role) && !roles.includes(normalizedRole)) {
+          sendProblem(res, { status: 403, code: 'FORBIDDEN_ROLE', detail: 'Route role denied' })
+          return null
+        }
         return actor
       } catch (err) {
         if (err?.code === 'AUDIT_UNAVAILABLE' || err?.status === 500) {
@@ -503,7 +507,14 @@ export async function handleCadRoutes({
 
   // --- Clinical Targets ---
   if (path === '/v1/targets' && method === 'GET') {
+    const session = await resolveActorSession(req, res)
+    if (!session) return true
+    const subject =
+      normalizeRoleSlug(session.app_role) === 'role:patient'
+        ? session.user_id
+        : String(req.headers?.['x-ns-subject'] ?? '').trim()
     const actor = await enforceActor({
+      patientRef: subject,
       resource: 'clinical_profile',
       action: 'read',
       roles: [
@@ -515,21 +526,25 @@ export async function handleCadRoutes({
       failClosedOnAuditErr: true,
     })
     if (!actor) return true
-    const allTargets = await store.listTargets(actor.tenant_id)
-    if (normalizeRoleSlug(actor.app_role) === 'role:patient') {
-      sendJson(
-        res,
-        200,
-        allTargets.filter((t) => String(t.subject_ref) === String(actor.user_id)),
-      )
+    if (!subject || actor.tenant_id !== session.tenant_id || actor.user_id !== session.user_id) {
+      sendProblem(res, { status: 403, code: 'TARGET_SCOPE_REQUIRED', detail: 'Select a patient' })
       return true
     }
-    sendJson(res, 200, allTargets)
+    res.setHeader?.('Cache-Control', 'private, no-store')
+    const targets = await store.listTargets(actor.tenant_id, subject)
+    sendJson(
+      res,
+      200,
+      targets.filter((row) => row.subject_ref === subject),
+    )
     return true
   }
 
   if (path === '/v1/targets' && method === 'POST') {
+    const body = await readJsonBody(req)
     const actor = await enforceActor({
+      patientRef: body?.subject_ref,
+      failClosedOnAuditErr: true,
       resource: 'clinical_profile',
       action: 'create',
       roles: ['role:writing_clinician'],
@@ -537,8 +552,15 @@ export async function handleCadRoutes({
       requireLicence: true,
     })
     if (!actor) return true
-    const body = await readJsonBody(req)
-    if (!body.nutrient_code || !body.reason || typeof body.value !== 'number') {
+    if (
+      typeof body?.subject_ref !== 'string' ||
+      !body.subject_ref.trim() ||
+      (body.scope && body.scope !== 'patient') ||
+      !body.nutrient_code ||
+      !body.reason ||
+      !Number.isFinite(body.value) ||
+      body.value < 0
+    ) {
       sendProblem(res, {
         status: 400,
         code: 'INVALID_TARGET',
@@ -576,7 +598,14 @@ export async function handleCadRoutes({
   }
 
   if (path.startsWith('/v1/targets/') && path.endsWith('/cosign') && method === 'POST') {
+    const targetId = path.slice('/v1/targets/'.length, -'/cosign'.length)
+    const session = await resolveActorSession(req, res)
+    if (!session) return true
+    const scope = await store.targetScope(session.tenant_id, targetId)
     const actor = await enforceActor({
+      patientRef: scope?.subject_ref,
+      authorId: scope?.set_by,
+      failClosedOnAuditErr: true,
       resource: 'clinical_profile',
       action: 'approve',
       roles: ['role:writing_clinician'],
@@ -584,8 +613,23 @@ export async function handleCadRoutes({
       requireLicence: true,
     })
     if (!actor) return true
-    const targetId = path.slice('/v1/targets/'.length, -'/cosign'.length)
+    if (
+      !scope?.subject_ref ||
+      actor.tenant_id !== session.tenant_id ||
+      actor.user_id !== session.user_id
+    ) {
+      sendProblem(res, { status: 403, code: 'TARGET_SCOPE_REQUIRED', detail: 'Target unavailable' })
+      return true
+    }
     const result = await store.cosignTarget(actor.tenant_id, targetId, actor.user_id)
+    if (result.error === 'NOT_PENDING') {
+      sendProblem(res, {
+        status: 409,
+        code: 'NOT_PENDING',
+        detail: 'Target no longer awaits co-signature',
+      })
+      return true
+    }
     if (result.error === 'NOT_FOUND') {
       sendProblem(res, { status: 404, code: 'TARGET_NOT_FOUND', detail: 'Target not found' })
       return true
@@ -695,23 +739,46 @@ export async function handleCadRoutes({
       ],
     })
     if (!actor) return true
+    const scoped = async (rows, key) => {
+      if (actor.app_role === 'role:hospital_compliance_admin') return rows
+      const permitted = []
+      for (const row of rows) {
+        const rel = await store.treatmentRelationship(actor.tenant_id, actor.user_id, row[key])
+        if (rel?.active) permitted.push(row)
+      }
+      return permitted
+    }
     sendJson(res, 200, {
-      links: await store.listPatientLinks(actor.tenant_id),
-      consents: await store.listTenantConsents(actor.tenant_id),
+      links: (await scoped(await store.listPatientLinks(actor.tenant_id, actor), 'patientRef')).map(
+        (row) => ({ ...row, code: undefined }),
+      ),
+      consents: await scoped(await store.listTenantConsents(actor.tenant_id, actor), 'patientRef'),
     })
     return true
   }
 
   if (path === '/v1/patient-links/generate' && method === 'POST') {
+    const body = await readJsonBody(req)
     const actor = await enforceActor({
-      resource: 'consent_registry',
+      resource: 'clinical_profile',
+      patientRef: body.patientRef,
+      failClosedOnAuditErr: true,
       action: 'create',
       roles: ['role:writing_clinician'],
       requireMfa: true,
       requireLicence: true,
     })
     if (!actor) return true
-    const body = await readJsonBody(req)
+    if (typeof body.patientRef !== 'string' || !body.patientRef.trim()) {
+      sendProblem(res, { status: 400, code: 'SUBJECT_REQUIRED', detail: 'Select a patient' })
+      return true
+    }
+    const rel = await store.treatmentRelationship?.(actor.tenant_id, actor.user_id, body.patientRef)
+    if (!rel?.active || !rel.can_write) {
+      sendJson(res, 403, { error: 'TREATMENT_RELATIONSHIP_REQUIRED' })
+      return true
+    }
+    res.setHeader?.('Cache-Control', 'private, no-store')
     const item = await store.createPatientLink(actor.tenant_id, {
       patientRef: body.patientRef,
       clinicianId: actor.user_id,
@@ -724,7 +791,7 @@ export async function handleCadRoutes({
       action: 'GENERATE_LINK_CODE',
       mutation_type: 'create',
       resource_type: 'patient_links',
-      resource_id: item.code,
+      resource_id: item.id ?? null,
       reason: 'Generated single-use clinical patient linking code',
       purpose: 'care',
       policy_ver: DEFAULT_POLICY_VER,
@@ -736,21 +803,51 @@ export async function handleCadRoutes({
   }
 
   if (path === '/v1/consents/revoke' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const subject = typeof body?.patientRef === 'string' ? body.patientRef.trim() : ''
+    const purpose = normalizePurpose(body?.purpose)
+    const receipt = typeof body?.consent_ref === 'string' ? body.consent_ref.trim() : ''
+    if (
+      !subject ||
+      !purpose ||
+      (purpose === 'C3' && !receipt) ||
+      (body?.consent_ref != null && !receipt)
+    ) {
+      sendJson(res, 400, { error: 'INVALID_CONSENT_SCOPE' })
+      return true
+    }
     const actor = await enforceActor({
+      patientRef: subject,
+      failClosedOnAuditErr: true,
       resource: 'consent_registry',
       action: 'revoke',
       roles: ['role:writing_clinician', 'role:hospital_compliance_admin', 'role:patient'],
       requireMfa: true,
     })
     if (!actor) return true
-    const body = await readJsonBody(req)
+    if (actor.app_role === 'role:writing_clinician') {
+      const rel = await store.treatmentRelationship?.(actor.tenant_id, actor.user_id, subject)
+      if (!rel?.active || !rel.can_write) {
+        sendJson(res, 403, { error: 'TREATMENT_RELATIONSHIP_REQUIRED' })
+        return true
+      }
+    }
+    if (
+      ['role:patient', 'patient'].includes(actor.app_role) &&
+      subject !== (actor.user_id || actor.sub)
+    ) {
+      sendJson(res, 403, { error: 'SUBJECT_MISMATCH' })
+      return true
+    }
     const revoked = await store.revokeTenantConsent(
       actor.tenant_id,
-      body.patientRef || body.id,
-      body.purpose,
+      subject,
+      purpose,
+      receipt || null,
     )
-    if (body.consent_ref) {
-      await consentService.revokeConsent(body.consent_ref)
+    if (!revoked) {
+      sendJson(res, 404, { error: 'CONSENT_NOT_FOUND' })
+      return true
     }
     await store.appendCadAudit(actor.tenant_id, {
       actor_id: actor.user_id,
@@ -766,7 +863,18 @@ export async function handleCadRoutes({
       policy_rule: 'allow_revoke_consent',
       policy_decision: 'allow',
     })
-    sendJson(res, 200, { success: true, consent: revoked })
+    sendJson(res, 200, {
+      success: true,
+      consent: {
+        id: revoked.consent_ref ?? revoked.id,
+        patientRef: subject,
+        purpose: body.purpose,
+        status: 'revoked',
+        revokedAt: revoked.revoked_at ?? revoked.revokedAt,
+      },
+      purge_queued_events: purpose === 'C2',
+      revoked_jtis: revoked.revoked_jtis ?? [],
+    })
     return true
   }
 
@@ -905,17 +1013,7 @@ export async function handleCadRoutes({
       ],
     })
     if (!actor) return true
-    const raw = await store.getCommercialAggregates(actor.tenant_id)
-    const maskedProgrammes = (raw.programmes || []).map((p) =>
-      maskObject('commercial_aggregates', actor.app_role, {
-        ...p,
-        total_orders: p.cohortCount,
-      }),
-    )
-    sendJson(res, 200, {
-      ...raw,
-      programmes: maskedProgrammes.filter((p) => p && !p.is_suppressed),
-    })
+    sendJson(res, 410, { error: 'APPROVED_RELEASE_REQUIRED' })
     return true
   }
 
@@ -926,7 +1024,7 @@ export async function handleCadRoutes({
       roles: ['role:clinical_staff_dietitian', 'role:writing_clinician'],
     })
     if (!actor) return true
-    sendJson(res, 200, { cohortTrend: await store.getDieticianInsights(actor.tenant_id) })
+    sendJson(res, 410, { error: 'SUBJECT_SCOPED_DIGEST_REQUIRED' })
     return true
   }
 

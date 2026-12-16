@@ -31,10 +31,10 @@
   const BUNDLE_DEFAULTS = Object.freeze({
     'ns.obs.sdk': false,
     'ns.global.neutral': false,
-    'ns.scoring.v5': false,
+    'ns.scoring.v5': true,
     'ns.policy.v2': false,
     'ns.nme.v2': false,
-    'ns.ledger.v2': false,
+    'ns.ledger.v2': true,
     'ns.scanner.v2': false,
     'ns.catalog.verify_v2': false,
     'ns.ui.closed_shadow': true,

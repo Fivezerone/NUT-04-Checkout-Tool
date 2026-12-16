@@ -29,28 +29,28 @@ Push-Location $RepoRoot
 try {
     switch ($Verb) {
         'up' {
-            docker compose --profile dev up --build @ExtraArgs
+            docker compose --profile dev up --build $ExtraArgs
             $ExitCode = $LASTEXITCODE
         }
         'down' {
-            docker compose --profile dev down @ExtraArgs
+            docker compose --profile dev down $ExtraArgs
             $ExitCode = $LASTEXITCODE
         }
         'ci' {
             docker compose --profile ci build ci
             $ExitCode = $LASTEXITCODE
             if ($ExitCode -eq 0) {
-                docker compose --profile ci run --rm ci @ExtraArgs
+                docker compose --profile ci run --rm ci $ExtraArgs
                 $ExitCode = $LASTEXITCODE
             }
         }
         'extension' {
             $destArg = "type=local,dest=./dist/extension"
-            docker buildx build --target extension-artifact --output $destArg @ExtraArgs .
+            docker buildx build --target extension-artifact --output $destArg $ExtraArgs .
             $ExitCode = $LASTEXITCODE
         }
         'e2e' {
-            docker compose --profile e2e run --rm e2e @ExtraArgs
+            docker compose --profile e2e run --rm e2e $ExtraArgs
             $ExitCode = $LASTEXITCODE
         }
         'db-reset' {
@@ -62,17 +62,17 @@ try {
             }
         }
         'logs' {
-            docker compose --profile dev logs -f @ExtraArgs
+            docker compose --profile dev logs -f $ExtraArgs
             $ExitCode = $LASTEXITCODE
         }
         'opa' {
-            docker compose --profile dev run --rm --no-deps toolchain opa @ExtraArgs
+            docker compose --profile dev run --rm --no-deps toolchain opa $ExtraArgs
             $ExitCode = $LASTEXITCODE
         }
         'shell' {
             $svc = if ($ExtraArgs.Count -gt 0) { $ExtraArgs[0] } else { 'toolchain' }
             $rest = if ($ExtraArgs.Count -gt 1) { $ExtraArgs[1..($ExtraArgs.Count-1)] } else { @() }
-            docker compose --profile dev run --rm $svc bash @rest
+            docker compose --profile dev run --rm $svc bash $rest
             $ExitCode = $LASTEXITCODE
         }
         default {

@@ -3,7 +3,7 @@
 // Differential Privacy Laplace Noise (epsilon=1.0), k>=20 / >=10 orders Suppression,
 // and Re-identification / Linkage-Attack Risk Evaluator (<= 0.09, T-09).
 
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 
 export const ENCLAVE_MIN_K = 20
 export const ENCLAVE_MIN_ORDERS = 10
@@ -16,10 +16,12 @@ export const MAX_LINKAGE_RISK = 0.09
 export function sampleLaplace(
   sensitivity,
   epsilon = DEFAULT_DP_EPSILON,
-  unitRandom = Math.random(),
+  unitRandom = (randomBytes(6).readUIntBE(0, 6) + 0.5) / 2 ** 48,
 ) {
-  const b = sensitivity / Math.max(0.01, Number(epsilon))
-  const u = Math.max(1e-9, Math.min(1 - 1e-9, unitRandom)) - 0.5
+  if (!(epsilon > 0) || !Number.isFinite(epsilon) || !(unitRandom > 0 && unitRandom < 1))
+    throw new Error('INVALID_DP_PARAMETERS')
+  const b = sensitivity / epsilon
+  const u = unitRandom - 0.5
   return -b * Math.sign(u) * Math.log(1 - 2 * Math.abs(u))
 }
 
@@ -56,12 +58,20 @@ export function buildEnclaveT4PayerReport({
   payerOrgId,
   periodQuarter,
   cohortRecords = [], // { payer_id, county_band, age_band, quarter, adherence_score, bhi_score, sbp_delta, hba1c_delta, swap_rate, order_count }
-  expertCertRef = 'ED-2026-KE-01',
+  expertCertRef,
   epsilon = DEFAULT_DP_EPSILON,
-  noiseSeed = 0.5,
 } = {}) {
   const uniquePayers = new Set(cohortRecords.map((r) => r.payer_id))
-  const totalOrders = cohortRecords.reduce((s, r) => s + Number(r.order_count || 1), 0)
+  if (
+    !expertCertRef ||
+    uniquePayers.size !== cohortRecords.length ||
+    cohortRecords.some(
+      (r) => !r.payer_id || !Number.isSafeInteger(r.order_count) || r.order_count < 0,
+    )
+  ) {
+    throw new Error('INVALID_COHORT')
+  }
+  const totalOrders = cohortRecords.reduce((s, r) => s + r.order_count, 0)
 
   if (uniquePayers.size < ENCLAVE_MIN_K || totalOrders < ENCLAVE_MIN_ORDERS) {
     throw new Error(
@@ -76,7 +86,18 @@ export function buildEnclaveT4PayerReport({
     )
   }
 
-  const avg = (k) => cohortRecords.reduce((s, r) => s + Number(r[k] ?? 0), 0) / cohortRecords.length
+  const ranges = {
+    adherence_score: [0, 100],
+    bhi_score: [0, 100],
+    sbp_delta: [-10, 10],
+    hba1c_delta: [-1, 1],
+    swap_rate: [0, 1],
+  }
+  const avg = (k) =>
+    cohortRecords.reduce((s, r) => {
+      if (!Number.isFinite(r[k])) throw new Error('MISSING_MEASURE')
+      return s + Math.max(ranges[k][0], Math.min(ranges[k][1], r[k]))
+    }, 0) / cohortRecords.length
   const r2 = (v) => Number(v.toFixed(2))
 
   return {
@@ -94,29 +115,26 @@ export function buildEnclaveT4PayerReport({
           0,
           Math.min(
             100,
-            avg('adherence_score') + sampleLaplace(100 / uniquePayers.size, epsilon, noiseSeed),
+            avg('adherence_score') + sampleLaplace(100 / uniquePayers.size, epsilon / 5),
           ),
         ),
       ),
       noised_bhi_mean: r2(
         Math.max(
           0,
-          Math.min(
-            100,
-            avg('bhi_score') + sampleLaplace(100 / uniquePayers.size, epsilon, noiseSeed),
-          ),
+          Math.min(100, avg('bhi_score') + sampleLaplace(100 / uniquePayers.size, epsilon / 5)),
         ),
       ),
       noised_sbp_delta_mmhg: r2(
-        avg('sbp_delta') + sampleLaplace(20 / uniquePayers.size, epsilon, noiseSeed),
+        avg('sbp_delta') + sampleLaplace(20 / uniquePayers.size, epsilon / 5),
       ),
       noised_hba1c_delta_pct: r2(
-        avg('hba1c_delta') + sampleLaplace(2 / uniquePayers.size, epsilon, noiseSeed),
+        avg('hba1c_delta') + sampleLaplace(2 / uniquePayers.size, epsilon / 5),
       ),
       noised_swap_rate: r2(
         Math.max(
           0,
-          Math.min(1, avg('swap_rate') + sampleLaplace(1 / uniquePayers.size, epsilon, noiseSeed)),
+          Math.min(1, avg('swap_rate') + sampleLaplace(1 / uniquePayers.size, epsilon / 5)),
         ),
       ),
     },
@@ -129,10 +147,22 @@ export function buildEnclaveT5RetailReport({
   window,
   categoryStats = [], // [{ category, shopper_count, order_count, impression_count, swap_acceptance_rate, bhi_mean }]
   epsilon = DEFAULT_DP_EPSILON,
-  noiseSeed = 0.5,
 } = {}) {
   const safeCategories = categoryStats.filter(
-    (c) => Number(c.shopper_count) >= ENCLAVE_MIN_K && Number(c.order_count) >= ENCLAVE_MIN_ORDERS,
+    (c) =>
+      Number.isSafeInteger(c.shopper_count) &&
+      c.shopper_count >= ENCLAVE_MIN_K &&
+      Number.isSafeInteger(c.order_count) &&
+      c.order_count >= ENCLAVE_MIN_ORDERS &&
+      Number.isSafeInteger(c.impression_count) &&
+      c.impression_count >= 0 &&
+      c.impression_count <= 5 * c.shopper_count &&
+      Number.isFinite(c.swap_acceptance_rate) &&
+      c.swap_acceptance_rate >= 0 &&
+      c.swap_acceptance_rate <= 1 &&
+      Number.isFinite(c.bhi_mean) &&
+      c.bhi_mean >= 0 &&
+      c.bhi_mean <= 100,
   )
   if (!safeCategories.length) {
     throw new Error(
@@ -154,7 +184,9 @@ export function buildEnclaveT5RetailReport({
       category: c.category,
       impression_count: Math.max(
         0,
-        Math.round(Number(c.impression_count) + sampleLaplace(5, epsilon, noiseSeed)),
+        Math.round(
+          Number(c.impression_count) + sampleLaplace(5, epsilon / (3 * safeCategories.length)),
+        ),
       ),
       swap_acceptance_rate: Number(
         Math.max(
@@ -162,7 +194,7 @@ export function buildEnclaveT5RetailReport({
           Math.min(
             1,
             Number(c.swap_acceptance_rate) +
-              sampleLaplace(1 / Number(c.shopper_count), epsilon, noiseSeed),
+              sampleLaplace(1 / Number(c.shopper_count), epsilon / (3 * safeCategories.length)),
           ),
         ).toFixed(3),
       ),
@@ -171,7 +203,8 @@ export function buildEnclaveT5RetailReport({
           0,
           Math.min(
             100,
-            Number(c.bhi_mean) + sampleLaplace(100 / Number(c.shopper_count), epsilon, noiseSeed),
+            Number(c.bhi_mean) +
+              sampleLaplace(100 / Number(c.shopper_count), epsilon / (3 * safeCategories.length)),
           ),
         ).toFixed(2),
       ),

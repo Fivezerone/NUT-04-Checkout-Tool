@@ -1,11 +1,16 @@
 import { useState } from 'preact/hooks'
 import { Activity, CheckCircle2, ClipboardCheck, Download, FileHeart, ShieldAlert, XCircle } from 'lucide-react'
 import { MetricCard, PageHeader, StatusBadge } from '../components/Primitives'
+import { defaultBffClient } from '../api/bff-client'
+import { cadApi } from '../api/cad-api'
+import { useCadAuth } from '../context/AuthContext'
+import type { NutrientTarget } from '../types'
 
 interface DigestPayload {
   schema: string
   digest_id: string
   patient_uuid: string
+  window: { current: boolean; watermark: string | null }
   profile_version: number
   adherence: {
     status: string
@@ -51,6 +56,9 @@ interface AdaptationRecord {
 
 export default function HospitalDigestAdaptationView() {
   const [patientUuid, setPatientUuid] = useState('')
+  const [receipt, setReceipt] = useState('')
+  const [duration, setDuration] = useState('')
+  const [channel, setChannel] = useState('')
   const [hba1cNgsp, setHba1cNgsp] = useState('')
   const [sbpMmHg, setSbpMmHg] = useState('')
   const [dbpMmHg, setDbpMmHg] = useState('')
@@ -60,6 +68,51 @@ export default function HospitalDigestAdaptationView() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const canSign = useCadAuth().claims.role === 'role:writing_clinician'
+  const [targets, setTargets] = useState<NutrientTarget[]>([])
+  const [weights, setWeights] = useState<Record<string, string>>({})
+  const [metric, setMetric] = useState('sbp_mmhg')
+  const [effective, setEffective] = useState('')
+  const selected = targets.filter((t) => Boolean(weights[t.target_id]))
+
+  async function review(action: 'targets' | 'compile' | 'evaluate') {
+    if (!canSign || !patientUuid.trim() || !receipt.trim() || busy) return
+    setBusy(true)
+    setErrorMsg(null)
+    setStatusMsg(null)
+    try {
+      if (action === 'targets') {
+        setTargets([])
+        setWeights({})
+        const active = (await cadApi.getTargets(patientUuid.trim())).filter((t) => t.status === 'active')
+        setTargets(active)
+        if (!active.length) setStatusMsg('No active targets for this patient.')
+        return
+      }
+      const base = { patient_uuid: patientUuid.trim(), c1_consent_ref: receipt.trim() }
+      if (action === 'compile') {
+        const result = await defaultBffClient.request<{ version: number }>('/bff/clinical/profile/compile', {
+          method: 'POST',
+          body: JSON.stringify({ ...base, selected_targets: selected.map((t) => ({
+            id: t.target_id, weight: t.basis === 'per_day' ? Number(weights[t.target_id]) : undefined,
+          })) }),
+        })
+        setStatusMsg('Signed clinical profile version ' + result.version)
+        setProposals([])
+        setDigest(null)
+        setWeights({})
+      } else {
+        const p = await defaultBffClient.request<AdaptationRecord>('/bff/clinical/adaptation/evaluate', {
+          method: 'POST', body: JSON.stringify({ ...base, biomarker: metric }),
+        })
+        setProposals([p])
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Clinical review unavailable.')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function ingestClinicalForm(e: Event) {
     e.preventDefault()
@@ -73,11 +126,14 @@ export default function HospitalDigestAdaptationView() {
       const res = await fetch('/api/bff/clinical/cia/ingest', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-NS-CSRF': defaultBffClient.getCsrfToken() ?? '' },
         body: JSON.stringify({
+          patient_uuid: patientUuid.trim(),
+          c1_consent_ref: receipt.trim(),
           mode: 'structured_form',
           form: {
             patient_uuid: patientUuid.trim(),
+            effective_dt: new Date(effective).toISOString(),
             hba1c_pct: hba1cNgsp ? Number(hba1cNgsp) : undefined,
             sbp_mmhg: sbpMmHg ? Number(sbpMmHg) : undefined,
             dbp_mmhg: dbpMmHg ? Number(dbpMmHg) : undefined,
@@ -108,8 +164,8 @@ export default function HospitalDigestAdaptationView() {
       const res = await fetch(`/api/bff/clinical/digest${query}`, {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ patient_uuid: patientUuid.trim() }),
+        headers: { 'Content-Type': 'application/json', 'X-NS-CSRF': defaultBffClient.getCsrfToken() ?? '' },
+        body: JSON.stringify({ patient_uuid: patientUuid.trim(), c1_consent_ref: receipt.trim() }),
       })
       const json = await res.json()
       if (!res.ok) throw new Error(json.detail || json.error || 'Digest load failed')
@@ -142,12 +198,16 @@ export default function HospitalDigestAdaptationView() {
       const res = await fetch('/api/bff/clinical/care-logs', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-NS-CSRF': defaultBffClient.getCsrfToken() ?? '' },
         body: JSON.stringify({
           patient_uuid: patientUuid.trim(),
+          c1_consent_ref: receipt.trim(),
+          channel,
+          duration_minutes: Number(duration),
+          realtime_ts: new Date().toISOString(),
           note_type: 'consultation',
           summary: careNote.trim(),
-          profile_version: digest?.profile_version || 1,
+          profile_version: digest?.profile_version,
         }),
       })
       const json = await res.json()
@@ -168,11 +228,13 @@ export default function HospitalDigestAdaptationView() {
       const res = await fetch('/api/bff/clinical/adaptation/decide', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-NS-CSRF': defaultBffClient.getCsrfToken() ?? '' },
         body: JSON.stringify({
+          patient_uuid: patientUuid.trim(),
+          c1_consent_ref: receipt.trim(),
           proposal_id: proposalId,
           approve,
-          reason: approve ? 'Clinician signed adaptation weights' : 'Retained current clinical baseline',
+          reason: approve ? 'Clinician accepted shadow review' : 'Retained current clinical baseline',
         }),
       })
       const json = await res.json()
@@ -191,7 +253,7 @@ export default function HospitalDigestAdaptationView() {
       <PageHeader
         eyebrow="Clinical Intelligence & Digest"
         title="Hospital Digest, CIA & Dynamic Adaptation"
-        description="Structured FHIR/form normalization (<2s), bounded nutritional adherence digests, consultation notes, and clinician-signed adaptation reviews."
+        description="Review clinical observations, sign patient targets and assess proposed weight changes in shadow mode."
         actions={
           <div className="flex flex-wrap gap-2">
             <button type="button" className="ui-button ui-button-secondary" disabled={busy} onClick={() => loadDigest('fhir')}>
@@ -217,12 +279,16 @@ export default function HospitalDigestAdaptationView() {
 
       <section className="ui-card p-5 space-y-4">
         <h2 className="text-sm font-bold text-strong">1. Clinical Ingestion Adapter (Structured Form -&gt; Canonical Model)</h2>
+        <label>Active care receipt <input disabled={busy} type="password" value={receipt} autoComplete="off"
+          onInput={e => { setReceipt(e.currentTarget.value); setTargets([]); setWeights({}); setDigest(null); setProposals([]) }} /></label>
         <form className="grid grid-cols-1 sm:grid-cols-4 gap-3" onSubmit={ingestClinicalForm}>
           <input
-            aria-label="Patient UUID"
+            required disabled={busy} aria-label="Patient UUID"
             placeholder="Opaque Patient UUID"
             value={patientUuid}
-            onInput={(e) => setPatientUuid((e.target as HTMLInputElement).value)}
+            onInput={(e) => { setPatientUuid(e.currentTarget.value); setDigest(null); setProposals([])
+              setTargets([]); setWeights({}); setEffective(''); setStatusMsg(null); setErrorMsg(null)
+              setReceipt(''); setCareNote(''); setHba1cNgsp(''); setSbpMmHg(''); setDbpMmHg('') }}
             className="rounded-xl border border-border-control bg-surface px-3 py-2 text-sm"
           />
           <input
@@ -250,13 +316,43 @@ export default function HospitalDigestAdaptationView() {
             onInput={(e) => setDbpMmHg((e.target as HTMLInputElement).value)}
             className="rounded-xl border border-border-control bg-surface px-3 py-2 text-sm"
           />
+          <label>Observation time (local)
+            <input required type="datetime-local" value={effective} onInput={e => setEffective(e.currentTarget.value)} />
+          </label>
           <div className="sm:col-span-4 flex justify-end">
-            <button type="submit" disabled={busy} className="ui-button ui-button-primary">
+            <button type="submit" disabled={busy || !receipt.trim() || !(hba1cNgsp || sbpMmHg || dbpMmHg)} className="ui-button ui-button-primary">
               <Activity size={14} aria-hidden="true" /> Normalize &amp; Propose Guidelines
             </button>
           </div>
         </form>
       </section>
+
+      {canSign && <section className="ui-card p-5 space-y-3">
+        <h2 className="text-sm font-bold">Review and sign active targets</h2>
+        <p>Select daily targets by entering positive relative weights. Per 100 g limits are optional and must be prescribed separately.</p>
+        <button type="button" className="ui-button ui-button-secondary"
+          disabled={busy || !patientUuid.trim() || !receipt.trim()} onClick={() => review('targets')}>Load active targets</button>
+        {targets.map((t) => {
+          const daily = t.basis === 'per_day' && ['lte', 'gte'].includes(t.comparator)
+          const density = t.basis === 'per_100g' && t.comparator === 'lte' &&
+            ['SodiumMG', 'SugarsG', 'SaturatedFatG', 'PotassiumMG'].includes(t.nutrient_code)
+          return <label key={t.target_id} className="flex items-center gap-3">
+            {t.nutrient_code} {t.comparator} {t.value} {t.unit} {t.basis}
+            {daily ? <input type="number" min="0" step="any" placeholder="Weight" disabled={busy}
+              value={weights[t.target_id] ?? ''} onInput={e => setWeights({ ...weights, [t.target_id]: e.currentTarget.value })} />
+              : density ? <input type="checkbox" disabled={busy} checked={Boolean(weights[t.target_id])}
+                onChange={e => setWeights({ ...weights, [t.target_id]: e.currentTarget.checked ? 'include' : '' })} />
+              : <span>Requires separate review</span>}
+          </label>
+        })}
+        <button type="button" className="ui-button ui-button-primary" onClick={() => review('compile')}
+          disabled={busy || !selected.some(t => t.basis === 'per_day') ||
+            selected.some(t => t.basis === 'per_day' && !(Number(weights[t.target_id]) > 0))}>
+          Sign selected targets
+        </button>
+      </section>}
+      {digest && <p role="status">Order data through {digest.window.watermark ?? 'an unknown date'}.
+        {!digest.window.current && ' Scoring is paused until a current batch passes the quality checks.'}</p>}
 
       <section className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <MetricCard
@@ -288,9 +384,17 @@ export default function HospitalDigestAdaptationView() {
 
       <section className="ui-card p-5 space-y-3">
         <h2 className="text-sm font-bold text-strong">2. Dynamic Adaptation &amp; Shadow-Mode Governance</h2>
+        {canSign && <div className="flex flex-wrap gap-2">
+          <select aria-label="Clinical measurement" value={metric} onChange={e => setMetric(e.currentTarget.value)}>
+            <option value="sbp_mmhg">Systolic pressure</option><option value="dbp_mmhg">Diastolic pressure</option>
+            <option value="hba1c_pct">HbA1c</option>
+          </select>
+          <button type="button" className="ui-button ui-button-secondary" disabled={busy || !receipt.trim() || !patientUuid.trim()}
+            onClick={() => review('evaluate')}>Evaluate in shadow mode</button>
+        </div>}
         {proposals.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            No pending adaptation proposals loaded. Adaptation weight adjustments operate in 8-week shadow mode and freeze automatically following antihypertensive or hypoglycaemic medication changes.
+            Shadow decisions leave the signed profile unchanged.
           </p>
         ) : (
           <div className="space-y-3">
@@ -300,18 +404,20 @@ export default function HospitalDigestAdaptationView() {
                   <div className="flex items-center gap-2">
                     <span className="font-bold text-strong uppercase">{p.biomarker} · {p.trend_class}</span>
                     <StatusBadge tone={p.frozen_by_med_change ? 'warning' : 'info'}>
-                      {p.frozen_by_med_change ? 'Med-Change Freeze' : p.shadow_mode ? 'Shadow Mode (8w)' : p.status}
+                      {p.status === 'frozen' ? 'Review required' : p.status}
                     </StatusBadge>
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    Matrix Action: {p.matrix_action} · Tier: {p.adherence_tier}
+                    {p.matrix_action} · {p.adherence_tier}
+                    {Object.entries(p.proposed_weights).map(([key, next]) =>
+                      <span key={key} className="block">{key} {p.current_weights[key]} → {next}</span>)}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  <button type="button" className="ui-button ui-button-primary" onClick={() => decideProposal(p.proposal_id, true)}>
-                    <CheckCircle2 size={14} aria-hidden="true" /> Sign &amp; Approve
+                  <button disabled={busy || p.status === 'frozen' || ['approved','rejected'].includes(p.status)} type="button" className="ui-button ui-button-primary" onClick={() => decideProposal(p.proposal_id, true)}>
+                    <CheckCircle2 size={14} aria-hidden="true" /> Accept shadow proposal
                   </button>
-                  <button type="button" className="ui-button ui-button-secondary" onClick={() => decideProposal(p.proposal_id, false)}>
+                  <button disabled={busy || ['approved','rejected'].includes(p.status)} type="button" className="ui-button ui-button-secondary" onClick={() => decideProposal(p.proposal_id, false)}>
                     <XCircle size={14} aria-hidden="true" /> Reject
                   </button>
                 </div>
@@ -324,6 +430,13 @@ export default function HospitalDigestAdaptationView() {
       <section className="ui-card p-5 space-y-3">
         <h2 className="text-sm font-bold text-strong">3. Consultation &amp; Care Log Note</h2>
         <form className="flex flex-col sm:flex-row gap-3" onSubmit={submitCareLog}>
+          <label>Contact <select value={channel} onChange={e => setChannel(e.currentTarget.value)}>
+            <option value="">Select channel</option><option value="in_person">In person</option>
+            <option value="phone">Phone</option><option value="video">Video</option>
+            <option value="async_review">Asynchronous review</option>
+          </select></label>
+          <label>Minutes <input type="number" min="1" max="480" value={duration}
+            onInput={e => setDuration(e.currentTarget.value)} /></label>
           <input
             aria-label="Care Log Summary"
             placeholder="Record brief dietary counselling summary (linked to profile version)"

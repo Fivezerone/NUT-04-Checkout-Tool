@@ -41,8 +41,10 @@ var NutriScoreDB = (() => {
     buildNmeIndexForProduct: () => buildNmeIndexForProduct,
     calculateAnalytics: () => calculateAnalytics,
     canonicalise: () => canonicalise,
+    clearCartItems: () => clearCartItems,
     clearEvaluationCache: () => clearEvaluationCache,
     clearPendingCartSync: () => clearPendingCartSync,
+    compareBasketLine: () => compareBasketLine,
     computeBatchIdempotencyKey: () => computeBatchIdempotencyKey,
     computeCartCoverage: () => computeCartCoverage,
     computeGradeFromProduct: () => computeGradeFromProduct,
@@ -83,6 +85,7 @@ var NutriScoreDB = (() => {
     isTelemetryV2Enabled: () => isTelemetryV2Enabled,
     logCartEvent: () => logCartEvent,
     lowerIndexCache: () => lowerIndexCache,
+    markCartPurchased: () => markCartPurchased,
     memCache: () => memCache,
     normalizeLedgerRow: () => normalizeLedgerRow,
     normalizeProductName: () => normalizeProductName,
@@ -94,6 +97,7 @@ var NutriScoreDB = (() => {
     purgeTelemetryQueue: () => purgeTelemetryQueue,
     putCatalogMeta: () => putCatalogMeta,
     rebuildNmeIndex: () => rebuildNmeIndex,
+    removeCartItem: () => removeCartItem,
     resetConsecutiveAbsentTracker: () => resetConsecutiveAbsentTracker,
     resetTelemetryCounters: () => resetTelemetryCounters,
     resolveBatch: () => resolveBatch,
@@ -513,6 +517,99 @@ var NutriScoreDB = (() => {
     return dbPromise;
   }
 
+  // services/api/src/analytics/recommender.mjs
+  var VERIFIED_STATES = /* @__PURE__ */ new Set(["VERIFIED", "HIGH_CONFIDENCE"]);
+  function recommendSwaps({
+    originItem,
+    candidates = [],
+    hardExclusions = [],
+    clinicalPenaltyFn,
+    budgetMinor,
+    strictBudget = false,
+    inflation28d = 0,
+    limit = 3,
+    now = Date.now()
+  } = {}) {
+    const valid = (p) => p && p.sku_id && p.category && p.retailer && p.currency === "KES" && Number.isSafeInteger(p.price_minor) && p.price_minor > 0 && Number.isFinite(p.pack_amount) && p.pack_amount > 0 && ["g", "ml"].includes(p.pack_unit) && Date.parse(p.price_observed_at) <= now && Date.parse(p.price_expires_at) > now && VERIFIED_STATES.has(p.review_state) && Number.isFinite(p.fsa_points) && Array.isArray(p.allergens) && p.ingredients_verified === true && p.match_verified === true;
+    if (!valid(originItem) || !Number.isSafeInteger(budgetMinor) || budgetMinor <= 0) return [];
+    const penalty = clinicalPenaltyFn ?? ((p) => p.fsa_points);
+    const baseline = penalty(originItem);
+    if (!Number.isFinite(baseline)) return [];
+    const blocked = new Set(hardExclusions.map((s) => s.toLowerCase()));
+    const pressure = strictBudget || inflation28d >= 0.05;
+    const maxRatio = strictBudget ? 1 : 1.1;
+    const seen = /* @__PURE__ */ new Set([originItem.sku_id]);
+    const results = [];
+    for (const item of candidates) {
+      if (!valid(item) || seen.has(item.sku_id) || item.category !== originItem.category || item.retailer !== originItem.retailer || item.pack_unit !== originItem.pack_unit || item.in_stock !== true || item.hard_constraints_passed !== true || item.allergens.some((a) => blocked.has(a.toLowerCase())))
+        continue;
+      const pack = item.price_minor / originItem.price_minor;
+      const unit = pack * originItem.pack_amount / item.pack_amount;
+      if (Math.max(pack, unit) > maxRatio || item.price_minor > budgetMinor) continue;
+      const candidate = penalty(item);
+      if (!Number.isFinite(candidate) || candidate >= baseline) continue;
+      const gain = Math.min(1, (baseline - candidate) / Math.max(1, Math.abs(baseline)));
+      const affordability = 1 - Math.max(0, Math.min(1, (Math.max(pack, unit) - 1.05) / 0.2));
+      const preference = Number.isFinite(item.preference) ? Math.max(0, Math.min(1, item.preference)) : 0;
+      const utility = 0.55 * gain + (pressure ? 0.35 : 0.25) * affordability + (pressure ? 0.05 : 0.15) * preference + 0.05;
+      results.push({
+        sku_id: item.sku_id,
+        title: item.title,
+        review_state: item.review_state,
+        price_minor: item.price_minor,
+        delta_minor: item.price_minor - originItem.price_minor,
+        comparable_delta_minor: Math.round((unit - 1) * originItem.price_minor),
+        clinical_gain_ratio: gain,
+        final_utility: utility,
+        base_utility: utility,
+        sponsored: false
+      });
+      seen.add(item.sku_id);
+    }
+    return results.sort(
+      (a, b) => b.final_utility - a.final_utility || String(a.sku_id).localeCompare(String(b.sku_id))
+    ).slice(0, Math.max(0, Math.min(3, limit)));
+  }
+  function compareBasketLine(row, products, lease, now = Date.now()) {
+    const store = row.retailer?.toLowerCase();
+    if (!store || !row.retailerProductId || !Number.isSafeInteger(row.unitPriceMinor) || !Number.isSafeInteger(lease?.lease_until) || lease.lease_until * 1e3 <= now || lease.aud !== "ext:" + store || !lease.bounds || !Object.keys(lease.bounds).length)
+      return null;
+    const originItem = products.find(
+      (p) => p.retailer === store && p.sku_id === String(row.retailerProductId)
+    );
+    if (!originItem || originItem.price_minor !== row.unitPriceMinor || originItem.title !== row.name)
+      return null;
+    const candidates = products.filter(
+      (p) => p.retailer === store && p.category === originItem.category && ["A", "B"].includes(p.grade) && Array.isArray(p.allergens) && p.allergens.length === 0 && Object.entries(lease.bounds).every(([key, ceiling]) => {
+        const nutrient = key.replace(/_per_100g_max$/, "");
+        const value = p.nutrients?.[nutrient];
+        return Number.isFinite(value) && value >= 0 && Number.isFinite(ceiling) && value <= ceiling;
+      })
+    ).map((p) => ({ ...p, hard_constraints_passed: true }));
+    const [best] = recommendSwaps({
+      originItem,
+      candidates,
+      strictBudget: true,
+      budgetMinor: originItem.price_minor,
+      limit: 1,
+      now
+    });
+    if (!best) return null;
+    const selected = candidates.find((p) => p.sku_id === best.sku_id);
+    return {
+      name: selected.title,
+      grade: selected.grade,
+      priceMinor: best.price_minor,
+      packGrams: selected.pack_amount,
+      savingMinor: -best.delta_minor,
+      until: Math.min(
+        lease.lease_until * 1e3,
+        Date.parse(originItem.price_expires_at),
+        Date.parse(selected.price_expires_at)
+      )
+    };
+  }
+
   // src/ui/src/app/lib/db/settings.ts
   var DEFAULT_SETTINGS = {
     // TODO(D-1): apply default false for unset conditions per blueprint §2.1 & E-06
@@ -702,30 +799,154 @@ var NutriScoreDB = (() => {
     await db.put("dataset_metadata", meta);
   }
 
-  // src/shared/nutrient-completeness.ts
-  function checkNutrientCompleteness(nutrition) {
-    const missing = [];
-    if (nutrition.energyKj == null && nutrition.energyKcal == null) {
-      missing.push("energy");
+  // src/extension/engine/fsa-nps.js
+  (function(root, factory) {
+    const api = Object.freeze(factory());
+    root.NutriFsaNps = api;
+    if (typeof module !== "undefined" && module.exports) module.exports = api;
+  })(typeof globalThis !== "undefined" ? globalThis : void 0, function() {
+    "use strict";
+    const NUTRITION_CATEGORY_TO_FSA2 = Object.freeze({
+      Beverages: "BEVERAGE",
+      "Fats & Oils": "ADDED_FAT",
+      Dairy: "GENERAL_FOOD",
+      "Cereals & Grains": "GENERAL_FOOD",
+      Confectionery: "GENERAL_FOOD",
+      "Meat & Eggs": "GENERAL_FOOD",
+      "Condiments & Spices": "GENERAL_FOOD",
+      Vegetables: "GENERAL_FOOD",
+      Fruit: "GENERAL_FOOD",
+      "Nuts & Seeds": "GENERAL_FOOD",
+      Legumes: "GENERAL_FOOD",
+      "Mixed Dishes": "GENERAL_FOOD",
+      "Fish & Seafood": "GENERAL_FOOD",
+      "Starchy Roots": "GENERAL_FOOD"
+    });
+    function resolveFsaCategory2(categoryCodeOrNutritionCategory) {
+      if (!categoryCodeOrNutritionCategory) return "GENERAL_FOOD";
+      const cat = String(categoryCodeOrNutritionCategory).trim();
+      if (cat === "BEVERAGE" || cat === "ADDED_FAT" || cat === "CHEESE" || cat === "RED_MEAT" || cat === "GENERAL_FOOD") {
+        return cat;
+      }
+      return NUTRITION_CATEGORY_TO_FSA2[cat] || "GENERAL_FOOD";
     }
-    if (nutrition.sugarsG == null) {
-      missing.push("sugars");
+    function generalLetter(score) {
+      if (score <= -1) return "A";
+      if (score <= 2) return "B";
+      if (score <= 10) return "C";
+      if (score <= 18) return "D";
+      return "E";
     }
-    if (nutrition.satFatG == null) {
-      missing.push("saturated_fat");
+    function beverageLetter(score, isWater = false) {
+      if (isWater) return "A";
+      if (score <= 1) return "B";
+      if (score <= 5) return "C";
+      if (score <= 9) return "D";
+      return "E";
     }
-    if (nutrition.sodiumMg == null && nutrition.saltG == null) {
-      missing.push("sodium_or_salt");
+    function fsaNps2023(vec, category = "GENERAL_FOOD", options = {}) {
+      if (!vec) {
+        throw new Error("[fsa-nps] Missing NutrientVector");
+      }
+      const fsaCat = resolveFsaCategory2(category);
+      const limits = { energyKj: 4e3, sugarsG: 100, satFatG: 100, sodiumMg: 4e4 };
+      for (const [field, limit] of Object.entries(limits)) {
+        const value = vec[field];
+        if (!Number.isFinite(value) || value < 0 || value > limit) {
+          return { score: null, grade: "UNKNOWN", assumptions: [], missing: [field] };
+        }
+      }
+      for (const key of ["proteinG", "fibreG", "fatG", "fvlPct"]) {
+        const value = vec[key];
+        if (value != null && (!Number.isFinite(value) || value < 0 || value > 100)) {
+          return { score: null, grade: "UNKNOWN", assumptions: [], missing: [key] };
+        }
+      }
+      if (fsaCat === "ADDED_FAT" && !(vec.fatG > 0 && vec.fatG >= vec.satFatG)) {
+        return { score: null, grade: "UNKNOWN", assumptions: [], missing: ["fatG"] };
+      }
+      let nEnergy = 0;
+      let nSugars = 0;
+      let nSatFat = 0;
+      let nSodium = 0;
+      if (fsaCat === "BEVERAGE") {
+        const eKj = vec.energyKj;
+        nEnergy = eKj <= 0 ? 0 : Math.min(Math.floor(eKj / 30) + 1, 10);
+        const sG = vec.sugarsG;
+        nSugars = sG <= 0 ? 0 : Math.min(Math.floor(sG / 1.5) + 1, 15);
+        nSatFat = Math.min(Math.floor(vec.satFatG / 1), 10);
+        nSodium = Math.min(Math.floor(vec.sodiumMg / 80), 20);
+      } else if (fsaCat === "ADDED_FAT") {
+        nEnergy = Math.min(Math.floor(vec.energyKj / 335), 10);
+        nSugars = Math.min(Math.floor(vec.sugarsG / 3.4), 15);
+        const scoreSatFat = vec.satFatG;
+        const totalFat = vec.fatG;
+        const ratio = totalFat > 0 ? scoreSatFat / totalFat * 100 : 0;
+        nSatFat = Math.min(Math.floor(ratio / 10), 10);
+        nSodium = Math.min(Math.floor(vec.sodiumMg / 80), 20);
+      } else {
+        nEnergy = Math.min(Math.floor(vec.energyKj / 335), 10);
+        nSugars = Math.min(Math.floor(vec.sugarsG / 3.4), 15);
+        nSatFat = Math.min(Math.floor(vec.satFatG / 1), 10);
+        nSodium = Math.min(Math.floor(vec.sodiumMg / 80), 20);
+      }
+      const nPoints = nEnergy + nSugars + nSatFat + nSodium;
+      const assumptions = [];
+      if (vec.fibreG == null) assumptions.push("fibre_zero");
+      if (vec.proteinG == null) assumptions.push("protein_zero");
+      if (vec.fvlPct == null) assumptions.push("fvl_zero");
+      const pFibre = Math.min(Math.floor((vec.fibreG ?? 0) / 0.9), 5);
+      let pProtein = Math.min(Math.floor((vec.proteinG ?? 0) / 2.4), 7);
+      if (fsaCat === "RED_MEAT") {
+        pProtein = Math.min(pProtein, 2);
+      }
+      const fvl = vec.fvlPct ?? 0;
+      const pFVL = fvl > 80 ? 5 : fvl > 60 ? 2 : fvl > 40 ? 1 : 0;
+      let finalScore;
+      if (fsaCat === "CHEESE") {
+        finalScore = nPoints - pFibre - pProtein - pFVL;
+      } else if (nPoints >= 11 && pFVL < 5) {
+        finalScore = nPoints - pFibre - pFVL;
+      } else {
+        finalScore = nPoints - pFibre - pProtein - pFVL;
+      }
+      let grade;
+      if (fsaCat === "BEVERAGE") {
+        grade = beverageLetter(finalScore, !!options.isWater);
+      } else {
+        grade = generalLetter(finalScore);
+      }
+      return {
+        score: finalScore,
+        grade,
+        fsaCategory: fsaCat,
+        points: {
+          nEnergy,
+          nSugars,
+          nSatFat,
+          nSodium,
+          nPoints,
+          pFibre,
+          pProtein,
+          pFVL,
+          finalScore
+        },
+        assumptions
+      };
     }
-    if (missing.length > 0) {
-      return { computability: "LIMITED_NUTRITION_INFO", missingFields: missing };
-    }
-    return { computability: "COMPUTABLE", missingFields: [] };
-  }
+    return {
+      NUTRITION_CATEGORY_TO_FSA: NUTRITION_CATEGORY_TO_FSA2,
+      resolveFsaCategory: resolveFsaCategory2,
+      fsaNps2023,
+      generalLetter,
+      beverageLetter
+    };
+  });
 
   // src/ui/src/app/lib/db/grading.ts
+  var scoringKernel = globalThis.NutriFsaNps;
   var SALT_TO_SODIUM_FACTOR_MG_PER_G = 393.4;
-  var KJ_TO_KCAL_FACTOR = 0.239;
+  var KJ_TO_KCAL_FACTOR = 1 / 4.184;
   var PLAUSIBILITY_BOUNDS = Object.freeze({
     energyKj: { min: 0, max: 4e3 },
     energyKcal: { min: 0, max: 956 },
@@ -745,22 +966,7 @@ var NutriScoreDB = (() => {
     "VERIFIED",
     "HIGH_CONFIDENCE"
   ]);
-  var NUTRITION_CATEGORY_TO_FSA = {
-    "Beverages": "BEVERAGE",
-    "Fats & Oils": "ADDED_FAT",
-    "Dairy": "GENERAL_FOOD",
-    "Cereals & Grains": "GENERAL_FOOD",
-    "Confectionery": "GENERAL_FOOD",
-    "Meat & Eggs": "GENERAL_FOOD",
-    "Condiments & Spices": "GENERAL_FOOD",
-    "Vegetables": "GENERAL_FOOD",
-    "Fruit": "GENERAL_FOOD",
-    "Nuts & Seeds": "GENERAL_FOOD",
-    "Legumes": "GENERAL_FOOD",
-    "Mixed Dishes": "GENERAL_FOOD",
-    "Fish & Seafood": "GENERAL_FOOD",
-    "Starchy Roots": "GENERAL_FOOD"
-  };
+  var NUTRITION_CATEGORY_TO_FSA = scoringKernel.NUTRITION_CATEGORY_TO_FSA;
   function resolveDisplayCategory(record) {
     if (!record || !record.Classification) return "Uncategorized";
     const { NutritionCategory, CanonicalFoodClass, FSACategoryCode } = record.Classification;
@@ -808,38 +1014,6 @@ var NutriScoreDB = (() => {
     }
     evaluationLruCache.set(key, val);
   }
-  var CATEGORY_ADJUSTMENTS = {
-    BEVERAGE: (n, ctx, p) => {
-      const isWater = p?.Classification?.NutritionCategory === "Water" || p?.Classification?.FSACategoryCode === "WATER" || String(p?.Identity?.ProductName || "").toLowerCase().includes("water") || String(p?.name || "").toLowerCase().includes("water");
-      const energyKj = n.EnergyKJ ?? (n.EnergyKcal != null ? n.EnergyKcal * 4.184 : 0);
-      const sugars = n.SugarsG ?? n.sugars_g ?? 0;
-      return {
-        nEnergy: energyKj <= 0 ? 0 : Math.min(Math.floor(energyKj / 30) + 1, 10),
-        nSugars: sugars <= 0 ? 0 : Math.min(Math.floor(sugars / 1.5) + 1, 15),
-        computeLetter: (score) => {
-          if (isWater) return "A";
-          if (score <= 1) return "B";
-          if (score <= 5) return "C";
-          if (score <= 9) return "D";
-          return "E";
-        }
-      };
-    },
-    ADDED_FAT: (n, ctx) => {
-      const scoreSatFat = n.SaturatedFatG ?? n.satfat_g ?? 0;
-      const totalFat = (n.FatG ?? n.fat_g ?? 0) || scoreSatFat * 1.5;
-      const ratio = totalFat > 0 ? scoreSatFat / totalFat * 100 : 0;
-      return { nSatFat: Math.min(Math.floor(ratio / 10), 10) };
-    },
-    RED_MEAT: (_n, ctx) => ({ pProtein: Math.min(ctx.pProtein, 2) })
-  };
-  var GENERAL_LETTER = (score) => {
-    if (score <= -1) return "A";
-    if (score <= 2) return "B";
-    if (score <= 10) return "C";
-    if (score <= 18) return "D";
-    return "E";
-  };
   function parseNumber(val) {
     if (val === null || val === void 0 || val === "") return null;
     if (typeof val === "object" && val !== null) {
@@ -848,12 +1022,8 @@ var NutriScoreDB = (() => {
       if ("ValueKcal" in val) return parseNumber(val.ValueKcal);
       if ("value" in val) return parseNumber(val.value);
     }
-    if (typeof val === "string") {
-      const trimmed = val.trim().toLowerCase();
-      if (trimmed === "trace" || trimmed === "tr") return 0;
-      const ltMatch = trimmed.match(/^<\s*([0-9]+(?:\.[0-9]+)?)\s*(?:g|mg|kj|kcal)?$/);
-      if (ltMatch) return Number(ltMatch[1]) * 0.5;
-    }
+    if (typeof val !== "number" && typeof val !== "string") return null;
+    if (typeof val === "string" && !/^\d+(?:\.\d+)?$/.test(val.trim())) return null;
     const n = Number(val);
     if (isNaN(n) || !isFinite(n) || n < 0) return null;
     return n;
@@ -881,7 +1051,9 @@ var NutriScoreDB = (() => {
         servingG: null
       };
     }
-    const n = record.Nutrition || record.per_100g || record.NutritionInformation || {};
+    const raw = record.Nutrition || record.per_100g || record.NutritionInformation || {};
+    const basis = raw.Basis ?? raw.basis ?? (record.per_100g === raw ? "per_100g" : null);
+    const n = ["per_100", "per_100g", "per_100ml"].includes(basis) ? raw : {};
     const pkg = record.Packaging || {};
     const identity = record.Identity || {};
     const safety = record.Safety || {};
@@ -975,8 +1147,13 @@ var NutriScoreDB = (() => {
     checkField("proteinG", vec.proteinG, "g", PLAUSIBILITY_BOUNDS.proteinG);
     checkField("fibreG", vec.fibreG, "g", PLAUSIBILITY_BOUNDS.fibreG);
     const componentInvalid = vec.sugarsG !== null && vec.carbsG !== null && vec.sugarsG > vec.carbsG + 0.01 || vec.satFatG !== null && vec.fatG !== null && vec.satFatG > vec.fatG + 0.01 || (vec.fatG || 0) + (vec.carbsG || 0) + (vec.proteinG || 0) + (vec.fibreG || 0) > 102;
-    const g1 = plausibleFields.length > 0 && !componentInvalid;
-    const g2 = missing.length === 0;
+    const invalid = Object.entries(PLAUSIBILITY_BOUNDS).some(([key, bounds]) => {
+      const value = vec[key];
+      return typeof value === "number" && (!Number.isFinite(value) || value < bounds.min || value > bounds.max);
+    });
+    const g1 = plausibleFields.length > 0 && !componentInvalid && !invalid && !vec.sodiumSaltInconsistent;
+    const g2 = g1 && missing.length === 0;
+    if (!g1) missing.push("invalid_or_inconsistent");
     return { g1, g2, missing, plausibleFields };
   }
   var NONE_POLICY_DECISION = Object.freeze({
@@ -1077,8 +1254,8 @@ var NutriScoreDB = (() => {
       const catVersion = options.catalogueVersion || "catalog-v1";
       const profileVer = policy ? policy.profileVer ?? 1 : null;
       const productId = record?.Identity?.ProductID || record?.productId || record?.GroceryProductID || null;
-      if (productId && !options.bypassCache) {
-        const cacheKey = `${productId}:${catVersion}:v5:${profileVer ?? "none"}`;
+      const cacheKey = productId && !policy && !options.bypassCache ? JSON.stringify([catVersion, "v5.1", record]) : null;
+      if (cacheKey) {
         const cached = getFromCache(cacheKey);
         if (cached) return cached;
       }
@@ -1125,28 +1302,24 @@ var NutriScoreDB = (() => {
           decision: { ...NONE_POLICY_DECISION, triggers: [] },
           versions
         };
-        if (productId && !options.bypassCache) {
-          putInCache(`${productId}:${catVersion}:v5:${profileVer ?? "none"}`, evalResult2);
-        }
+        if (cacheKey) putInCache(cacheKey, evalResult2);
         return evalResult2;
       }
       const gradeRes = computeGradeFromProduct(record, { scoringVersion: "v5" });
-      const status = tier === "estimated" ? "COMPUTED_PROVISIONAL" : "COMPUTED_CONFIRMED";
-      const decision = policy ? evaluatePolicy(vec, gate, tier, policy) : { ...NONE_POLICY_DECISION, triggers: [] };
+      const status = gradeRes.grade === "UNKNOWN" ? "INSUFFICIENT_DATA" : tier === "estimated" ? "COMPUTED_PROVISIONAL" : "COMPUTED_CONFIRMED";
+      const decision = policy && gradeRes.grade !== "UNKNOWN" ? evaluatePolicy(vec, gate, tier, policy) : { ...NONE_POLICY_DECISION, triggers: [] };
       const evalResult = {
         status,
         grade: gradeRes.grade === "UNKNOWN" ? null : gradeRes.grade,
         score: gradeRes.score ?? null,
         facts: gate.plausibleFields,
-        missing: [],
+        missing: gradeRes.missing ?? [],
         assumptions: gradeRes.assumptions || [],
         tier,
         decision,
         versions
       };
-      if (productId && !options.bypassCache) {
-        putInCache(`${productId}:${catVersion}:v5:${profileVer ?? "none"}`, evalResult);
-      }
+      if (cacheKey) putInCache(cacheKey, evalResult);
       return evalResult;
     } catch (err) {
       try {
@@ -1177,99 +1350,37 @@ var NutriScoreDB = (() => {
       };
     }
   }
-  function computeGradeFromProduct(p, options = {}) {
-    const plausibleFields = [];
-    if (!p || !p.Nutrition && !p.per_100g && !p.NutritionInformation) {
-      return { grade: "UNKNOWN", status: "not_attempted", plausibleFields };
+  function computeGradeFromProduct(p, _options = {}) {
+    const vec = canonicalise(p);
+    const gate = gateNutrients(p, vec);
+    const plausibleFields = gate.plausibleFields.map(({ key, value, unit }) => ({ field: key, value, unit }));
+    const review = p?.Validation?.ReviewState ?? p?.review_state;
+    const specificity = p?.NutritionProvenance?.ValueSpecificity;
+    if (p?.display_only || p?.category_fallback || specificity && !["product_specific", "pack_variant_specific"].includes(specificity) || p?.Validation?.DataQualityFlags?.some?.((flag) => /fallback|borrowed|rejected/i.test(flag))) {
+      return { grade: "UNKNOWN", status: "insufficient_data", plausibleFields, missing: ["product_evidence"] };
     }
-    const n = p.Nutrition || p.per_100g || p.NutritionInformation;
-    const fsaCat = p.Classification?.FSACategoryCode || NUTRITION_CATEGORY_TO_FSA[p.Classification?.NutritionCategory] || "GENERAL_FOOD";
-    const energy = n.EnergyKJ ?? (n.EnergyKcal != null ? n.EnergyKcal * 4.184 : null);
-    const sugars = n.SugarsG ?? n.sugars_g ?? null;
-    const satFat = n.SaturatedFatG ?? n.satfat_g ?? null;
-    const sodium = n.SodiumMG ?? n.sodium_mg ?? (n.SaltG != null ? n.SaltG * SALT_TO_SODIUM_FACTOR_MG_PER_G : null) ?? (n.salt_g != null ? n.salt_g * SALT_TO_SODIUM_FACTOR_MG_PER_G : null) ?? n.Sodium?.ValueMG ?? null;
-    const fibre = n.FibreG ?? n.fibre_g ?? null;
-    const protein = n.ProteinG ?? n.protein_g ?? null;
-    const fvlPct = n.FVL?.Percentage ?? n.fvl_pct ?? null;
-    const addField = (field, val, unit, lo, hi) => {
-      if (val != null && val >= lo && val <= hi) plausibleFields.push({ field, value: val, unit });
-    };
-    addField("Energy", energy, "kJ", 0, 4e3);
-    addField("Sugars", sugars, "g", 0, 100);
-    addField("Saturated Fat", satFat, "g", 0, 100);
-    addField("Sodium", sodium, "mg", 0, 4e4);
-    addField("Fibre", fibre, "g", 0, 100);
-    addField("Protein", protein, "g", 0, 100);
-    const useV5 = options.scoringVersion === "v5" || isScoringV5Enabled();
-    if (useV5) {
-      const miss = [];
-      if (energy == null) miss.push("energy");
-      if (sugars == null) miss.push("sugars");
-      if (satFat == null) miss.push("saturated_fat");
-      if (sodium == null) miss.push("sodium_or_salt");
-      if (miss.length > 0) {
-        return { grade: "UNKNOWN", status: "insufficient_data", plausibleFields, missing: miss };
-      }
-      const assumptions = [
-        fibre == null && "fibre_zero",
-        protein == null && "protein_zero",
-        fvlPct == null && "fvl_zero"
-      ].filter(Boolean);
-      const ctx2 = {
-        nEnergy: Math.min(Math.floor(energy / 335), 10),
-        nSugars: Math.min(Math.floor(sugars / 3.4), 15),
-        nSatFat: Math.min(Math.floor(satFat / 1), 10),
-        nSodium: Math.min(Math.floor(sodium / 80), 20),
-        pFibre: fibre == null ? 0 : Math.min(Math.floor(fibre / 0.9), 5),
-        pProtein: protein == null ? 0 : Math.min(Math.floor(protein / 2.4), 7),
-        pFVL: fvlPct == null || fvlPct <= 40 ? 0 : fvlPct > 80 ? 5 : fvlPct > 60 ? 2 : 1,
-        get nPoints() {
-          return this.nEnergy + this.nSugars + this.nSatFat + this.nSodium;
-        },
-        computeFinalScore() {
-          if (fsaCat === "CHEESE") return this.nPoints - this.pFibre - this.pProtein - this.pFVL;
-          if (this.nPoints >= 11 && this.pFVL < 5) return this.nPoints - this.pFibre - this.pFVL;
-          return this.nPoints - this.pFibre - this.pProtein - this.pFVL;
-        },
-        computeLetter: GENERAL_LETTER
+    const category = resolveFsaCategory(p?.Classification ?? {});
+    const isWater = category === "WATER" || p?.Classification?.NutritionCategory === "Water";
+    if (!gate.g2 || !["HIGH_CONFIDENCE", "VERIFIED", "ESTIMATED"].includes(review) || !category || !["GENERAL_FOOD", "CHEESE", "RED_MEAT", "BEVERAGE", "ADDED_FAT", "WATER"].includes(category)) {
+      return {
+        grade: "UNKNOWN",
+        status: p ? "insufficient_data" : "not_attempted",
+        plausibleFields,
+        missing: gate.missing
       };
-      const adjust2 = CATEGORY_ADJUSTMENTS[fsaCat];
-      if (adjust2) {
-        Object.assign(ctx2, adjust2(n, ctx2, p));
-      }
-      const finalScore2 = ctx2.computeFinalScore();
-      const letter2 = ctx2.computeLetter(finalScore2);
-      return { grade: letter2, status: "computed", plausibleFields, missing: [], assumptions, score: finalScore2 };
     }
-    if (energy == null) {
-      return { grade: "UNKNOWN", status: "insufficient_data", plausibleFields };
+    const result = scoringKernel.fsaNps2023(vec, isWater ? "BEVERAGE" : category, { isWater });
+    if (result.score == null || result.grade === "UNKNOWN") {
+      return { grade: "UNKNOWN", status: "insufficient_data", plausibleFields, missing: result.missing };
     }
-    const safePos = (v) => v == null ? 0 : v;
-    const ctx = {
-      nEnergy: Math.min(Math.floor(energy / 335), 10),
-      nSugars: Math.min(Math.floor(safePos(sugars) / 3.4), 15),
-      nSatFat: Math.min(Math.floor(safePos(satFat) / 1), 10),
-      nSodium: Math.min(Math.floor(safePos(sodium) / 80), 20),
-      pFibre: Math.min(Math.floor(safePos(fibre) / 0.9), 5),
-      pProtein: Math.min(Math.floor(safePos(protein) / 2.4), 7),
-      pFVL: safePos(fvlPct) > 80 ? 5 : safePos(fvlPct) > 60 ? 2 : safePos(fvlPct) > 40 ? 1 : 0,
-      get nPoints() {
-        return this.nEnergy + this.nSugars + this.nSatFat + this.nSodium;
-      },
-      computeFinalScore() {
-        if (fsaCat === "CHEESE") return this.nPoints - this.pFibre - this.pProtein - this.pFVL;
-        if (this.nPoints >= 11 && this.pFVL < 5) return this.nPoints - this.pFibre - this.pFVL;
-        return this.nPoints - this.pFibre - this.pProtein - this.pFVL;
-      },
-      computeLetter: GENERAL_LETTER
+    return {
+      grade: result.grade,
+      status: "computed",
+      score: result.score,
+      plausibleFields,
+      assumptions: result.assumptions,
+      missing: []
     };
-    const adjust = CATEGORY_ADJUSTMENTS[fsaCat];
-    if (adjust) {
-      Object.assign(ctx, adjust(n, ctx, p));
-    }
-    const finalScore = ctx.computeFinalScore();
-    const letter = ctx.computeLetter(finalScore);
-    return { grade: letter, status: "computed", plausibleFields };
   }
   function validateReviewState(rawReviewState, dataQualityFlags) {
     if (rawReviewState && !VALID_REVIEW_STATES.has(rawReviewState)) {
@@ -1286,7 +1397,7 @@ var NutriScoreDB = (() => {
     };
   }
   function resolveFsaCategory(classification) {
-    return classification.FSACategoryCode || NUTRITION_CATEGORY_TO_FSA[classification.NutritionCategory] || null;
+    return classification.FSACategoryCode || (classification.NutritionCategory === "Water" ? "WATER" : NUTRITION_CATEGORY_TO_FSA[classification.NutritionCategory]) || null;
   }
   function resolveNovaInfo(classification) {
     return {
@@ -1300,7 +1411,7 @@ var NutriScoreDB = (() => {
     const prov = record.NutritionProvenance || {};
     const classification = record.Classification || {};
     const dataQualityFlags = [...validation.DataQualityFlags || []];
-    const reviewState = validateReviewState(validation.ReviewState ?? "", dataQualityFlags);
+    const reviewState = validateReviewState(validation.ReviewState ?? record.review_state ?? "", dataQualityFlags);
     const { evidenceLevel, valueSpecificity } = resolveProvenance(prov);
     const nutrientAlgorithmVariant = resolveFsaCategory(classification);
     const { novaLevel, novaConfidence } = resolveNovaInfo(classification);
@@ -1320,22 +1431,7 @@ var NutriScoreDB = (() => {
     if (novaLevel == null && !nutrientAlgorithmVariant) return baseEarlyReturn;
     if (reviewState === "REJECTED" || reviewState === "UNVERIFIED") return baseEarlyReturn;
     if (!nutrientAlgorithmVariant || foodCategory === "Uncategorized") return baseEarlyReturn;
-    const n = record.Nutrition || record.per_100g || record.NutritionInformation || {};
-    const useV5 = options.scoringVersion === "v5" || isScoringV5Enabled();
-    let gate2Passed;
-    if (useV5) {
-      const completeness = checkNutrientCompleteness({
-        energyKj: n.EnergyKJ ?? n.energy_kj ?? null,
-        energyKcal: n.EnergyKcal ?? n.energy_kcal ?? null,
-        sugarsG: n.SugarsG ?? n.sugars_g ?? null,
-        satFatG: n.SaturatedFatG ?? n.satfat_g ?? null,
-        sodiumMg: n.SodiumMG ?? n.sodium_mg ?? (n.Sodium?.ValueMG ?? null),
-        saltG: n.SaltG ?? n.salt_g ?? null
-      });
-      gate2Passed = completeness.computability === "COMPUTABLE";
-    } else {
-      gate2Passed = n.EnergyKJ != null || n.EnergyKcal != null || n.energy_kj != null || n.energy_kcal != null;
-    }
+    const gate2Passed = computeGradeFromProduct(record, options).status === "computed";
     const checks = validation.ConsistencyChecks || {};
     const reviewStateToBadgeTier = {
       HIGH_CONFIDENCE: "high_confidence",
@@ -2052,9 +2148,8 @@ var NutriScoreDB = (() => {
   }
 
   // src/ui/src/app/lib/timeframes.ts
-  var RETENTION_MONTHS = 3;
   function retentionCutoff(now = /* @__PURE__ */ new Date()) {
-    return subMonths(startOfDay(now), RETENTION_MONTHS).getTime();
+    return now.getTime() - 90 * 864e5;
   }
   function getTimeframe(key, nowMs = Date.now()) {
     const now = new Date(nowMs);
@@ -2111,15 +2206,401 @@ var NutriScoreDB = (() => {
         const start = retentionCutoff(now);
         return {
           key,
-          label: "Past 3 Months",
+          label: "Past 90 Days",
           start,
           end: nowMs,
           bucket: "week",
           previous: null
-          // Older data does not exist under 3-month retention policy
+          // Older data does not exist under 90-day retention policy
         };
       }
     }
+  }
+
+  // src/shared/telemetry-envelope.ts
+  var CANONICAL_TELEMETRY_EVENTS = /* @__PURE__ */ new Set(["cart_snapshot", "checkout_completed"]);
+  var MAX_BATCH_BYTES = 256 * 1024;
+  var MAX_CLOCK_SKEW_MS = 24 * 60 * 60 * 1e3;
+  function isCartPayload(type, payload) {
+    if (!CANONICAL_TELEMETRY_EVENTS.has(type) || !payload || typeof payload !== "object" || Object.keys(payload).sort().join() !== "action,lines")
+      return false;
+    const { action, lines } = payload;
+    if (typeof action !== "string" || !["snapshot", "removed", "inferred"].includes(action) || type === "checkout_completed" !== (action === "inferred") || !Array.isArray(lines) || lines.length > 250)
+      return false;
+    return lines.every(
+      (line) => line && typeof line === "object" && Object.keys(line).sort().join() === "qty,sku,unit_minor" && typeof line.sku === "string" && /^[a-z0-9_.-]{1,100}$/i.test(line.sku) && Number.isFinite(line.qty) && line.qty > 0 && line.qty <= 1e4 && (line.unit_minor === null || Number.isSafeInteger(line.unit_minor) && line.unit_minor > 0)
+    );
+  }
+
+  // src/ui/src/app/lib/db/telemetry.ts
+  var CROCKFORD_BASE32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+  var lastUlidTimestamp = 0;
+  var lastUlidRandom = new Uint8Array(10);
+  function generateUlid(ts = Date.now()) {
+    const time = Math.max(0, Math.floor(ts));
+    let timeStr = "";
+    for (let i = 9; i >= 0; i--) {
+      const mod = Math.floor(time / Math.pow(32, i)) % 32;
+      timeStr += CROCKFORD_BASE32[mod];
+    }
+    const randomBytes = new Uint8Array(10);
+    if (time === lastUlidTimestamp) {
+      let carry = 1;
+      for (let i = 9; i >= 0; i--) {
+        const sum = (lastUlidRandom[i] || 0) + carry;
+        randomBytes[i] = sum % 256;
+        carry = Math.floor(sum / 256);
+      }
+    } else {
+      if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+        crypto.getRandomValues(randomBytes);
+      } else {
+        for (let i = 0; i < 10; i++) randomBytes[i] = Math.floor(Math.random() * 256);
+      }
+      lastUlidTimestamp = time;
+    }
+    lastUlidRandom = randomBytes;
+    let randomStr = "";
+    for (let i = 0; i < 16; i++) {
+      const bitPos = i * 5;
+      const bytePos = Math.floor(bitPos / 8);
+      const bitOffset = bitPos % 8;
+      let val = (randomBytes[bytePos] || 0) << 8 | (randomBytes[bytePos + 1] || 0);
+      val = val >> 11 - bitOffset & 31;
+      randomStr += CROCKFORD_BASE32[val % 32];
+    }
+    return timeStr + randomStr;
+  }
+  var QUEUE_MAX_EVENTS = 1e3;
+  var QUEUE_MAX_BYTES = 2 * 1024 * 1024;
+  var BATCH_MAX_EVENTS = 100;
+  var BATCH_MAX_BYTES = 256 * 1024;
+  var FLUSH_TIMEOUT_MS = 5e3;
+  var RATE_LIMIT_PER_SEC = 20;
+  var DEAD_LETTER_RETENTION_MS = 7 * 24 * 60 * 60 * 1e3;
+  var telemetryDroppedCount = 0;
+  var telemetryEnqueuedCount = 0;
+  var telemetryAckedCount = 0;
+  function resetTelemetryCounters() {
+    telemetryDroppedCount = 0;
+    telemetryEnqueuedCount = 0;
+    telemetryAckedCount = 0;
+  }
+  function isTelemetryV2Enabled() {
+    if (typeof self !== "undefined" && self.NutriFlags?.isEnabled) {
+      return Boolean(self.NutriFlags.isEnabled("ns.telemetry.v2"));
+    }
+    if (typeof globalThis !== "undefined" && globalThis.__NUTRI_FLAGS__?.["ns.telemetry.v2"] !== void 0) {
+      return Boolean(globalThis.__NUTRI_FLAGS__["ns.telemetry.v2"]);
+    }
+    return false;
+  }
+  function canonicalStringify(val) {
+    if (val === null || typeof val !== "object") return JSON.stringify(val);
+    if (Array.isArray(val)) return `[${val.map(canonicalStringify).join(",")}]`;
+    const keys = Object.keys(val).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(val[k])}`).join(",")}}`;
+  }
+  async function sha256Hex(str) {
+    if (typeof crypto !== "undefined" && crypto.subtle && crypto.subtle.digest) {
+      const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+      return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+    }
+    let h1 = 3735928559;
+    let h2 = 1103515245;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ h1 >>> 16, 2246822507) ^ Math.imul(h2 ^ h2 >>> 13, 3266489909);
+    h2 = Math.imul(h2 ^ h2 >>> 16, 2246822507) ^ Math.imul(h1 ^ h1 >>> 13, 3266489909);
+    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(64, "0");
+  }
+  async function computeBatchIdempotencyKey(eventIds) {
+    const sorted = [...eventIds].sort();
+    return sha256Hex(sorted.join(","));
+  }
+  function getGatewayUrl() {
+    if (typeof globalThis !== "undefined" && typeof globalThis.NUTRI_CONFIG !== "undefined") {
+      const conf = globalThis.NUTRI_CONFIG;
+      if (conf.GATEWAY_URL) return conf.GATEWAY_URL.replace(/\/+$/, "");
+      if (conf.API_URL) return conf.API_URL.replace(/\/+$/, "");
+    }
+    if (typeof self !== "undefined" && typeof self.NUTRI_CONFIG !== "undefined") {
+      const conf = self.NUTRI_CONFIG;
+      if (conf.GATEWAY_URL) return conf.GATEWAY_URL.replace(/\/+$/, "");
+      if (conf.API_URL) return conf.API_URL.replace(/\/+$/, "");
+    }
+    return "/api";
+  }
+  async function purgeTelemetryQueue() {
+    const db = await getDB();
+    if (!db.objectStoreNames.contains("telemetry_queue")) return 0;
+    const tx = db.transaction("telemetry_queue", "readwrite");
+    const store = tx.objectStore("telemetry_queue");
+    await store.clear();
+    await tx.done;
+    return 1;
+  }
+  async function stage(tx, lease, options, clientSeq) {
+    if (!isTelemetryV2Enabled()) return null;
+    if (!lease?.c2 || lease.c2 !== options.consentRef || lease.sub !== options.shopperRef || lease.aud !== "ext:" + options.retailer.toLowerCase() || !Number.isSafeInteger(lease.lease_until) || lease.lease_until * 1e3 <= Date.now() || !isCartPayload(options.type, options.payload) || !/^[a-z0-9-]{1,64}$/i.test(options.cartEpisodeId)) {
+      telemetryDroppedCount++;
+      return null;
+    }
+    const queue = tx.objectStore("telemetry_queue");
+    const now = Date.now();
+    const event = {
+      schema: "nutriscore.telemetry/2.0",
+      event_id: generateUlid(now),
+      jti: lease.jti,
+      public_x: lease.public_x,
+      client_seq: clientSeq,
+      type: options.type,
+      occurred_at: options.occurredAt ?? new Date(now).toISOString(),
+      shopper_ref: lease.sub,
+      retailer: options.retailer,
+      cart_episode_id: options.cartEpisodeId,
+      consent_ref: lease.c2,
+      profile_ver: lease.profile_ver,
+      versions: {
+        scoring: "v5.1",
+        catalogue: options.catalogueVersion ?? "local",
+        ext: typeof chrome !== "undefined" ? chrome.runtime?.getManifest?.().version ?? "unknown" : "unknown"
+      },
+      payload: options.payload,
+      status: "pending",
+      attempts: 0,
+      createdAt: now
+    };
+    const bytes = (v) => new TextEncoder().encode(JSON.stringify(v)).byteLength;
+    const all = await queue.getAll();
+    if (all.length >= QUEUE_MAX_EVENTS || bytes(event) > BATCH_MAX_BYTES - 512 || bytes(all) + bytes(event) > QUEUE_MAX_BYTES) {
+      telemetryDroppedCount++;
+      return null;
+    }
+    await queue.add(event);
+    telemetryEnqueuedCount++;
+    return event.event_id;
+  }
+  async function stageCartObservation(tx, lease, retailer, episode, seq, action, rows) {
+    if (!lease?.c2 || rows.length > 250) return null;
+    return stage(tx, lease, {
+      type: action === "inferred" ? "checkout_completed" : "cart_snapshot",
+      shopperRef: lease.sub,
+      consentRef: lease.c2,
+      retailer,
+      cartEpisodeId: episode,
+      payload: { action, lines: rows.map((row) => ({
+        sku: row.retailerProductId ?? row.productId,
+        qty: row.quantity,
+        unit_minor: row.unitPriceMinor ?? null
+      })) }
+    }, seq);
+  }
+  async function enqueueTelemetryEvent(options) {
+    if (!isTelemetryV2Enabled() || options.consentActive !== true) return null;
+    const lease = await globalThis.NutriDevice?.current(options.retailer);
+    if (!lease?.c2) return null;
+    const seq = await getNextClientSeq();
+    const db = await getDB();
+    const tx = db.transaction("telemetry_queue", "readwrite");
+    const id = await stage(tx, lease, options, seq);
+    await tx.done;
+    return id;
+  }
+  function computeBackoffMs(attempt, retryAfterSec) {
+    if (retryAfterSec && retryAfterSec > 0) {
+      return retryAfterSec * 1e3;
+    }
+    const baseMs = 5e3;
+    const capMs = 15 * 60 * 1e3;
+    const maxDelay = Math.min(capMs, baseMs * Math.pow(2, attempt));
+    return Math.floor(Math.random() * maxDelay);
+  }
+  async function flushTelemetryQueue(customFetch) {
+    const result = {
+      flushed: 0,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      deadLettered: 0
+    };
+    if (!isTelemetryV2Enabled()) return result;
+    const db = await getDB();
+    if (!db.objectStoreNames.contains("telemetry_queue")) return result;
+    const device = globalThis.NutriDevice;
+    if (!device) return result;
+    const lease = await device.current();
+    if (!lease?.c2) return result;
+    const tx = db.transaction("telemetry_queue", "readwrite");
+    const store = tx.objectStore("telemetry_queue");
+    const allEvents = await store.getAll();
+    const pendingBatch = [];
+    let batchBytes = 0;
+    for (const ev of allEvents) {
+      const lifetime = ev.status === "dead" ? DEAD_LETTER_RETENTION_MS : 864e5;
+      if (ev.createdAt < Date.now() - lifetime || ev.schema !== "nutriscore.telemetry/2.0" || !isCartPayload(ev.type, ev.payload)) {
+        await store.delete(ev.event_id);
+        continue;
+      }
+      if (ev.status === "inflight" && (ev.lastAttemptAt ?? 0) + 3e4 < Date.now()) ev.status = "pending";
+      if (ev.status !== "pending" || (ev.retryAt ?? 0) > Date.now() || ev.shopper_ref !== lease.sub || ev.consent_ref !== lease.c2 || ev.profile_ver !== lease.profile_ver || ev.public_x !== lease.public_x || lease.aud !== "ext:" + ev.retailer.toLowerCase()) continue;
+      ev.jti = lease.jti;
+      const evBytes = new TextEncoder().encode(JSON.stringify(ev)).byteLength + 128;
+      if (pendingBatch.length >= RATE_LIMIT_PER_SEC || batchBytes + evBytes > BATCH_MAX_BYTES - 256) {
+        break;
+      }
+      pendingBatch.push(ev);
+      batchBytes += evBytes;
+    }
+    if (pendingBatch.length === 0) {
+      await tx.done;
+      return result;
+    }
+    for (const ev of pendingBatch) {
+      ev.status = "inflight";
+      ev.lastAttemptAt = Date.now();
+      await store.put(ev);
+    }
+    await tx.done;
+    const eventIds = pendingBatch.map((e) => e.event_id);
+    const idempotencyKey = await computeBatchIdempotencyKey(eventIds);
+    const gatewayUrl = getGatewayUrl();
+    const endpoint = `${gatewayUrl}/v1/telemetry/batch`;
+    const fetchFn = customFetch || (typeof fetch !== "undefined" ? fetch : null);
+    if (!fetchFn) {
+      const resetTx = db.transaction("telemetry_queue", "readwrite");
+      const rStore = resetTx.objectStore("telemetry_queue");
+      for (const ev of pendingBatch) {
+        ev.status = "pending";
+        if (await rStore.get(ev.event_id)) await rStore.put(ev);
+      }
+      await resetTx.done;
+      return result;
+    }
+    let response;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
+    try {
+      const events = await Promise.all(pendingBatch.map(async (row) => {
+        const { status, attempts, createdAt, lastAttemptAt, retryAt, deadLetterReason, sig, ...event } = row;
+        return { ...event, sig: await device.sign(canonicalStringify(event)) };
+      }));
+      if (!isTelemetryV2Enabled() || (await device.current())?.jti !== lease.jti) throw new Error("LEASE_CHANGED");
+      response = await fetchFn(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotencyKey
+        },
+        body: JSON.stringify({
+          batch_id: idempotencyKey,
+          events
+        }),
+        signal: controller.signal
+      });
+    } catch (err) {
+      clearTimeout(timeoutId);
+      const errTx = db.transaction("telemetry_queue", "readwrite");
+      const eStore = errTx.objectStore("telemetry_queue");
+      for (const ev of pendingBatch) {
+        ev.attempts += 1;
+        if (ev.attempts >= 8) {
+          ev.status = "dead";
+          ev.deadLetterReason = err.name === "AbortError" ? "timeout_exceeded" : "network_failure_max_retries";
+          result.deadLettered++;
+        } else {
+          ev.status = "pending";
+        }
+        ev.retryAt = Date.now() + computeBackoffMs(ev.attempts);
+        if (await eStore.get(ev.event_id)) await eStore.put(ev);
+      }
+      await errTx.done;
+      result.error = err.message;
+      return result;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+    result.flushed = pendingBatch.length;
+    const body = response.ok ? await response.json().catch(() => null) : null;
+    const writeTx = db.transaction("telemetry_queue", "readwrite");
+    const wStore = writeTx.objectStore("telemetry_queue");
+    if (response.ok) {
+      const resultMap = /* @__PURE__ */ new Map();
+      if (Array.isArray(body?.results)) {
+        for (const item of body.results) {
+          resultMap.set(item.event_id, item);
+        }
+      }
+      for (const ev of pendingBatch) {
+        if (!await wStore.get(ev.event_id)) continue;
+        const itemResult = resultMap.get(ev.event_id);
+        const evStatus = itemResult?.status;
+        if (evStatus === "accepted") {
+          await wStore.delete(ev.event_id);
+          result.accepted++;
+          telemetryAckedCount++;
+        } else if (evStatus === "duplicate") {
+          await wStore.delete(ev.event_id);
+          result.duplicates++;
+        } else if (evStatus === "rejected" && itemResult?.code !== "RATE") {
+          ev.status = "dead";
+          ev.deadLetterReason = itemResult?.code || "schema_rejected";
+          await wStore.put(ev);
+          result.rejected++;
+          result.deadLettered++;
+        } else {
+          ev.attempts++;
+          ev.retryAt = Date.now() + computeBackoffMs(ev.attempts);
+          ev.status = ev.attempts >= 8 ? "dead" : "pending";
+          await wStore.put(ev);
+        }
+      }
+    } else if (response.status === 429 || response.status >= 500) {
+      const retryAfterHeader = response.headers.get("Retry-After");
+      const retryAfterSec = retryAfterHeader ? parseInt(retryAfterHeader, 10) : void 0;
+      for (const ev of pendingBatch) {
+        ev.attempts += 1;
+        if (ev.attempts >= 8) {
+          ev.status = "dead";
+          ev.deadLetterReason = `http_${response.status}_max_attempts`;
+          result.deadLettered++;
+        } else {
+          ev.status = "pending";
+        }
+        ev.retryAt = Date.now() + computeBackoffMs(ev.attempts, retryAfterSec);
+        if (await wStore.get(ev.event_id)) await wStore.put(ev);
+      }
+      result.error = `HTTP ${response.status} (backoff applied, retryAfter=${retryAfterSec ?? "none"})`;
+    } else {
+      for (const ev of pendingBatch) {
+        ev.status = "dead";
+        ev.deadLetterReason = `client_error_${response.status}`;
+        if (await wStore.get(ev.event_id)) await wStore.put(ev);
+        result.deadLettered++;
+      }
+      result.error = `HTTP ${response.status}`;
+    }
+    await writeTx.done;
+    return result;
+  }
+  async function pruneDeadLetters(cutoffMs = Date.now() - DEAD_LETTER_RETENTION_MS) {
+    const db = await getDB();
+    if (!db.objectStoreNames.contains("telemetry_queue")) return 0;
+    const tx = db.transaction("telemetry_queue", "readwrite");
+    const store = tx.objectStore("telemetry_queue");
+    const allEvents = await store.getAll();
+    let deletedCount = 0;
+    for (const ev of allEvents) {
+      if (ev.status === "dead" && ev.createdAt < cutoffMs) {
+        await store.delete(ev.event_id);
+        deletedCount++;
+      }
+    }
+    await tx.done;
+    return deletedCount;
   }
 
   // src/ui/src/app/lib/db/cart.ts
@@ -2147,14 +2628,14 @@ var NutriScoreDB = (() => {
       productId: i.productId.trim(),
       product_name: typeof i.product_name === "string" ? i.product_name : null,
       quantity: q,
-      priceSnapshot: p,
+      priceSnapshot: p === 0 ? null : p,
       retailer: typeof i.retailer === "string" ? i.retailer : null
     };
   }
   function normalizeLedgerRow(row) {
     if (!row) return row;
     const gradeSnapshot = row.gradeSnapshot === "UNKNOWN" ? null : row.gradeSnapshot ?? null;
-    const scoringStatus = row.scoringStatus || (gradeSnapshot ? "scored" : "unscored");
+    const scoringStatus = row.scoringStatus === "unmatched" ? "unmatched" : gradeSnapshot && ["scored", "computed", void 0].includes(row.scoringStatus) ? "scored" : "unscored";
     const unitPriceMinor = row.unitPriceMinor ?? (row.priceSnapshot != null ? Math.round(row.priceSnapshot * 100) : null);
     const priceSnapshot = row.priceSnapshot ?? (unitPriceMinor != null ? unitPriceMinor / 100 : null);
     const firstSeenAt = row.firstSeenAt || row.addedAt || Date.now();
@@ -2227,19 +2708,25 @@ var NutriScoreDB = (() => {
   function resetConsecutiveAbsentTracker() {
     _consecutiveAbsentMap.clear();
   }
-  async function applyCartSnapshot(retailer, snapshot) {
+  async function applyCartSnapshot(retailer, snapshot, partial = false) {
     const db = await getDB();
-    const ret = (retailer || "NAIVAS").toUpperCase();
+    const ret = retailer?.trim().toUpperCase();
+    if (!ret) throw new Error("INVALID_RETAILER");
     const now = Date.now();
     const clientSeq = await getNextClientSeq();
-    const episodeId = getOrCreateCartEpisodeId(ret);
-    const validatedItems = (snapshot || []).map(validateCartItem);
+    if (!Array.isArray(snapshot)) throw new Error("INVALID_SNAPSHOT");
+    const validatedItems = Array.from(new Map(snapshot.map(validateCartItem).map((i) => [i.productId, i])).values());
+    const matches = await Promise.all(validatedItems.map((i) => resolveProductMatch(ret, i.productId, null, i.product_name).catch(() => null)));
+    const lease = await globalThis.NutriDevice?.current(ret);
     const snapshotProductIds = new Set(validatedItems.map((i) => i.productId));
     let added = 0;
     let updated = 0;
     let removed = 0;
-    const tx = db.transaction("shopping_ledger", "readwrite");
-    const store = tx.store;
+    const tx = db.transaction(["shopping_ledger", "telemetry_queue", "user_settings"], "readwrite");
+    const store = tx.objectStore("shopping_ledger");
+    const settings = tx.objectStore("user_settings");
+    const episodeId = await settings.get("episode:" + ret) || crypto.randomUUID();
+    await settings.put(episodeId, "episode:" + ret);
     const allActive = await store.index("by-status").getAll("in_cart");
     const activeInCart = allActive.filter((r) => (r.retailer || "").toUpperCase() === ret);
     const activeMap = /* @__PURE__ */ new Map();
@@ -2247,14 +2734,12 @@ var NutriScoreDB = (() => {
       const key = row.retailerProductId || row.productId;
       activeMap.set(key, row);
     }
-    for (const item of validatedItems) {
+    for (const [index, item] of validatedItems.entries()) {
       const existing = activeMap.get(item.productId);
       if (existing) {
         existing.quantity = item.quantity;
-        if (item.priceSnapshot != null) {
-          existing.priceSnapshot = item.priceSnapshot;
-          existing.unitPriceMinor = Math.round(item.priceSnapshot * 100);
-        }
+        existing.priceSnapshot = item.priceSnapshot;
+        existing.unitPriceMinor = item.priceSnapshot == null ? null : Math.round(item.priceSnapshot * 100);
         existing.updatedAt = now;
         existing.clientSeq = clientSeq;
         existing.cartEpisodeId = episodeId;
@@ -2269,8 +2754,8 @@ var NutriScoreDB = (() => {
         let category = "General";
         let nutrition = null;
         try {
-          const matchResult = await resolveProductMatch(ret, item.productId, null, item.product_name || null);
-          if (matchResult.matched && matchResult.product) {
+          const matchResult = matches[index];
+          if (matchResult?.matched && matchResult.product && ["product_id", "url", "M1", "M2"].includes(matchResult.matchMethod)) {
             const p = matchResult.product;
             productId = String(p.Identity?.ProductID || p.productId || item.productId);
             name = p.Identity?.ProductName || p.GroceryProductName || p.name || item.product_name || name;
@@ -2325,13 +2810,14 @@ var NutriScoreDB = (() => {
           addedAt: now,
           nutritionSnapshot: nutrition
         };
-        await store.put(newRow);
+        const product = matches[index]?.product;
+        await store.put({ ...newRow, verifiedSolid: scoringStatus === "scored" && ["VERIFIED", "HIGH_CONFIDENCE"].includes(product?.Validation?.ReviewState) && ["g", "kg"].includes(product?.Packaging?.PackSizeUnit?.toLowerCase()) });
         added++;
         _consecutiveAbsentMap.delete(`${ret}:${item.productId}`);
       }
     }
     for (const [prodId, existing] of activeMap.entries()) {
-      if (!snapshotProductIds.has(prodId)) {
+      if (!partial && !snapshotProductIds.has(prodId)) {
         const absentKey = `${ret}:${prodId}`;
         const count = (_consecutiveAbsentMap.get(absentKey) || 0) + 1;
         if (count >= 2) {
@@ -2346,6 +2832,16 @@ var NutriScoreDB = (() => {
         }
       }
     }
+    const active = await store.index("by-status").getAll("in_cart");
+    await stageCartObservation(
+      tx,
+      lease,
+      ret,
+      episodeId,
+      clientSeq,
+      "snapshot",
+      active.filter((r) => r.retailer?.toUpperCase() === ret)
+    );
     await tx.done;
     return { added, updated, removed };
   }
@@ -2371,10 +2867,12 @@ var NutriScoreDB = (() => {
   async function getAllEntries() {
     const db = await getDB();
     const all = await db.getAllFromIndex("shopping_ledger", "by-addedAt");
-    return all.map(normalizeLedgerRow).reverse();
+    return all.filter((r) => r.addedAt >= retentionCutoff()).map(normalizeLedgerRow).reverse();
   }
   async function getEntriesInRange(start, end) {
     const db = await getDB();
+    start = Math.max(start, retentionCutoff());
+    if (end < start) return [];
     const range = typeof IDBKeyRange !== "undefined" ? IDBKeyRange.bound(start, end) : { lower: start, upper: end, lowerOpen: false, upperOpen: false };
     const rows = await db.getAllFromIndex("shopping_ledger", "by-addedAt", range);
     return rows.map(normalizeLedgerRow).reverse();
@@ -2382,93 +2880,48 @@ var NutriScoreDB = (() => {
   async function getAllLedgerRows() {
     const db = await getDB();
     const all = await db.getAllFromIndex("shopping_ledger", "by-addedAt");
-    return all.map(normalizeLedgerRow).reverse();
-  }
-  function diffCartState(activeInCart, cartItems) {
-    const processedIds = /* @__PURE__ */ new Set();
-    const updates = [];
-    for (const row of activeInCart) {
-      const cartMatch = cartItems.find((c) => c.productId === row.productId);
-      if (!cartMatch) continue;
-      const changed = row.quantity !== cartMatch.quantity || row.priceSnapshot !== cartMatch.priceSnapshot;
-      updates.push({
-        row,
-        newQuantity: cartMatch.quantity,
-        newPrice: cartMatch.priceSnapshot ?? null,
-        changed
-      });
-      processedIds.add(cartMatch.productId);
-    }
-    return { updates, processedIds };
-  }
-  async function applyCartDiff(db, diff) {
-    if (diff.updates.length === 0) return;
-    const tx = db.transaction("shopping_ledger", "readwrite");
-    const store = tx.store;
-    for (const { row, newQuantity, newPrice, changed } of diff.updates) {
-      if (!changed) continue;
-      row.quantity = newQuantity;
-      if (newPrice !== null) row.priceSnapshot = newPrice;
-      await store.put(row);
-    }
-    await tx.done;
+    return all.filter((r) => r.addedAt >= retentionCutoff()).map(normalizeLedgerRow).reverse();
   }
   async function syncCart(retailer, cartItems) {
-    if (isLedgerV2Enabled()) {
-      await applyCartSnapshot(retailer, cartItems);
-      return;
-    }
+    await applyCartSnapshot(retailer, cartItems);
+  }
+  async function transition(retailer, status, productId) {
+    const ret = retailer?.trim().toUpperCase();
+    if (!ret) throw new Error("INVALID_RETAILER");
     const db = await getDB();
-    await dedupeActiveCartItems(db);
-    const allActiveInCart = await db.getAllFromIndex(
-      "shopping_ledger",
-      "by-status",
-      "in_cart"
-    );
-    const activeInCart = allActiveInCart.filter((r) => r.retailer === retailer);
-    const now = Date.now();
-    const validatedItems = cartItems.map(validateCartItem);
-    const diff = diffCartState(activeInCart, validatedItems);
-    await applyCartDiff(db, diff);
-    for (const item of validatedItems) {
-      if (diff.processedIds.has(item.productId)) continue;
-      const matchResult = await resolveProductMatch(
-        retailer,
-        item.productId,
-        null,
-        item.product_name || null
-      );
-      if (!matchResult.matched || !matchResult.product) continue;
-      const p = matchResult.product;
-      const interpretation = interpretProduct(p);
-      if (!interpretation.canDisplayGrade) continue;
-      const name = p.Identity?.ProductName || p.GroceryProductName || p.name || item.product_name || "Unknown Product";
-      const gradeResult = computeGradeFromProduct(p);
-      const gradeSnapshot = gradeResult.grade;
-      const category = resolveDisplayCategory(p);
-      const nutrition = {
-        sodiumMg: p.Nutrition?.SodiumMG ?? null,
-        sugarsG: p.Nutrition?.SugarsG ?? null,
-        satFatG: p.Nutrition?.SaturatedFatG ?? null,
-        potassiumMg: p.Nutrition?.PotassiumMG ?? p.Nutrition?.Potassium?.ValueMG ?? null,
-        energyKcal: p.Nutrition?.EnergyKcal ?? (p.Nutrition?.EnergyKJ ? p.Nutrition?.EnergyKJ / 4.184 : null)
-      };
-      const newRow = {
-        id: crypto.randomUUID(),
-        productId: item.productId,
-        name,
-        retailer,
-        addedAt: now,
-        quantity: item.quantity || 1,
-        priceSnapshot: item.priceSnapshot,
-        gradeSnapshot,
-        scoringStatus: gradeResult.status,
-        category,
-        status: "in_cart",
-        nutritionSnapshot: nutrition
-      };
-      await logCartEvent(newRow);
+    const lease = await globalThis.NutriDevice?.current(ret);
+    const seq = await getNextClientSeq();
+    const tx = db.transaction(["shopping_ledger", "telemetry_queue", "user_settings"], "readwrite");
+    const ledger = tx.objectStore("shopping_ledger");
+    const settings = tx.objectStore("user_settings");
+    const rows = (await ledger.index("by-status").getAll("in_cart")).map(normalizeLedgerRow).filter((r) => r.retailer?.toUpperCase() === ret && (r.addedAt ?? 0) >= retentionCutoff() && (productId === void 0 || r.retailerProductId === productId || r.productId === productId));
+    for (const row of rows) {
+      await ledger.put({
+        ...row,
+        status,
+        clientSeq: seq,
+        updatedAt: Date.now(),
+        purchaseEvidence: status === "purchased" ? "inferred" : null
+      });
+      _consecutiveAbsentMap.delete(ret + ":" + row.retailerProductId);
     }
+    if (rows.length) {
+      const episode = await settings.get("episode:" + ret) || rows[0].cartEpisodeId;
+      await stageCartObservation(tx, lease, ret, episode, seq, status === "purchased" ? "inferred" : "removed", rows);
+      if (!productId) await settings.delete("episode:" + ret);
+    }
+    await tx.done;
+    return rows.length;
+  }
+  function removeCartItem(retailer, productId) {
+    if (!productId?.trim()) throw new Error("INVALID_PRODUCT_ID");
+    return transition(retailer, "removed", productId);
+  }
+  function clearCartItems(retailer) {
+    return transition(retailer, "removed");
+  }
+  function markCartPurchased(retailer) {
+    return transition(retailer, "purchased");
   }
   async function dedupeActiveCartItems(dbInstance) {
     const db = dbInstance || await getDB();
@@ -2513,7 +2966,7 @@ var NutriScoreDB = (() => {
   }
   async function purgeLedgerOlderThan(cutoff) {
     const db = await getDB();
-    const actualCutoff = cutoff ?? retentionCutoff();
+    const actualCutoff = Math.max(cutoff ?? 0, retentionCutoff());
     const range = typeof IDBKeyRange !== "undefined" ? IDBKeyRange.upperBound(actualCutoff, true) : { upper: actualCutoff, upperOpen: true };
     const tx = db.transaction("shopping_ledger", "readwrite");
     const index = tx.store.index("by-addedAt");
@@ -2555,6 +3008,7 @@ var NutriScoreDB = (() => {
   }
   async function getEntriesSince(start) {
     const db = await getDB();
+    start = Math.max(start, retentionCutoff());
     const range = typeof IDBKeyRange !== "undefined" ? IDBKeyRange.lowerBound(start) : { lower: start, lowerOpen: false };
     const all = await db.getAllFromIndex("shopping_ledger", "by-addedAt", range);
     return all.map(normalizeLedgerRow).reverse();
@@ -2564,13 +3018,18 @@ var NutriScoreDB = (() => {
     let scoredSpendMinor = 0;
     let unscoredSpendMinor = 0;
     let unmatchedSpendMinor = 0;
+    let missingPrice = false;
     for (const row of rows) {
       const qty = row.quantity || 1;
       const priceMinor = row.unitPriceMinor ?? (row.priceSnapshot != null ? Math.round(row.priceSnapshot * 100) : 0);
+      if (!Number.isFinite(priceMinor) || priceMinor <= 0) {
+        missingPrice = true;
+        continue;
+      }
       const itemSpend = qty * priceMinor;
       totalSpendMinor += itemSpend;
-      const status = row.scoringStatus;
-      if (status === "scored" || status === void 0 && row.gradeSnapshot && row.gradeSnapshot !== "UNKNOWN") {
+      const status = normalizeLedgerRow(row).scoringStatus;
+      if (status === "scored") {
         scoredSpendMinor += itemSpend;
       } else if (status === "unscored") {
         unscoredSpendMinor += itemSpend;
@@ -2580,9 +3039,10 @@ var NutriScoreDB = (() => {
         unscoredSpendMinor += itemSpend;
       }
     }
-    const coverageC = totalSpendMinor > 0 ? Number((scoredSpendMinor / totalSpendMinor).toFixed(4)) : 0;
+    const coverageC = totalSpendMinor > 0 && !missingPrice ? Number((scoredSpendMinor / totalSpendMinor).toFixed(4)) : 0;
     const unscoredShare = totalSpendMinor > 0 ? Number(((unscoredSpendMinor + unmatchedSpendMinor) / totalSpendMinor).toFixed(4)) : 0;
     return {
+      status: coverageC < 0.7 ? "insufficient_data" : "measured",
       coverageC,
       unscoredShare,
       totalSpendMinor,
@@ -2832,361 +3292,20 @@ var NutriScoreDB = (() => {
       }
     };
   }
-
-  // src/ui/src/app/lib/db/telemetry.ts
-  var CROCKFORD_BASE32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-  var lastUlidTimestamp = 0;
-  var lastUlidRandom = new Uint8Array(10);
-  function generateUlid(ts = Date.now()) {
-    const time = Math.max(0, Math.floor(ts));
-    let timeStr = "";
-    for (let i = 9; i >= 0; i--) {
-      const mod = Math.floor(time / Math.pow(32, i)) % 32;
-      timeStr += CROCKFORD_BASE32[mod];
-    }
-    const randomBytes = new Uint8Array(10);
-    if (time === lastUlidTimestamp) {
-      let carry = 1;
-      for (let i = 9; i >= 0; i--) {
-        const sum = (lastUlidRandom[i] || 0) + carry;
-        randomBytes[i] = sum % 256;
-        carry = Math.floor(sum / 256);
-      }
-    } else {
-      if (typeof crypto !== "undefined" && crypto.getRandomValues) {
-        crypto.getRandomValues(randomBytes);
-      } else {
-        for (let i = 0; i < 10; i++) randomBytes[i] = Math.floor(Math.random() * 256);
-      }
-      lastUlidTimestamp = time;
-    }
-    lastUlidRandom = randomBytes;
-    let randomStr = "";
-    for (let i = 0; i < 16; i++) {
-      const bitPos = i * 5;
-      const bytePos = Math.floor(bitPos / 8);
-      const bitOffset = bitPos % 8;
-      let val = (randomBytes[bytePos] || 0) << 8 | (randomBytes[bytePos + 1] || 0);
-      val = val >> 11 - bitOffset & 31;
-      randomStr += CROCKFORD_BASE32[val % 32];
-    }
-    return timeStr + randomStr;
-  }
-  var QUEUE_MAX_EVENTS = 1e3;
-  var QUEUE_MAX_BYTES = 2 * 1024 * 1024;
-  var BATCH_MAX_EVENTS = 100;
-  var BATCH_MAX_BYTES = 256 * 1024;
-  var FLUSH_TIMEOUT_MS = 5e3;
-  var RATE_LIMIT_PER_SEC = 20;
-  var DEAD_LETTER_RETENTION_MS = 7 * 24 * 60 * 60 * 1e3;
-  var telemetryDroppedCount = 0;
-  var telemetryEnqueuedCount = 0;
-  var telemetryAckedCount = 0;
-  var rateWindowStart = 0;
-  var rateWindowCount = 0;
-  function resetTelemetryCounters() {
-    telemetryDroppedCount = 0;
-    telemetryEnqueuedCount = 0;
-    telemetryAckedCount = 0;
-    rateWindowStart = 0;
-    rateWindowCount = 0;
-  }
-  function isTelemetryV2Enabled() {
-    if (typeof self !== "undefined" && self.NutriFlags?.isEnabled) {
-      return Boolean(self.NutriFlags.isEnabled("ns.telemetry.v2"));
-    }
-    if (typeof globalThis !== "undefined" && globalThis.__NUTRI_FLAGS__?.["ns.telemetry.v2"] !== void 0) {
-      return Boolean(globalThis.__NUTRI_FLAGS__["ns.telemetry.v2"]);
-    }
-    return false;
-  }
-  async function sha256Hex(str) {
-    if (typeof crypto !== "undefined" && crypto.subtle && crypto.subtle.digest) {
-      const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
-      return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
-    }
-    let h1 = 3735928559;
-    let h2 = 1103515245;
-    for (let i = 0; i < str.length; i++) {
-      const ch = str.charCodeAt(i);
-      h1 = Math.imul(h1 ^ ch, 2654435761);
-      h2 = Math.imul(h2 ^ ch, 1597334677);
-    }
-    h1 = Math.imul(h1 ^ h1 >>> 16, 2246822507) ^ Math.imul(h2 ^ h2 >>> 13, 3266489909);
-    h2 = Math.imul(h2 ^ h2 >>> 16, 2246822507) ^ Math.imul(h1 ^ h1 >>> 13, 3266489909);
-    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(64, "0");
-  }
-  async function computeBatchIdempotencyKey(eventIds) {
-    const sorted = [...eventIds].sort();
-    return sha256Hex(sorted.join(","));
-  }
-  function getGatewayUrl() {
-    if (typeof globalThis !== "undefined" && typeof globalThis.NUTRI_CONFIG !== "undefined") {
-      const conf = globalThis.NUTRI_CONFIG;
-      if (conf.GATEWAY_URL) return conf.GATEWAY_URL.replace(/\/+$/, "");
-      if (conf.API_URL) return conf.API_URL.replace(/\/+$/, "");
-    }
-    if (typeof self !== "undefined" && typeof self.NUTRI_CONFIG !== "undefined") {
-      const conf = self.NUTRI_CONFIG;
-      if (conf.GATEWAY_URL) return conf.GATEWAY_URL.replace(/\/+$/, "");
-      if (conf.API_URL) return conf.API_URL.replace(/\/+$/, "");
-    }
-    return "/api";
-  }
-  async function purgeTelemetryQueue() {
-    const db = await getDB();
-    if (!db.objectStoreNames.contains("telemetry_queue")) return 0;
-    const tx = db.transaction("telemetry_queue", "readwrite");
-    const store = tx.objectStore("telemetry_queue");
-    await store.clear();
-    await tx.done;
-    return 1;
-  }
-  async function enqueueTelemetryEvent(options) {
-    if (options.consentActive === false || !options.consentRef || !options.consentRef.trim()) {
-      telemetryDroppedCount++;
-      console.warn("[Telemetry] Event dropped: missing or inactive consent_ref receipt");
-      return null;
-    }
-    if (!options.shopperRef || !options.shopperRef.trim()) {
-      telemetryDroppedCount++;
-      console.warn("[Telemetry] Event dropped: missing shopper_ref alias");
-      return null;
-    }
-    if (typeof chrome !== "undefined" && chrome.storage?.local) {
-      const c2State = await chrome.storage.local.get("telemetry_consent_c2_active").catch(() => null);
-      if (c2State && c2State.telemetry_consent_c2_active === false) {
-        await purgeTelemetryQueue();
-        return null;
-      }
-    }
-    const now = Date.now();
-    if (now - rateWindowStart < 1e3) {
-      rateWindowCount++;
-      if (rateWindowCount > RATE_LIMIT_PER_SEC) {
-        telemetryDroppedCount++;
-        console.warn("[Telemetry] Rate limit exceeded (> 20 events/sec). Dropping event.");
-        return null;
-      }
-    } else {
-      rateWindowStart = now;
-      rateWindowCount = 1;
-    }
-    const db = await getDB();
-    if (!db.objectStoreNames.contains("telemetry_queue")) return null;
-    const tx = db.transaction("telemetry_queue", "readwrite");
-    const store = tx.objectStore("telemetry_queue");
-    const allEvents = await store.getAll();
-    if (allEvents.length >= QUEUE_MAX_EVENTS) {
-      const pendingEvents = allEvents.filter((e) => e.status === "pending").sort((a, b) => a.createdAt - b.createdAt);
-      if (pendingEvents.length > 0) {
-        await store.delete(pendingEvents[0].event_id);
-        telemetryDroppedCount++;
-      }
-    }
-    const eventId = generateUlid(now);
-    const clientSeq = await getNextClientSeq();
-    const sig = typeof globalThis.NutriSecureTokenStore?.signTelemetryPayload === "function" ? await globalThis.NutriSecureTokenStore.signTelemetryPayload(
-      `${eventId}|${clientSeq}|${options.type}|${options.shopperRef}|${options.consentRef}`
-    ).catch(() => void 0) : void 0;
-    const record = {
-      schema: "nutriscore.telemetry/1.1",
-      event_id: eventId,
-      client_seq: clientSeq,
-      type: options.type,
-      occurred_at: options.occurredAt || new Date(now).toISOString(),
-      shopper_ref: options.shopperRef,
-      retailer: options.retailer.toUpperCase(),
-      cart_episode_id: options.cartEpisodeId,
-      consent_ref: options.consentRef,
-      profile_ver: options.profileVer ?? null,
-      versions: {
-        scoring: options.scoringVersion || "v5",
-        catalogue: options.catalogueVersion || "current",
-        ext: options.extVersion || "1.1.0"
-      },
-      payload: options.payload,
-      ...sig ? { sig } : {},
-      status: "pending",
-      attempts: 0,
-      createdAt: now
-    };
-    await store.put(record);
-    await tx.done;
-    telemetryEnqueuedCount++;
-    return eventId;
-  }
-  async function flushTelemetryQueue(customFetch) {
-    const result = {
-      flushed: 0,
-      accepted: 0,
-      duplicates: 0,
-      rejected: 0,
-      deadLettered: 0
-    };
-    const db = await getDB();
-    if (!db.objectStoreNames.contains("telemetry_queue")) return result;
-    const tx = db.transaction("telemetry_queue", "readwrite");
-    const store = tx.objectStore("telemetry_queue");
-    const allEvents = await store.getAll();
-    const pendingBatch = [];
-    let batchBytes = 0;
-    for (const ev of allEvents) {
-      if (ev.status !== "pending") continue;
-      const str = JSON.stringify(ev);
-      const evBytes = str.length;
-      if (pendingBatch.length >= BATCH_MAX_EVENTS || batchBytes + evBytes > BATCH_MAX_BYTES) {
-        break;
-      }
-      pendingBatch.push(ev);
-      batchBytes += evBytes;
-    }
-    if (pendingBatch.length === 0) {
-      await tx.done;
-      return result;
-    }
-    for (const ev of pendingBatch) {
-      ev.status = "inflight";
-      ev.lastAttemptAt = Date.now();
-      await store.put(ev);
-    }
-    await tx.done;
-    const eventIds = pendingBatch.map((e) => e.event_id);
-    const idempotencyKey = await computeBatchIdempotencyKey(eventIds);
-    const gatewayUrl = getGatewayUrl();
-    const endpoint = `${gatewayUrl}/v1/telemetry/batch`;
-    const fetchFn = customFetch || (typeof fetch !== "undefined" ? fetch : null);
-    if (!fetchFn) {
-      const resetTx = db.transaction("telemetry_queue", "readwrite");
-      const rStore = resetTx.objectStore("telemetry_queue");
-      for (const ev of pendingBatch) {
-        ev.status = "pending";
-        await rStore.put(ev);
-      }
-      await resetTx.done;
-      return result;
-    }
-    let response;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
-    try {
-      response = await fetchFn(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Idempotency-Key": idempotencyKey,
-          "X-NS-Shadow": "1"
-          // Contract bridge: shadow ingest
-        },
-        body: JSON.stringify({
-          batch_id: idempotencyKey,
-          events: pendingBatch
-        }),
-        signal: controller.signal
-      });
-    } catch (err) {
-      clearTimeout(timeoutId);
-      const errTx = db.transaction("telemetry_queue", "readwrite");
-      const eStore = errTx.objectStore("telemetry_queue");
-      for (const ev of pendingBatch) {
-        ev.attempts += 1;
-        if (ev.attempts >= 8) {
-          ev.status = "dead";
-          ev.deadLetterReason = err.name === "AbortError" ? "timeout_exceeded" : "network_failure_max_retries";
-          result.deadLettered++;
-        } else {
-          ev.status = "pending";
-        }
-        await eStore.put(ev);
-      }
-      await errTx.done;
-      result.error = err.message;
-      return result;
-    } finally {
-      clearTimeout(timeoutId);
-    }
-    result.flushed = pendingBatch.length;
-    const writeTx = db.transaction("telemetry_queue", "readwrite");
-    const wStore = writeTx.objectStore("telemetry_queue");
-    if (response.ok) {
-      let body;
-      try {
-        body = await response.json();
-      } catch {
-        body = { results: [] };
-      }
-      const resultMap = /* @__PURE__ */ new Map();
-      if (Array.isArray(body?.results)) {
-        for (const item of body.results) {
-          resultMap.set(item.event_id, item);
-        }
-      }
-      for (const ev of pendingBatch) {
-        const itemResult = resultMap.get(ev.event_id);
-        const evStatus = itemResult?.status || "accepted";
-        if (evStatus === "accepted") {
-          await wStore.delete(ev.event_id);
-          result.accepted++;
-          telemetryAckedCount++;
-        } else if (evStatus === "duplicate") {
-          await wStore.delete(ev.event_id);
-          result.duplicates++;
-        } else if (evStatus === "rejected") {
-          ev.status = "dead";
-          ev.deadLetterReason = itemResult?.code || "schema_rejected";
-          await wStore.put(ev);
-          result.rejected++;
-          result.deadLettered++;
-        } else {
-          await wStore.delete(ev.event_id);
-          result.accepted++;
-        }
-      }
-    } else if (response.status === 429 || response.status >= 500) {
-      const retryAfterHeader = response.headers.get("Retry-After");
-      const retryAfterSec = retryAfterHeader ? parseInt(retryAfterHeader, 10) : void 0;
-      for (const ev of pendingBatch) {
-        ev.attempts += 1;
-        if (ev.attempts >= 8) {
-          ev.status = "dead";
-          ev.deadLetterReason = `http_${response.status}_max_attempts`;
-          result.deadLettered++;
-        } else {
-          ev.status = "pending";
-        }
-        await wStore.put(ev);
-      }
-      result.error = `HTTP ${response.status} (backoff applied, retryAfter=${retryAfterSec ?? "none"})`;
-    } else {
-      for (const ev of pendingBatch) {
-        ev.status = "dead";
-        ev.deadLetterReason = `client_error_${response.status}`;
-        await wStore.put(ev);
-        result.deadLettered++;
-      }
-      result.error = `HTTP ${response.status}`;
-    }
-    await writeTx.done;
-    return result;
-  }
-  async function pruneDeadLetters(cutoffMs = Date.now() - DEAD_LETTER_RETENTION_MS) {
-    const db = await getDB();
-    if (!db.objectStoreNames.contains("telemetry_queue")) return 0;
-    const tx = db.transaction("telemetry_queue", "readwrite");
-    const store = tx.objectStore("telemetry_queue");
-    const allEvents = await store.getAll();
-    let deletedCount = 0;
-    for (const ev of allEvents) {
-      if (ev.status === "dead" && ev.createdAt < cutoffMs) {
-        await store.delete(ev.event_id);
-        deletedCount++;
-      }
-    }
-    await tx.done;
-    return deletedCount;
-  }
   return __toCommonJS(db_exports);
 })();
+/**
+ * @license SPDX-License-Identifier: Apache-2.0
+ * src/extension/engine/fsa-nps.js — Pure FSA-NPS 2023 Grade Computation Kernel.
+ * Reference: Blueprint §2.1 (E-01..E-05, Invariant T20)
+ *
+ * Responsibilities:
+ *   - Pure FSA-NPS algorithm execution against canonical NutrientVector.
+ *   - Four category variants: GENERAL_FOOD, BEVERAGE, ADDED_FAT, CHEESE, RED_MEAT.
+ *   - Positive components (fibre, protein, FVL) default to 0 points only when null (recorded in assumptions).
+ *   - Negative components MUST be present (enforced by gate G2 before calling this).
+ *   - Pure function, zero I/O, zero dependencies.
+ */
 if (typeof module !== "undefined" && module.exports) { module.exports = NutriScoreDB; }
 if (typeof globalThis !== "undefined") { globalThis.NutriScoreDB = NutriScoreDB; }
 if (typeof self !== "undefined") { self.NutriScoreDB = NutriScoreDB; }

@@ -3,7 +3,12 @@
 // Uses Node.js 22 built-in crypto & fetch (zero external deps).
 
 import { createHash, createHmac, createPublicKey, verify } from 'node:crypto'
-import { VALID_CANONICAL_ROLE_SET, ORG_KIND_BY_ROLE } from './rbac-generated.mjs'
+import {
+  VALID_CANONICAL_ROLE_SET,
+  ORG_KIND_BY_ROLE,
+  ORG_KINDS,
+  SOD_CONFLICT_PAIRS,
+} from './rbac-generated.mjs'
 
 const jwksCache = {
   issuerUrl: '',
@@ -129,6 +134,16 @@ export async function verifyKeycloakJwt(token, customVerifier) {
 export function normalizeVerifiedClaims(payload) {
   const realmRoles = Array.isArray(payload?.realm_access?.roles) ? payload.realm_access.roles : []
   const rawRole = payload?.app_role || realmRoles.find((r) => VALID_CANONICAL_ROLE_SET.has(r)) || ''
+  const assigned = new Set([rawRole, ...realmRoles.filter((r) => VALID_CANONICAL_ROLE_SET.has(r))])
+  if (
+    SOD_CONFLICT_PAIRS.some(([a, b]) => assigned.has(a) && assigned.has(b)) ||
+    (assigned.size > 1 && [...assigned].some((r) => r.startsWith('svc:')))
+  ) {
+    throw Object.assign(new Error('INCOMPATIBLE_PRINCIPALS'), {
+      statusCode: 403,
+      code: 'SOD_CONFLICT',
+    })
+  }
 
   if (!rawRole) {
     const err = new Error('UNKNOWN_ROLE: Verified token lacks a recognized role claim (empty)')
@@ -148,25 +163,52 @@ export function normalizeVerifiedClaims(payload) {
   }
   const appRole = rawRole
 
-  const orgKind = String(payload?.org_kind || ORG_KIND_BY_ROLE[appRole] || 'hospital')
+  const rawOrgKind = String(payload?.org_kind || '').trim()
+  if (!rawOrgKind || !ORG_KINDS.includes(rawOrgKind)) {
+    const err = new Error(
+      `MISSING_ORG_KIND: Verified token lacks a valid org_kind claim (${rawOrgKind || 'empty'})`,
+    )
+    err.code = rawOrgKind ? 'INVALID_ORG_KIND' : 'MISSING_ORG_KIND'
+    err.statusCode = 403
+    throw err
+  }
+  const expectedOrgKind = ORG_KIND_BY_ROLE[appRole]
+  if (expectedOrgKind && rawOrgKind !== expectedOrgKind) {
+    const err = new Error(
+      `ORG_KIND_MISMATCH: Token org_kind (${rawOrgKind}) does not match role ${appRole} (${expectedOrgKind})`,
+    )
+    err.code = 'ORG_KIND_MISMATCH'
+    err.statusCode = 403
+    throw err
+  }
+  const orgKind = rawOrgKind
   const orgId = payload?.org_id ? String(payload.org_id) : ''
+  const tenantId = payload?.tenant_id ? String(payload.tenant_id).trim() : ''
+
+  if (orgKind === 'hospital' && !tenantId) {
+    const err = new Error(
+      `MISSING_TENANT_ID: Hospital role ${appRole} token lacks required tenant_id claim`,
+    )
+    err.code = 'MISSING_TENANT_ID'
+    err.statusCode = 403
+    throw err
+  }
 
   const rawAcr = String(payload?.acr ?? '1')
   const amr = Array.isArray(payload?.amr) ? payload.amr.map(String) : []
-  const acrNumeric =
-    rawAcr === 'aal2' || rawAcr === '2' || amr.includes('otp') || amr.includes('webauthn') ? 2 : 1
+  const acrNumeric = rawAcr === 'aal2' || rawAcr === '2' ? 2 : 1
 
   return {
     userId: String(payload?.sub || ''),
     email: String(payload?.email || payload?.preferred_username || ''),
-    tenantId: payload?.tenant_id ? String(payload.tenant_id) : '',
+    tenantId,
     appRole,
     roles: [appRole],
     orgKind,
     orgId,
-    licOk: Boolean(payload?.lic_ok),
+    licOk: payload?.lic_ok === true,
     acr: acrNumeric,
-    amr: amr.length > 0 ? amr : acrNumeric >= 2 ? ['pwd', 'otp'] : ['pwd'],
+    amr,
   }
 }
 

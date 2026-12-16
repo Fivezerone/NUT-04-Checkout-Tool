@@ -145,6 +145,8 @@
     }
     await idbDelete(TOKEN_CIPHER_KEY).catch(() => {})
     await idbDelete(WRAP_KEY_ID).catch(() => {})
+    await idbDelete('device-ed25519-v2')
+    await idbDelete(INSTALL_SIG_KEY_ID)
   }
 
   async function signTelemetryPayload(canonicalBytes) {
@@ -157,7 +159,18 @@
     return toBase64Url(sig)
   }
 
+  async function deviceKeys() {
+    return navigator.locks.request('ns-device-key', async () => {
+      const saved = await idbGet('device-ed25519-v2')
+      if (saved) return saved
+      const keys = await crypto.subtle.generateKey('Ed25519', false, ['sign','verify'])
+      await idbPut('device-ed25519-v2', keys)
+      return keys
+    })
+  }
+
   const api = {
+    deviceKeys,
     TOKEN_CIPHER_KEY,
     saveEncryptedToken,
     loadEncryptedToken,

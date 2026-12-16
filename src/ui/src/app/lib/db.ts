@@ -16,6 +16,7 @@
 
 // Shared
 export { getDB } from "./db/shared";
+export { compareBasketLine } from "../../../../../services/api/src/analytics/recommender.mjs";
 
 // Settings + cache management
 export type { Settings } from "./db/settings";
@@ -91,6 +92,9 @@ export {
   getAllEntries,
   getAllLedgerRows,
   syncCart,
+  removeCartItem,
+  clearCartItems,
+  markCartPurchased,
   applyCartSnapshot,
   dedupeActiveCartItems,
   deleteLedgerEntry,

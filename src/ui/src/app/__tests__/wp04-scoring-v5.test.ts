@@ -80,140 +80,140 @@ describe('WP-04: Scoring & Policy v5 Engine', () => {
         name: 'Natural Mineral Water',
         Classification: { NutritionCategory: 'Water', FSACategoryCode: 'BEVERAGE' },
         Validation: { ReviewState: 'HIGH_CONFIDENCE' },
-        Nutrition: { EnergyKJ: 0, SugarsG: 0, SaturatedFatG: 0, SodiumMG: 5, ProteinG: 0, FibreG: 0 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 0, SugarsG: 0, SaturatedFatG: 0, SodiumMG: 5, ProteinG: 0, FibreG: 0 },
         expectedGrade: 'A',
       },
       {
         name: 'Diet Zero Cola',
         Classification: { NutritionCategory: 'Beverages', FSACategoryCode: 'BEVERAGE' },
         Validation: { ReviewState: 'VERIFIED' },
-        Nutrition: { EnergyKJ: 4, SugarsG: 0, SaturatedFatG: 0, SodiumMG: 10, ProteinG: 0, FibreG: 0 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 4, SugarsG: 0, SaturatedFatG: 0, SodiumMG: 10, ProteinG: 0, FibreG: 0 },
         expectedGrade: 'B',
       },
       {
         name: 'Regular Sugar Cola',
         Classification: { NutritionCategory: 'Beverages', FSACategoryCode: 'BEVERAGE' },
         Validation: { ReviewState: 'VERIFIED' },
-        Nutrition: { EnergyKJ: 180, SugarsG: 10.6, SaturatedFatG: 0, SodiumMG: 4, ProteinG: 0, FibreG: 0 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 180, SugarsG: 10.6, SaturatedFatG: 0, SodiumMG: 4, ProteinG: 0, FibreG: 0 },
         expectedGrade: 'E',
       },
       {
         name: 'Whole Fresh Apple',
         Classification: { NutritionCategory: 'Fruit', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'HIGH_CONFIDENCE' },
-        Nutrition: { EnergyKJ: 218, SugarsG: 10.3, SaturatedFatG: 0.1, SodiumMG: 1, FibreG: 2.4, ProteinG: 0.3, FVL: { Percentage: 100 } },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 218, SugarsG: 10.3, SaturatedFatG: 0.1, SodiumMG: 1, FibreG: 2.4, ProteinG: 0.3, FVL: { Percentage: 100 } },
         expectedGrade: 'A',
       },
       {
         name: 'Fresh Raw Broccoli',
         Classification: { NutritionCategory: 'Vegetables', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'HIGH_CONFIDENCE' },
-        Nutrition: { EnergyKJ: 142, SugarsG: 1.7, SaturatedFatG: 0.1, SodiumMG: 33, FibreG: 2.6, ProteinG: 2.8, FVL: { Percentage: 100 } },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 142, SugarsG: 1.7, SaturatedFatG: 0.1, SodiumMG: 33, FibreG: 2.6, ProteinG: 2.8, FVL: { Percentage: 100 } },
         expectedGrade: 'A',
       },
       {
         name: 'Rolled Oats (100% Wholegrain)',
         Classification: { NutritionCategory: 'Cereals & Grains', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'HIGH_CONFIDENCE' },
-        Nutrition: { EnergyKJ: 1530, SugarsG: 1.0, SaturatedFatG: 1.3, SodiumMG: 2, FibreG: 10.0, ProteinG: 13.5 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 1530, SugarsG: 1.0, SaturatedFatG: 1.3, SodiumMG: 2, FibreG: 10.0, ProteinG: 13.5 },
         expectedGrade: 'A',
       },
       {
         name: 'Skimmed Milk (0.1% Fat)',
         Classification: { NutritionCategory: 'Dairy', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'VERIFIED' },
-        Nutrition: { EnergyKJ: 147, SugarsG: 4.8, SaturatedFatG: 0.1, SodiumMG: 44, FibreG: 0, ProteinG: 3.4 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 147, SugarsG: 4.8, SaturatedFatG: 0.1, SodiumMG: 44, FibreG: 0, ProteinG: 3.4 },
         expectedGrade: 'B',
       },
       {
         name: 'Skinless Chicken Breast Fillet',
         Classification: { NutritionCategory: 'Meat & Eggs', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'HIGH_CONFIDENCE' },
-        Nutrition: { EnergyKJ: 440, SugarsG: 0, SaturatedFatG: 0.3, SodiumMG: 65, FibreG: 0, ProteinG: 24.0 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 440, SugarsG: 0, SaturatedFatG: 0.3, SodiumMG: 65, FibreG: 0, ProteinG: 24.0 },
         expectedGrade: 'A',
       },
       {
         name: 'Canned Baked Beans in Tomato Sauce',
         Classification: { NutritionCategory: 'Legumes', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'VERIFIED' },
-        Nutrition: { EnergyKJ: 350, SugarsG: 4.5, SaturatedFatG: 0.1, SodiumMG: 240, FibreG: 4.5, ProteinG: 5.2, FVL: { Percentage: 45 } },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 350, SugarsG: 4.5, SaturatedFatG: 0.1, SodiumMG: 240, FibreG: 4.5, ProteinG: 5.2, FVL: { Percentage: 45 } },
         expectedGrade: 'A',
       },
       {
         name: 'Plain White Rice (cooked)',
         Classification: { NutritionCategory: 'Cereals & Grains', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'VERIFIED' },
-        Nutrition: { EnergyKJ: 544, SugarsG: 0.1, SaturatedFatG: 0.1, SodiumMG: 1, FibreG: 0.4, ProteinG: 2.7 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 544, SugarsG: 0.1, SaturatedFatG: 0.1, SodiumMG: 1, FibreG: 0.4, ProteinG: 2.7 },
         expectedGrade: 'B',
       },
       {
         name: 'Wholemeal Bread Slice',
         Classification: { NutritionCategory: 'Cereals & Grains', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'VERIFIED' },
-        Nutrition: { EnergyKJ: 920, SugarsG: 3.2, SaturatedFatG: 0.5, SodiumMG: 380, FibreG: 6.0, ProteinG: 9.0 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 920, SugarsG: 3.2, SaturatedFatG: 0.5, SodiumMG: 380, FibreG: 6.0, ProteinG: 9.0 },
         expectedGrade: 'A',
       },
       {
         name: 'Extra Virgin Olive Oil',
         Classification: { NutritionCategory: 'Fats & Oils', FSACategoryCode: 'ADDED_FAT' },
         Validation: { ReviewState: 'HIGH_CONFIDENCE' },
-        Nutrition: { EnergyKJ: 3700, FatG: 100, SugarsG: 0, SaturatedFatG: 14.0, SodiumMG: 0, FibreG: 0, ProteinG: 0 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 3700, FatG: 100, SugarsG: 0, SaturatedFatG: 14.0, SodiumMG: 0, FibreG: 0, ProteinG: 0 },
         expectedGrade: 'D',
       },
       {
         name: 'Standard Salted Butter',
         Classification: { NutritionCategory: 'Fats & Oils', FSACategoryCode: 'ADDED_FAT' },
         Validation: { ReviewState: 'HIGH_CONFIDENCE' },
-        Nutrition: { EnergyKJ: 3050, FatG: 82, SugarsG: 0.6, SaturatedFatG: 52.0, SodiumMG: 600, FibreG: 0, ProteinG: 0.8 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 3050, FatG: 82, SugarsG: 0.6, SaturatedFatG: 52.0, SodiumMG: 600, FibreG: 0, ProteinG: 0.8 },
         expectedGrade: 'E',
       },
       {
         name: 'Mature Cheddar Cheese',
         Classification: { NutritionCategory: 'Dairy', FSACategoryCode: 'CHEESE' },
         Validation: { ReviewState: 'HIGH_CONFIDENCE' },
-        Nutrition: { EnergyKJ: 1725, SugarsG: 0.1, SaturatedFatG: 21.7, SodiumMG: 720, FibreG: 0, ProteinG: 25.4 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 1725, SugarsG: 0.1, SaturatedFatG: 21.7, SodiumMG: 720, FibreG: 0, ProteinG: 25.4 },
         expectedGrade: 'D',
       },
       {
         name: 'Milk Chocolate Bar',
         Classification: { NutritionCategory: 'Confectionery', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'VERIFIED' },
-        Nutrition: { EnergyKJ: 2280, SugarsG: 56.0, SaturatedFatG: 18.5, SodiumMG: 80, FibreG: 2.0, ProteinG: 7.5 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 2280, SugarsG: 56.0, SaturatedFatG: 18.5, SodiumMG: 80, FibreG: 2.0, ProteinG: 7.5 },
         expectedGrade: 'E',
       },
       {
         name: 'Salted Potato Crisps',
         Classification: { NutritionCategory: 'Confectionery', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'VERIFIED' },
-        Nutrition: { EnergyKJ: 2200, SugarsG: 0.5, SaturatedFatG: 4.5, SodiumMG: 560, FibreG: 4.0, ProteinG: 6.0 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 2200, SugarsG: 0.5, SaturatedFatG: 4.5, SodiumMG: 560, FibreG: 4.0, ProteinG: 6.0 },
         expectedGrade: 'D',
       },
       {
         name: 'Pure Granulated Sugar',
         Classification: { NutritionCategory: 'Confectionery', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'HIGH_CONFIDENCE' },
-        Nutrition: { EnergyKJ: 1700, SugarsG: 100.0, SaturatedFatG: 0, SodiumMG: 0, FibreG: 0, ProteinG: 0 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 1700, SugarsG: 100.0, SaturatedFatG: 0, SodiumMG: 0, FibreG: 0, ProteinG: 0 },
         expectedGrade: 'E',
       },
       {
         name: 'Fresh Salmon Fillet (raw)',
         Classification: { NutritionCategory: 'Fish & Seafood', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'HIGH_CONFIDENCE' },
-        Nutrition: { EnergyKJ: 870, SugarsG: 0, SaturatedFatG: 3.1, SodiumMG: 50, FibreG: 0, ProteinG: 20.0 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 870, SugarsG: 0, SaturatedFatG: 3.1, SodiumMG: 50, FibreG: 0, ProteinG: 20.0 },
         expectedGrade: 'A',
       },
       {
         name: 'Lean Beef Mince (5% Fat)',
         Classification: { NutritionCategory: 'Meat & Eggs', FSACategoryCode: 'RED_MEAT' },
         Validation: { ReviewState: 'HIGH_CONFIDENCE' },
-        Nutrition: { EnergyKJ: 560, SugarsG: 0, SaturatedFatG: 2.0, SodiumMG: 55, FibreG: 0, ProteinG: 21.0 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 560, SugarsG: 0, SaturatedFatG: 2.0, SodiumMG: 55, FibreG: 0, ProteinG: 21.0 },
         expectedGrade: 'B',
       },
       {
         name: 'Plain Greek Yogurt (0% Fat)',
         Classification: { NutritionCategory: 'Dairy', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'HIGH_CONFIDENCE' },
-        Nutrition: { EnergyKJ: 240, SugarsG: 3.8, SaturatedFatG: 0.05, SodiumMG: 40, FibreG: 0, ProteinG: 10.0 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 240, SugarsG: 3.8, SaturatedFatG: 0.05, SodiumMG: 40, FibreG: 0, ProteinG: 10.0 },
         expectedGrade: 'A',
       },
     ]
@@ -240,7 +240,7 @@ describe('WP-04: Scoring & Policy v5 Engine', () => {
       Identity: { ProductID: 'sku-test-01' },
       Validation: { ReviewState: 'VERIFIED' },
       Classification: { NutritionCategory: 'Cereals & Grains' },
-      Nutrition: {
+      Nutrition: { Basis: 'per_100',
         EnergyKJ: 1500,
         SugarsG: 10,
         SaturatedFatG: 2,
@@ -299,7 +299,7 @@ describe('WP-04: Scoring & Policy v5 Engine', () => {
       expect(res.missing).toContain('sodium_or_salt')
     })
 
-    it('computes sodium from salt when SodiumMG is absent (ADR-8: salt * 400)', () => {
+    it('computes sodium from salt when SodiumMG is absent (salt × 393.4)', () => {
       const copy = JSON.parse(JSON.stringify(completeItem))
       copy.Nutrition.SodiumMG = null
       copy.Nutrition.SaltG = 0.5 // 0.5g salt * 393.4 = 196.7mg sodium
@@ -336,7 +336,7 @@ describe('WP-04: Scoring & Policy v5 Engine', () => {
       expect(Kernel.SALT_TO_SODIUM_FACTOR_MG_PER_G).toBe(393.4)
 
       const canonical = canonicalise({
-        Nutrition: { SaltG: 1.5 },
+        Nutrition: { Basis: 'per_100', SaltG: 1.5 },
       })
       expect(canonical.sodiumMg).toBeCloseTo(590.1, 2) // 1.5 * 393.4
       expect(canonical.saltG).toBe(1.5)
@@ -345,12 +345,12 @@ describe('WP-04: Scoring & Policy v5 Engine', () => {
 
     it('detects inconsistency when labelled salt and sodium disagree by > 20%', () => {
       const inconsistent = canonicalise({
-        Nutrition: { SaltG: 1.0, SodiumMG: 100 }, // 1.0g salt = 400mg sodium, but declared is 100mg
+        Nutrition: { Basis: 'per_100', SaltG: 1.0, SodiumMG: 100 }, // 1.0g salt = 393.4mg sodium, but declared is 100mg
       })
       expect(inconsistent.sodiumSaltInconsistent).toBe(true)
 
       const consistent = canonicalise({
-        Nutrition: { SaltG: 1.0, SodiumMG: 380 }, // 380 vs 400 is 5% diff
+        Nutrition: { Basis: 'per_100', SaltG: 1.0, SodiumMG: 380 }, // 380 and 393.4 are within tolerance
       })
       expect(consistent.sodiumSaltInconsistent).toBe(false)
     })
@@ -363,7 +363,7 @@ describe('WP-04: Scoring & Policy v5 Engine', () => {
     const productBase = {
       Identity: { ProductID: 'sku-rs-01' },
       Classification: { NutritionCategory: 'Beverages' },
-      Nutrition: { EnergyKJ: 200, SugarsG: 12, SaturatedFatG: 0, SodiumMG: 20 },
+      Nutrition: { Basis: 'per_100', EnergyKJ: 200, SugarsG: 12, SaturatedFatG: 0, SodiumMG: 20 },
     }
 
     const testPolicy = {
@@ -420,7 +420,7 @@ describe('WP-04: Scoring & Policy v5 Engine', () => {
   // ---------------------------------------------------------------------------
   describe('5. Policy Engine v2 & Dimensionless Tokens (E-04)', () => {
     const vec = canonicalise({
-      Nutrition: {
+      Nutrition: { Basis: 'per_100',
         EnergyKJ: 1000,
         SugarsG: 25,
         SaturatedFatG: 6,
@@ -477,7 +477,7 @@ describe('WP-04: Scoring & Policy v5 Engine', () => {
 
     it('returns caution when excluded allergen check cannot find allergen data', () => {
       const vecNoAllergens = canonicalise({
-        Nutrition: { EnergyKJ: 1000, SugarsG: 5, SaturatedFatG: 1, SodiumMG: 50 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 1000, SugarsG: 5, SaturatedFatG: 1, SodiumMG: 50 },
       })
       delete (vecNoAllergens as any).allergens // simulate undefined allergen array
 
@@ -503,7 +503,7 @@ describe('WP-04: Scoring & Policy v5 Engine', () => {
       const hostileRecord = {
         Identity: { ProductID: 'sku-exploding' },
         Validation: { ReviewState: 'VERIFIED' },
-        Nutrition: { EnergyKJ: 200, SugarsG: 5, SaturatedFatG: 1, SodiumMG: 50 },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 200, SugarsG: 5, SaturatedFatG: 1, SodiumMG: 50 },
         Classification: {
           get FSACategoryCode() {
             throw new Error('Exploding category getter')
@@ -644,7 +644,7 @@ describe('WP-04: Scoring & Policy v5 Engine', () => {
         Identity: { ProductID: 'sku-contract-01' },
         Classification: { NutritionCategory: 'Fruit', FSACategoryCode: 'GENERAL_FOOD' },
         Validation: { ReviewState: 'HIGH_CONFIDENCE' },
-        Nutrition: { EnergyKJ: 200, SugarsG: 8, SaturatedFatG: 0.1, SodiumMG: 5, FibreG: 2, ProteinG: 1, FVL: { Percentage: 100 } },
+        Nutrition: { Basis: 'per_100', EnergyKJ: 200, SugarsG: 8, SaturatedFatG: 0.1, SodiumMG: 5, FibreG: 2, ProteinG: 1, FVL: { Percentage: 100 } },
       }
       const evalRes: ItemEvaluation = evaluateItem(item, null, { catalogueVersion: 'cat-test-01', bypassCache: true })
 
