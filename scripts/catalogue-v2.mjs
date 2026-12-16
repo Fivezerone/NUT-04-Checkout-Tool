@@ -2,7 +2,7 @@ import { createHash, createPublicKey, verify } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-export const pinned = {
+const pinned = {
   carrefour: 'ceab75c7eb07a980dc933f08ff250edff4338671e02fb05023dcd12bec83dbca',
   naivas: '393cf793c83b3deaa4ed688f94dd3821ed3b728af9d44fa3372440cd5a8e678f',
   quickmart: '7a2775523d3d9b8a59d370365e7bc7affb3a1864b73b327ee650e6f810b792ca',
@@ -79,6 +79,28 @@ export async function scoring() {
   )
 }
 
+export const catalogueRetailers = Object.freeze(Object.keys(pinned))
+
+export function readPinnedCatalogue(store, directory = 'src/extension/data') {
+  if (!Object.hasOwn(pinned, store)) throw new Error('UNKNOWN_CATALOGUE')
+  let source
+  try {
+    source = readFileSync(join(directory, store + '_products.json'), 'utf8').replaceAll(
+      '\r\n',
+      '\n',
+    )
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      throw new Error('CATALOGUE_REQUIRED ' + store, { cause: error })
+    }
+    throw error
+  }
+  if (sha(source) !== pinned[store]) throw new Error('CATALOGUE_HASH_MISMATCH ' + store)
+  const rows = JSON.parse(source)
+  if (!Array.isArray(rows) || !rows.length) throw new Error('EMPTY_CATALOGUE')
+  return rows
+}
+
 export async function packageCatalogues(folder) {
   const { computeGradeFromProduct, interpretProduct, canonicalise } = await scoring()
   const feed = process.env.NUT_APPROVED_FEED
@@ -90,10 +112,7 @@ export async function packageCatalogues(folder) {
   mkdirSync(folder, { recursive: true })
   for (const [store, hash] of Object.entries(pinned)) {
     const name = store + '_products.json'
-    const source = readFileSync(join('src/extension/data', name), 'utf8').replaceAll('\r\n', '\n')
-    if (sha(source) !== hash) throw new Error('CATALOGUE_HASH_MISMATCH ' + store)
-    const rows = JSON.parse(source)
-    if (!Array.isArray(rows) || !rows.length) throw new Error('EMPTY_CATALOGUE')
+    const rows = readPinnedCatalogue(store)
     const seen = new Set()
     const collisions = new Set()
     for (const row of rows) {

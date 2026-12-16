@@ -9,7 +9,7 @@
  *  - Cohen's kappa agreement & Fairness Slices parity check.
  */
 
-import { existsSync, readFileSync } from 'node:fs'
+import { catalogueRetailers, readPinnedCatalogue } from './catalogue-v2.mjs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
@@ -153,19 +153,10 @@ export function computeCohensKappa(pairs = []) {
 }
 
 // 3. Top-500 SKUs per Retailer Regression (T-04) & Fairness Slices
-export function runTop500RetailerRegression({ trackedOnly = false } = {}) {
-  const catalogs = [
-    { retailer: 'naivas', path: 'src/extension/data/naivas_products.json' },
-    { retailer: 'carrefour', path: 'src/extension/data/carrefour_products.json' },
-    { retailer: 'quickmart', path: 'src/extension/data/quickmart_products.json' },
-  ]
+export function runTop500RetailerRegression() {
   const summary = {}
-  for (const c of catalogs) {
-    if (trackedOnly && c.retailer === 'quickmart') continue
-    const full = resolve(ROOT, c.path)
-    if (!existsSync(full)) throw new Error('CATALOGUE_REQUIRED ' + c.retailer)
-    const raw = JSON.parse(readFileSync(full, 'utf8'))
-    const items = (Array.isArray(raw) ? raw : raw.products || raw.items || []).slice(0, 500)
+  for (const retailer of catalogueRetailers) {
+    const items = readPinnedCatalogue(retailer, resolve(ROOT, 'src/extension/data')).slice(0, 500)
     let evaluated = 0
     let lowPackCount = 0
     let largePackCount = 0
@@ -176,9 +167,9 @@ export function runTop500RetailerRegression({ trackedOnly = false } = {}) {
       else largePackCount++
     }
     if (items.length !== 500 || evaluated !== items.length) {
-      throw new Error('INCOMPLETE_TOP_500 ' + c.retailer)
+      throw new Error('INCOMPLETE_TOP_500 ' + retailer)
     }
-    summary[c.retailer] = {
+    summary[retailer] = {
       sampled: items.length,
       evaluated,
       fairness_slices: { small_pack: lowPackCount, standard_large_pack: largePackCount },
@@ -190,9 +181,7 @@ export function runTop500RetailerRegression({ trackedOnly = false } = {}) {
 const isMain = process.argv[1] && process.argv[1].endsWith('verify-validation-suite.mjs')
 if (isMain) {
   const wb = run20ProductReferenceWorkbook()
-  const trackedOnly = process.argv.includes('--tracked-only')
-  if (trackedOnly) console.log('[Validation] Tracked inputs only. Release requires all three.')
-  const top500 = runTop500RetailerRegression({ trackedOnly })
+  const top500 = runTop500RetailerRegression()
   console.log('[Validation] 20-product workbook:', JSON.stringify(wb))
   console.log('[Validation] Top-500 per retailer:', JSON.stringify(top500))
   if (wb.mismatches > 0) process.exit(1)

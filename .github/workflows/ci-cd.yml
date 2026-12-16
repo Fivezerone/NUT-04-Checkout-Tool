@@ -193,7 +193,7 @@ jobs:
       - name: Run Kenyan Reference & Selector Canary Suites
         run: |
           node scripts/verify-selector-canary.mjs
-          node scripts/verify-validation-suite.mjs --tracked-only
+          node scripts/verify-validation-suite.mjs
 
       - name: Upload coverage report
         if: always()
@@ -231,11 +231,6 @@ jobs:
         run: |
           npm ci --ignore-scripts
           (cd services/api && npm ci --ignore-scripts --omit=dev)
-
-      - name: Retrieve the pinned Quickmart input
-        env:
-          NUT_QUICKMART_CATALOGUE_URL: ${{ secrets.NUT_QUICKMART_CATALOGUE_URL }}
-        run: node scripts/prepare-ci-catalogue.mjs
 
       - name: Require complete three-retailer validation before packaging
         run: node scripts/verify-validation-suite.mjs

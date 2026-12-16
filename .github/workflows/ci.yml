@@ -74,11 +74,6 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      - name: Retrieve the pinned Quickmart input
-        env:
-          NUT_QUICKMART_CATALOGUE_URL: ${{ secrets.NUT_QUICKMART_CATALOGUE_URL }}
-        run: node scripts/prepare-ci-catalogue.mjs
-
       - name: Build deterministic extension artifact via Dockerfile
         run: |
           docker build \

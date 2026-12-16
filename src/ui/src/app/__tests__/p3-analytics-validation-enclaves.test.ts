@@ -37,7 +37,7 @@ import {
   computeCohensKappa,
 } from '../../../../../scripts/verify-validation-suite.mjs'
 import { resolveProductIdentity } from '../lib/db/product-resolution'
-import { existsSync } from 'node:fs'
+import { readPinnedCatalogue } from '../../../../../scripts/catalogue-v2.mjs'
 
 import { comparableItem } from './support/edge'
 
@@ -60,22 +60,16 @@ describe('Phase P3: Validation Benchmarks, Segmentation, Recommender & Zone 4 En
   })
 
   it('evaluates all 500 entries from each tracked retailer (T-04)', () => {
-    const top500 = runTop500RetailerRegression({ trackedOnly: true })
-    expect(Object.keys(top500).sort()).toEqual(['carrefour', 'naivas'])
+    const top500 = runTop500RetailerRegression()
+    expect(Object.keys(top500).sort()).toEqual(['carrefour', 'naivas', 'quickmart'])
     for (const result of Object.values(top500)) {
       expect(result).toMatchObject({ sampled: 500, evaluated: 500 })
     }
   })
 
-  it('requires the licensed Quickmart snapshot for a complete three-store regression', () => {
-    const input = new URL('../../../../extension/data/quickmart_products.json', import.meta.url)
-    if (!existsSync(input)) {
-      expect(() => runTop500RetailerRegression()).toThrow('CATALOGUE_REQUIRED quickmart')
-      return
-    }
-    const summary = runTop500RetailerRegression()
-    expect(Object.keys(summary).sort()).toEqual(['carrefour', 'naivas', 'quickmart'])
-    expect(summary.quickmart).toMatchObject({ sampled: 500, evaluated: 500 })
+  it.each(['carrefour', 'naivas', 'quickmart'])('rejects a missing %s snapshot', (retailer) => {
+    expect(() => readPinnedCatalogue(retailer, 'missing-catalogue-directory'))
+      .toThrow('CATALOGUE_REQUIRED ' + retailer)
   })
 
   it('achieves >= 98% SKU identity mapping precision on 50 labelled Kenyan SKUs (T-05)', () => {

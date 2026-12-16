@@ -25,8 +25,13 @@ playwright-report/
 Assessment reports/
 assessment-reports/
 
-# Scraped product data (large, regenerable)
+# Ignore raw exports. Only the three pinned product snapshots belong in Git.
 data/
+!src/extension/data/
+src/extension/data/*
+!src/extension/data/carrefour_products.json
+!src/extension/data/naivas_products.json
+!src/extension/data/quickmart_products.json
 
 # Android build artifacts & local config
 .gradle/
