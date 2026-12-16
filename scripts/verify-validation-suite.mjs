@@ -3,10 +3,9 @@
  * scripts/verify-validation-suite.mjs
  *
  * Phase P3 Verification & Benchmarks:
- *  - 20-Product Kenyan Reference Workbook exact FSA-NPS / BHI / Unit Conversion validation (0 mismatch tolerance)
- *  - Top-500 SKUs per Retailer (Naivas, Carrefour, Quickmart) scoring & completeness regression (T-04)
- *  - Labelled SKU Mapping Precision benchmark (>= 98%, T-05)
- *  - Cohen's kappa agreement & Fairness Slices parity check.
+ *  - Internal unit conversions and BHI from supplied points. Independent grades are pending.
+ *  - First 500 rows of each pinned retailer snapshot, including unresolved listings.
+ *  - Agreement utility for paired observations.
  */
 
 import { catalogueRetailers, readPinnedCatalogue } from './catalogue-v2.mjs'
@@ -23,7 +22,7 @@ const NutriScoreDB = globalThis.NutriScoreDB
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
 
-// 1. 20-Product Kenyan Reference Workbook (exact Spec §2.5 & §3.4 ground truth)
+// 1. Internal regression fixtures
 export function run20ProductReferenceWorkbook() {
   const samples = [
     { id: 'ke-01', kj: 418.4, expected_kcal: 100, salt_g: 1.0, expected_sodium_mg: 393.4, fsa: 2 },
@@ -136,7 +135,7 @@ export function run20ProductReferenceWorkbook() {
 
 // 2. Cohen's Kappa computation
 export function computeCohensKappa(pairs = []) {
-  if (!pairs.length) return 1
+  if (!pairs.length) return null
   const n = pairs.length
   const labels = Array.from(new Set(pairs.flatMap((p) => [p.a, p.b])))
   let po = 0
@@ -149,22 +148,45 @@ export function computeCohensKappa(pairs = []) {
     const pb = pairs.filter((p) => p.b === l).length / n
     pe += pa * pb
   }
-  return pe === 1 ? 1 : Number(((po - pe) / (1 - pe)).toFixed(4))
+  return pe === 1 ? null : Number(((po - pe) / (1 - pe)).toFixed(4))
 }
 
 // 3. Top-500 SKUs per Retailer Regression (T-04) & Fairness Slices
 export function runTop500RetailerRegression() {
   const summary = {}
   for (const retailer of catalogueRetailers) {
-    const items = readPinnedCatalogue(retailer, resolve(ROOT, 'src/extension/data')).slice(0, 500)
+    const catalogue = readPinnedCatalogue(retailer, resolve(ROOT, 'src/extension/data'))
+    const counts = new Map()
+    for (const row of catalogue) {
+      const id = String(row.Identity?.ProductID ?? '')
+      counts.set(id, (counts.get(id) ?? 0) + 1)
+    }
+    const items = catalogue.slice(0, 500)
     let evaluated = 0
+    let graded = 0
+    let confirmed = 0
     let lowPackCount = 0
     let largePackCount = 0
     for (const p of items) {
       const res = NutriScoreDB.evaluateItem(p, null, { scoringVersion: 'v5', bypassCache: true })
-      if (res && res.status) evaluated++
-      if (Number(p.pack_size_g || 0) <= 250) lowPackCount++
-      else largePackCount++
+      if (res?.error_code) throw new Error('SCORING_ERROR ' + retailer)
+      if (res?.status) evaluated++
+      const id = String(p.Identity?.ProductID ?? '')
+      if (
+        id &&
+        counts.get(id) === 1 &&
+        res.grade &&
+        NutriScoreDB.interpretProduct(p).canDisplayGrade
+      ) {
+        graded++
+        if (res.status === 'COMPUTED_CONFIRMED') confirmed++
+      }
+      const grams =
+        p.pack_size_g ?? (p.Packaging?.PackSizeUnit === 'g' ? p.Packaging.PackSize : null)
+      if (Number.isFinite(grams) && grams > 0) {
+        if (grams <= 250) lowPackCount++
+        else largePackCount++
+      }
     }
     if (items.length !== 500 || evaluated !== items.length) {
       throw new Error('INCOMPLETE_TOP_500 ' + retailer)
@@ -172,7 +194,16 @@ export function runTop500RetailerRegression() {
     summary[retailer] = {
       sampled: items.length,
       evaluated,
-      fairness_slices: { small_pack: lowPackCount, standard_large_pack: largePackCount },
+      graded,
+      confirmed,
+      ungraded: items.length - graded,
+      coverage: graded / items.length,
+      quarantined_ids: [...counts].filter(([, n]) => n > 1).map(([id]) => id),
+      fairness_slices: {
+        small_pack: lowPackCount,
+        standard_large_pack: largePackCount,
+        unknown_mass: items.length - lowPackCount - largePackCount,
+      },
     }
   }
   return summary
@@ -182,7 +213,7 @@ const isMain = process.argv[1] && process.argv[1].endsWith('verify-validation-su
 if (isMain) {
   const wb = run20ProductReferenceWorkbook()
   const top500 = runTop500RetailerRegression()
-  console.log('[Validation] 20-product workbook:', JSON.stringify(wb))
+  console.log('[Validation] 20 internal conversion cases:', JSON.stringify(wb))
   console.log('[Validation] Top-500 per retailer:', JSON.stringify(top500))
   if (wb.mismatches > 0) process.exit(1)
 }

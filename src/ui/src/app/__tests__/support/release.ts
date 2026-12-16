@@ -65,5 +65,6 @@ export function releaseFixture(store: any, tenant: string) {
     approvals.set(JSON.stringify([tenant, recipient, tier, period]), {
       release_id, expires_at, evidence: { document, signature },
     })
+    return { withdraw: () => subjects.delete(receipts[0]) }
   }
 }

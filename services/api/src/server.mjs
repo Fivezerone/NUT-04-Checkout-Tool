@@ -512,7 +512,25 @@ export function createApiApp(options = {}) {
           })
           return
         }
-        const active = await consentService.hasActiveConsent(consentRef, consent.purpose)
+        const payer = actor.app_role === 'role:insurer_enclave_consumer'
+        const active = await consentService.hasActiveConsent(
+          consentRef,
+          consent.purpose,
+          Date.now(),
+          {
+            tenantId: actor.tenant_id,
+            subjectRef: consent.patient_ref,
+            recipientRef: payer ? actor.org_id : consent.recipients?.[0],
+          },
+        )
+        if (payer && (consent.purpose !== 'C3' || !active)) {
+          sendProblem(res, {
+            status: 404,
+            code: 'CONSENT_NOT_FOUND',
+            detail: 'Consent record not found',
+          })
+          return
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true, consent, active }))
       } catch (err) {
@@ -902,18 +920,46 @@ export function createApiApp(options = {}) {
         return
       }
       const targetTenantId = String(body.tenantId || '').trim()
+      let switchDecision
       try {
-        await enforce({
+        // Only a server-side provider may atomically redeem an independently approved request.
+        // Bind its lookup to the session, operator and both tenant IDs. Never accept body.approvals.
+        const eligible =
+          currentSession &&
+          currentSession.sid === actor.sid &&
+          actor.app_role === 'role:platform_operator' &&
+          actor.org_kind === 'platform' &&
+          sessionManager.validateMfaAssurance(actor).valid &&
+          targetTenantId &&
+          typeof body.approvalRef === 'string' &&
+          body.approvalRef.trim()
+        const approval = eligible
+          ? await options.consumeTenantSwitchApproval?.({
+              reference: body.approvalRef,
+              sessionId: actor.sid,
+              requester: actor.user_id,
+              sourceTenant: actor.tenant_id,
+              targetTenant: targetTenantId,
+            })
+          : null
+        const verified =
+          typeof approval?.user_id === 'string' &&
+          approval.user_id.trim() &&
+          approval.user_id !== actor.user_id &&
+          ['role:platform_operator', 'role:security_privacy_lead'].includes(approval.role) &&
+          Date.parse(approval.expires_at) > Date.now()
+        switchDecision = await enforce({
           req,
           actor,
           resource: 'org_admin',
           action: 'update',
           path: pathname,
-          tenantId: targetTenantId || actor.tenant_id,
-          approvals: Array.isArray(body.approvals) ? body.approvals : [],
-          purpose: 'admin',
+          tenantId: targetTenantId,
+          approvals: verified ? [{ user_id: approval.user_id, role: approval.role }] : [],
+          purpose: 'tenant_switch',
+          failClosedOnAuditErr: true,
           legacyEvaluator: async () => {
-            if (actor.app_role !== 'role:platform_operator') {
+            if (!verified) {
               return {
                 allow: false,
                 status: 403,
@@ -936,12 +982,13 @@ export function createApiApp(options = {}) {
             }
             return {
               allow: true,
-              rule: 'allow_super_admin_switch_tenant',
+              rule: 'allow_dual_control_tenant_switch',
               policy_ver: DEFAULT_POLICY_VER,
               reason: 'Permitted',
             }
           },
         })
+        if (!verified) throw new Error('Independent tenant-switch approval required')
       } catch (err) {
         sendProblem(res, {
           status: err?.status || 403,
@@ -965,10 +1012,6 @@ export function createApiApp(options = {}) {
           return
         }
 
-        if (currentSession) {
-          await sessionManager.updateSession(currentSession.sid, { tenant_id: targetTenantId })
-        }
-
         await store.appendCadAudit(targetTenantId, {
           actor_id: actor.user_id,
           actor_role: actor.app_role,
@@ -978,11 +1021,12 @@ export function createApiApp(options = {}) {
           resource_type: 'auth_session',
           resource_id: targetTenantId,
           reason: `Platform administrator switched active tenant context`,
-          purpose: 'admin',
-          policy_ver: DEFAULT_POLICY_VER,
-          policy_rule: 'allow_super_admin_switch_tenant',
+          purpose: 'tenant_switch',
+          policy_ver: switchDecision.policy_ver,
+          policy_rule: switchDecision.rule,
           policy_decision: 'allow',
         })
+        await sessionManager.updateSession(currentSession.sid, { tenant_id: targetTenantId })
 
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true, tenant: existingTenant, tenantId: targetTenantId }))

@@ -124,12 +124,57 @@ test.describe('Acceptance Tests T-03, T-06, T-08 & T-13', () => {
         }
       })
 
+      console.log('[T-03] Fixture scanner latency in ms', JSON.stringify(timings))
       expect(timings.totalHosts).toBe(100)
       expect(timings.median).toBeLessThanOrEqual(120)
       expect(timings.p95).toBeLessThanOrEqual(200)
     } finally {
       server.close()
     }
+  })
+
+  test('T-03: rescanning a reused card ignores earlier replies and teardown cancels pending work', async ({
+    page,
+  }) => {
+    await page.setContent('<main><article>Original</article></main>')
+    await page.addScriptTag({ path: join(REPO_ROOT, 'src/extension/scanner.js') })
+    const painted = await page.evaluate(async () => {
+      const card = document.querySelector('article')!
+      const results: string[] = []
+      const replies: Array<() => void> = []
+      const adapter = {
+        getRetailerCode: () => 'naivas',
+        candidatesIn: () => [{ el: card, item: { name: card.textContent } }],
+        inject: (_el: Element, result: { name: string }) => results.push(result.name),
+      }
+      const send = (_request: unknown, reply: (value: unknown) => void) => {
+        const data = { name: card.textContent }
+        replies.push(() =>
+          reply({ ok: true, response: { results: [{ status: 'SUCCESS', data }] } }),
+        )
+      }
+      // @ts-expect-error Classic script loaded by the test.
+      const scanner = new NutriScanner(adapter, send, document.querySelector('main'))
+      const nextReply = async () => {
+        const end = performance.now() + 4000
+        while (!replies.length && performance.now() < end) await new Promise(requestAnimationFrame)
+        if (!replies.length) throw new Error('Missing score request')
+        return replies.shift()!
+      }
+      scanner.start()
+      const original = await nextReply()
+      card.textContent = 'Replacement'
+      scanner.rescan()
+      const replacement = await nextReply()
+      replacement()
+      original()
+      scanner.rescan()
+      const pending = await nextReply()
+      scanner.destroy()
+      pending()
+      return results
+    })
+    expect(painted).toEqual(['Replacement'])
   })
 
   test('T-06: Sensitive paths (/login, /account, /checkout/payment, /mpesa, /card) fail-open with zero DOM injection and zero capture requests', async ({

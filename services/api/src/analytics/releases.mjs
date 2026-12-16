@@ -38,7 +38,7 @@ async function readApproval(db, actor, tier, period) {
   const e = JSON.parse(document)
   if (
     e.schema !== 'ReleaseApproval/2' ||
-    !(Date.parse(e.issued_at) <= Date.now()) ||
+    !(Date.parse(e.issued_at) <= Date.now() && Date.parse(e.expires_at) > Date.now()) ||
     e.release_id !== row.release_id ||
     e.tenant_id !== actor.tenant_id ||
     e.recipient !== actor.org_id ||
@@ -62,7 +62,11 @@ async function readApproval(db, actor, tier, period) {
         e.linkage_risk > 0.09))
   )
     throw new Error('RELEASE_GATE')
-  if (!Array.isArray(e.receipts) || e.receipts.length < e.min_cell_shoppers)
+  if (
+    !Array.isArray(e.receipts) ||
+    e.receipts.length < e.min_cell_shoppers ||
+    new Set(e.receipts).size !== e.receipts.length
+  )
     throw new Error('NO_LINEAGE')
   const active = await db.query(
     `SELECT patient_ref FROM public.consent_register WHERE tenant_id=$1 AND purpose='C4'
@@ -70,7 +74,11 @@ async function readApproval(db, actor, tier, period) {
        AND granted_at<=now() AND (expires_at IS NULL OR expires_at>now()) FOR SHARE`,
     [actor.tenant_id, e.receipts],
   )
-  if (new Set(active.rows.map((c) => c.patient_ref)).size !== e.receipts.length)
+  if (
+    active.rows.length !== e.receipts.length ||
+    active.rows.some((c) => !c.patient_ref) ||
+    new Set(active.rows.map((c) => c.patient_ref)).size !== e.receipts.length
+  )
     throw new Error('C4_STALE')
   return e
 }
@@ -119,11 +127,14 @@ export function releaseFor(store, actor, tier, body) {
     if (Number(spent.rows[0].used) + epsilon > 1) throw new Error('BUDGET_EXHAUSTED')
     const input =
       tier === 'T4'
-        ? await store.getEnclaveT4Cohorts(actor.org_id, period)
-        : await store.getEnclaveT5CategoryStats(actor.org_id, period)
+        ? await store.getEnclaveT4Cohorts(actor.org_id, period, db)
+        : await store.getEnclaveT5CategoryStats(actor.org_id, period, db)
     const values = tier === 'T4' ? input?.records : input?.category_stats
     if (
-      !values?.length ||
+      !Array.isArray(values) ||
+      !values.length ||
+      (tier === 'T4' ? input.payer_org_id : input.retailer_id) !== actor.org_id ||
+      (tier === 'T4' ? input.period_quarter : input.window) !== period ||
       input.approved_by !== e.approver ||
       input.prepared_by !== e.preparer ||
       createHash('sha256').update(JSON.stringify(values)).digest('hex') !== e.input_sha256
@@ -131,6 +142,18 @@ export function releaseFor(store, actor, tier, body) {
       throw new Error('INPUT_MISMATCH')
     }
     if (tier === 'T4' && values.length !== e.receipts.length) throw new Error('LINEAGE_MISMATCH')
+    if (
+      tier === 'T5' &&
+      values.some(
+        (cell) =>
+          !Number.isSafeInteger(cell.shopper_count) ||
+          cell.shopper_count > e.receipts.length ||
+          cell.shopper_count < e.min_cell_shoppers ||
+          !Number.isSafeInteger(cell.order_count) ||
+          cell.order_count < e.min_cell_orders,
+      )
+    )
+      throw new Error('LINEAGE_MISMATCH')
     const dto =
       tier === 'T4'
         ? projectEnclaveT4Report(

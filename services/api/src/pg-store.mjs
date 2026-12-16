@@ -1201,11 +1201,11 @@ export class PostgresTelemetryStore {
     )
   }
 
-  async getEnclaveT4Cohorts(payerOrgId, periodQuarter) {
-    const res = await this.pool.query(
+  async getEnclaveT4Cohorts(payerOrgId, periodQuarter, db = this.pool) {
+    const res = await db.query(
       `SELECT payer_org_id, period_quarter, records, prepared_by, approved_by
        FROM gold.enclave_t4_cohort_inputs
-       WHERE lower(payer_org_id) = lower($1) AND period_quarter = $2`,
+       WHERE payer_org_id = $1 AND period_quarter = $2 FOR SHARE`,
       [String(payerOrgId || ''), String(periodQuarter || '')],
     )
     return res.rows[0] || null
@@ -1230,12 +1230,12 @@ export class PostgresTelemetryStore {
     )
   }
 
-  async getEnclaveT5CategoryStats(retailerId, windowKey) {
+  async getEnclaveT5CategoryStats(retailerId, windowKey, db = this.pool) {
     const wKey = typeof windowKey === 'object' ? JSON.stringify(windowKey) : String(windowKey || '')
-    const res = await this.pool.query(
+    const res = await db.query(
       `SELECT retailer_id, window_key AS window, category_stats, prepared_by, approved_by
        FROM gold.enclave_t5_category_inputs
-       WHERE lower(retailer_id) = lower($1) AND window_key = $2`,
+       WHERE retailer_id = $1 AND window_key = $2 FOR SHARE`,
       [String(retailerId || ''), wKey],
     )
     return res.rows[0] || null

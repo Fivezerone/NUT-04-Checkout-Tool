@@ -208,12 +208,11 @@ describe('Wave 1 T-1.1 (RB-01, DD-9): /bff/edge/profile-token authentication & c
       const expectedJkt = computeJwkThumbprint(pubJwk)
       const endpointUrl = `${h.baseUrl}/bff/edge/profile-token`
 
-      const proof1 = createDpopProof(kp.privateKey, pubJwk, 'POST', endpointUrl)
-      const res1 = await fetch(endpointUrl, {
+      const redeem = () => fetch(endpointUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          DPoP: proof1,
+          DPoP: createDpopProof(kp.privateKey, pubJwk, 'POST', endpointUrl),
           Connection: 'close',
         },
         body: JSON.stringify({
@@ -222,26 +221,15 @@ describe('Wave 1 T-1.1 (RB-01, DD-9): /bff/edge/profile-token authentication & c
           c1_consent_ref: 'cr_rb01_legit',
         }),
       })
+      const [res1, refused] = (await Promise.all([redeem(), redeem()])).sort((a, b) => a.status - b.status)
+      expect([401, 403]).toContain(refused.status)
       expect(res1.status).toBe(200)
       const dto = await res1.json()
       const payload = JSON.parse(Buffer.from(dto.token.split('.')[1], 'base64url').toString('utf8'))
       expect(payload.cnf?.jkt).toBe(expectedJkt)
 
       // Single-use link_code replay must fail closed
-      const proof2 = createDpopProof(kp.privateKey, pubJwk, 'POST', endpointUrl)
-      const res2 = await fetch(endpointUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          DPoP: proof2,
-          Connection: 'close',
-        },
-        body: JSON.stringify({
-          link_code: code,
-          retailer_id: 'naivas',
-          c1_consent_ref: 'cr_rb01_legit',
-        }),
-      })
+      const res2 = await redeem()
       expect([401, 403]).toContain(res2.status)
     } finally {
       await h.close()

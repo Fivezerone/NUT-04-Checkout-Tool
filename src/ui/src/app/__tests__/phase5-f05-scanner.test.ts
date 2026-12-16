@@ -138,10 +138,11 @@ describe("F-05: NutriScanner class", () => {
 
   it("NutriScanner.rescan() resets seen/attempt state", () => {
     const rescanIdx = scSrc.indexOf("rescan()");
-    const rescanBody = scSrc.slice(rescanIdx, rescanIdx + 200);
+    const rescanBody = scSrc.slice(rescanIdx, scSrc.indexOf("\n  }", rescanIdx));
     expect(rescanBody).toContain("_seen");
     expect(rescanBody).toContain("_attempts");
     expect(rescanBody).toContain("_enqueueRoot");
+    expect(rescanBody.indexOf("_enqueueRoot")).toBeGreaterThan(rescanBody.indexOf("_pending.clear()"));
   });
 });
 

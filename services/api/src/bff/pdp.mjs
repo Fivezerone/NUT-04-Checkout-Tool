@@ -385,7 +385,7 @@ export class PolicyDecisionPoint {
         consentRef,
         requiredPurpose,
         Date.now(),
-        { subjectRef, tenantId },
+        { subjectRef, tenantId, recipientRef: requiredPurpose === 'C3' ? actor.org_id : null },
       )
       if (!active) {
         return {

@@ -57,13 +57,19 @@ describe('Phase P3: Validation Benchmarks, Segmentation, Recommender & Zone 4 En
       { a: 'PLATEAU', b: 'WORSENING' },
     ])
     expect(kappa).toBeGreaterThanOrEqual(0.65)
+    expect(computeCohensKappa([])).toBeNull()
+    expect(computeCohensKappa([{ a: 'stable', b: 'stable' }])).toBeNull()
   })
 
   it('evaluates all 500 entries from each tracked retailer (T-04)', () => {
     const top500 = runTop500RetailerRegression()
     expect(Object.keys(top500).sort()).toEqual(['carrefour', 'naivas', 'quickmart'])
     for (const result of Object.values(top500)) {
-      expect(result).toMatchObject({ sampled: 500, evaluated: 500 })
+      expect(result).toMatchObject({ sampled: 500, evaluated: 500, fairness_slices: { unknown_mass: 500 } })
+      const { graded, ungraded, coverage, confirmed } = result as Record<string, number>
+      expect(graded + ungraded).toBe(500)
+      expect(confirmed).toBeLessThanOrEqual(graded)
+      expect(coverage).toBe(graded / 500)
     }
   })
 

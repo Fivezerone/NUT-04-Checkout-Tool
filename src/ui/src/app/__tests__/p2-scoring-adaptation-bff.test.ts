@@ -24,22 +24,19 @@ describe('Phase P2: Adherence, Dynamic Adaptation, DQ Gates & Zero-Residue BFF',
   it('matches Spec §3.2 Adherence worked example (AS ~57.5, VS=0.28) and enforces C<0.70 suppression & cap<=50 (T-12)', () => {
     const worked = computeWeeklyAdherence({
       constraints: [
-        { nutrient: 'sodium_mg', weight: 0.4, max: 2000, h_k: 0.25 },
-        { nutrient: 'free_sugars_g', weight: 0.4, max: 25, h_k: 0.30 },
-        { nutrient: 'fibre_g', weight: 0.2, min: 30, h_k: 0.50 },
+        { nutrient: 'sodium_mg', weight: 0.5, max: 1500, h_k: 0.25 },
+        { nutrient: 'free_sugars_g', weight: 0.25, max: 36, h_k: 0.30 },
+        { nutrient: 'fibre_g', weight: 0.25, min: 25, h_k: 0.50 },
       ],
-      nutrientVariancesOverride: {
-        sodium_mg: 0.15,
-        free_sugars_g: 0.45,
-        fibre_g: 0.20,
-      },
+      intervalDaysD: 7,
+      items: [{ sku_id: 'example', spend_minor: 700, quantity: 7, matched: true, pack_mass_g: 100,
+        nutrients_per_100g: { sodium_mg: 2100, free_sugars_g: 30, fibre_g: 17 } }],
       previousEmaScore: 65,
       priorWeeklyScores: [60, 62, 64],
     })
     expect(worked.status).toBe('scored')
     expect(worked.composite_vs).toBe(0.28)
-    expect(worked.adherence_score_raw).toBeGreaterThanOrEqual(55.5)
-    expect(worked.adherence_score_raw).toBeLessThanOrEqual(58.0)
+    expect(Math.abs(worked.adherence_score_raw - 57.5)).toBeLessThanOrEqual(0.1)
 
     // Low spend coverage C < 0.70 suppresses score -> insufficient_data
     const lowCov = computeWeeklyAdherence({

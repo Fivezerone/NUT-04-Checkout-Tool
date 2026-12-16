@@ -20,6 +20,9 @@ export function recommendSwaps({
   limit = 3,
   now = Date.now(),
 } = {}) {
+  const validAllergens = (values) =>
+    Array.isArray(values) && values.every((a) => typeof a === 'string' && a.trim().length > 0)
+  if (!validAllergens(hardExclusions)) return []
   const valid = (p) =>
     p &&
     p.sku_id &&
@@ -35,14 +38,15 @@ export function recommendSwaps({
     Date.parse(p.price_expires_at) > now &&
     VERIFIED_STATES.has(p.review_state) &&
     Number.isFinite(p.fsa_points) &&
-    Array.isArray(p.allergens) &&
+    validAllergens(p.allergens) &&
     p.ingredients_verified === true &&
     p.match_verified === true
   if (!valid(originItem) || !Number.isSafeInteger(budgetMinor) || budgetMinor <= 0) return []
   const penalty = clinicalPenaltyFn ?? ((p) => p.fsa_points)
   const baseline = penalty(originItem)
   if (!Number.isFinite(baseline)) return []
-  const blocked = new Set(hardExclusions.map((s) => s.toLowerCase()))
+  const normalize = (s) => s.trim().toLowerCase()
+  const blocked = new Set(hardExclusions.map(normalize))
   const pressure = strictBudget || inflation28d >= 0.05
   const maxRatio = strictBudget ? 1 : 1.1
   const seen = new Set([originItem.sku_id])
@@ -56,12 +60,13 @@ export function recommendSwaps({
       item.pack_unit !== originItem.pack_unit ||
       item.in_stock !== true ||
       item.hard_constraints_passed !== true ||
-      item.allergens.some((a) => blocked.has(a.toLowerCase()))
+      item.allergens.some((a) => blocked.has(normalize(a)))
     )
       continue
     const pack = item.price_minor / originItem.price_minor
     const unit = (pack * originItem.pack_amount) / item.pack_amount
-    if (Math.max(pack, unit) > maxRatio || item.price_minor > budgetMinor) continue
+    if (!Number.isFinite(unit) || Math.max(pack, unit) > maxRatio || item.price_minor > budgetMinor)
+      continue
     const candidate = penalty(item)
     if (!Number.isFinite(candidate) || candidate >= baseline) continue
     const gain = Math.min(1, (baseline - candidate) / Math.max(1, Math.abs(baseline)))
@@ -113,7 +118,12 @@ export function compareBasketLine(row, products, lease, now = Date.now()) {
   const originItem = products.find(
     (p) => p.retailer === store && p.sku_id === String(row.retailerProductId),
   )
-  if (!originItem || originItem.price_minor !== row.unitPriceMinor || originItem.title !== row.name)
+  if (
+    !originItem ||
+    originItem.pack_unit !== 'g' ||
+    originItem.price_minor !== row.unitPriceMinor ||
+    originItem.title !== row.name
+  )
     return null
   const candidates = products
     .filter(

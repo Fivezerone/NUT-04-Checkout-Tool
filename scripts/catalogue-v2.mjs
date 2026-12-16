@@ -144,9 +144,15 @@ export async function packageCatalogues(folder) {
           SourceID: partner.evidence_sha256,
         }
         row.Packaging = { PackSizeUnit: partner.unit, PackSize: partner.amount }
-        row.Classification = { ...row.Classification, NutritionCategory: partner.category }
+        // A snapshot category override must not supersede the signed feed's category.
+        row.Classification = { NutritionCategory: partner.category, NOVA: row.Classification?.NOVA }
         if (Date.parse(price?.expires_at) > Date.now()) {
-          row.Price = { CurrentPriceKES: price.amount_minor / 100, ExpiresAt: price.expires_at }
+          row.Price = {
+            CurrentPriceKES: price.amount_minor / 100,
+            ExpiresAt: new Date(
+              Math.min(Date.parse(price.expires_at), Date.parse(partner.feed_expires_at)),
+            ).toISOString(),
+          }
         }
         feed.delete(store + '/' + sku)
       }
@@ -171,9 +177,7 @@ export async function packageCatalogues(folder) {
           price_minor: price.amount_minor,
           currency: price.currency,
           price_observed_at: price.observed_at,
-          price_expires_at: new Date(
-            Math.min(Date.parse(price.expires_at), Date.parse(partner.feed_expires_at)),
-          ).toISOString(),
+          price_expires_at: row.Price.ExpiresAt,
           pack_unit: partner.unit,
           pack_amount: partner.amount,
           review_state: partner.review_state,

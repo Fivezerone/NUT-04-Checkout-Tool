@@ -89,10 +89,8 @@ CMD ["npm", "run", "dev"]
 # ---------------------------------------------------------------------------
 FROM deps AS e2e
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
-RUN --mount=type=cache,target=/home/appuser/.npm,uid=1001,gid=1001 \
-    npm install -g knip@5 depcheck@1 madge@8 jscpd@4 \
-  && mkdir -p /opt/ms-playwright \
-  && npx --yes playwright install --with-deps chromium \
+RUN mkdir -p /opt/ms-playwright \
+  && ./node_modules/.bin/playwright install --with-deps chromium \
   && chmod -R a+rX /opt/ms-playwright
 
 COPY --chown=appuser:appgroup . .

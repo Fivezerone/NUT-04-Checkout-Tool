@@ -34,7 +34,8 @@ export function validateEvidence(envelope, env, now = Date.now()) {
         : kind === 'capacity'
           ? qualifyCapacity(value.plan, measures)
           : shadowEvaluation(measures)
-    const review = summary.day90 === true || summary.ready === true || summary.status === 'review'
+    const review =
+      summary.reviewReady === true || summary.ready === true || summary.status === 'review'
     return {
       value,
       digest,

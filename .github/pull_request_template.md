@@ -7,7 +7,7 @@
 ## 2. Issue / Architecture Decision Reference
 
 - Fixes Issue: #
-- Corresponds to ADR: [ADR-00X](docs/adr/00X-title.md) (or None)
+- Related [architecture decision](../docs/ARCHITECTURE.md) or [roadmap ticket](../docs/ROADMAP.md)
 
 ---
 
@@ -17,8 +17,8 @@ Before submitting, verify that this change satisfies all repository architectura
 
 ### Golden Paths & Anti-Patterns Compliance
 
-- [ ] **Golden Paths Followed:** I have consulted [docs/architecture/golden-paths.md](docs/architecture/golden-paths.md) and adhered to the approved implementation pattern.
-- [ ] **Anti-Patterns Avoided:** I have verified against [docs/architecture/anti-patterns.md](docs/architecture/anti-patterns.md) that this PR re-introduces ZERO banned patterns:
+- [ ] **Golden Paths Followed:** I have consulted [system boundaries](../docs/ARCHITECTURE.md) and adhered to the approved implementation pattern.
+- [ ] **Anti-Patterns Avoided:** I have verified against [engineering rules](../AGENTS.md) that this PR re-introduces ZERO banned patterns:
   - [ ] No host-level tool execution (Rule R4 followed).
   - [ ] No hardcoded patient PII, clinician IDs, real phone numbers, or real hospital names (Rule R5 & Stage B).
   - [ ] No `@supabase/*` imports, variables, or dependencies (ADR-001).
@@ -47,6 +47,6 @@ I have executed `.\bin\nut.ps1 ci` (or `./bin/nut ci`) and confirmed that all 12
 
 ### Documentation & Living Blueprints
 
-- [ ] **Living Blueprints Updated:** If this PR alters system boundaries, data contracts, or workflows, I have updated the corresponding files in [docs/architecture/](docs/architecture/) and [docs/operations/](docs/operations/).
-- [ ] **New ADR Added:** If this PR introduces a significant new library, pattern shift, or database table, an ADR has been added to [docs/adr/](docs/adr/).
+- [ ] **Living Blueprints Updated:** If this PR alters system boundaries, data contracts, or workflows, I have updated the corresponding files in [architecture](../docs/ARCHITECTURE.md) and [operations](../docs/operations/).
+- [ ] **New ADR Added:** If this PR introduces a significant new library, pattern shift, or database table, an ADR has been added to [shared architecture](../docs/ARCHITECTURE.md).
 - [ ] **Cleanup Ledger:** If this PR replaces or decommissions code, I have deleted the superseded code and documented it in the PR description.

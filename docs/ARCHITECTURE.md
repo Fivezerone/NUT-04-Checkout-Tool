@@ -1,0 +1,57 @@
+# Shared architecture
+
+Two clients read packaged product data locally. The clinic administration dashboard (CAD) is a separate web application. The API controls clinical records, device linking, uploads and reports. Public lookup must remain usable when a link expires.
+
+## Product identity and validation
+
+1. [The packager](../scripts/catalogue-v2.mjs) reads `src/extension/data/{naivas,carrefour,quickmart}_products.json`. It normalizes line endings before checking each SHA-256 digest. Missing or changed files fail the build. Review the input and digest together for any refresh.
+2. Key rows by retailer and `Identity.ProductID`. Count occurrences across the entire store before sampling. Quarantine every row for a colliding ID. A name match alone cannot repair an identity collision.
+3. Optional enrichment requires `NUT_APPROVED_FEED` pointing to a signed `CanonicalProduct/2` envelope and `NUT_FEED_PUBLIC_KEY`. [Signature verification](../scripts/signed-input.mjs) operates on the exact document string. Check evidence hashes, identity, units, review state and price validity. Unresolved partner SKUs fail packaging. Never put private signing keys in a build context.
+4. [Grading](../src/ui/src/app/lib/db/grading.ts) normalizes input and calls the [category scoring kernel](../src/extension/engine/fsa-nps.js). A calculated score and permission to display a grade are separate decisions. Conflicting bases, incompatible unit wrappers or contradictory water classification must suppress unsafe results. Preserve missing values separately from measured zero.
+5. The Chrome package contains retailer JSON, `comparisons.json` and `catalogue-lock.json` with input/output digests, row counts, grades and quarantined IDs. [Android generation](../scripts/build-android-catalogue.mjs) uses the same pass to create a flat asset. The app reads the resulting grade. It does not independently recompute the browser score.
+
+| Android asset fields                                                   | Contract                                                                                                                        |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `retailer`, `product_id`, `product_name`, `normalized_name`, `gtin`    | Store-scoped identity, display name, search key and optional barcode                                                            |
+| `nutriscore_grade`, `score`, `category`, `pack_size_unit`              | Suppressed grades become `UNKNOWN` with a null score. A pack unit alone gives no mass.                                          |
+| `current_price_kes`, `expires_at`                                      | Android shows a positive price only before expiry. Comparison records use KES minor units and explicit pack amounts.            |
+| `sodium_mg`, `sugars_g`, `sat_fat_g`, `potassium_mg`, `verified_solid` | Compare eligible solids against matching per-100-g bounds. The asset also emits `saturated_fat_g`. Keep daily targets separate. |
+
+The [validation suite](../scripts/verify-validation-suite.mjs) measures the first 500 rows per store including incomplete rows. It cannot establish current market prices, representative coverage or clinical accuracy. See [measured results](PROJECT_STATUS.md).
+
+## Clients and service boundaries
+
+| Boundary                | Implementation                                                                                                                                                                 | State and responsibility                                                                                                                                                                                                           |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Retailer page           | [Content script](../src/extension/content.js), [scanner](../src/extension/scanner.js), `src/extension/adapters/`                                                               | Identify cards, scope async replies to the current card and isolate badges in closed Shadow DOM. Skip sensitive paths and leave retailer actions available.                                                                        |
+| Chrome extension origin | [Worker](../src/extension/background.js), [database bundle](../src/extension/db.js), `src/ui/src/app/`                                                                         | Manifest V3 worker and packaged Preact pages share IndexedDB `nut04-nutriscore` v19. Product cache, ledger, settings, matching index and pending telemetry outlive a worker wake.                                                  |
+| Android application     | [MainActivity](../android/app/src/main/kotlin/ke/co/nutriscore/android/MainActivity.kt), [BasketVault](../android/app/src/main/kotlin/ke/co/nutriscore/android/BasketVault.kt) | Read `catalogue.json`, hold the care lease in memory and encrypt quantity maps locally. A user-declared purchase has no retailer confirmation.                                                                                     |
+| Clinic and edge         | [Caddy](../infra/caddy/Caddyfile), [CAD](../src/ui/src/cad/), [BFF](../services/api/src/bff/router.mjs)                                                                        | Caddy routes `/cad/*` to the UI, `/auth/*` to Keycloak, `/bff/*` and `/v1/*` plus their `/api` aliases to the API, and remaining `/api/*` to PostgREST. Authenticate and authorize on the server even when the UI hides an action. |
+| Persistence             | [Clinical repository](../services/api/src/clinical-repository.mjs), [migrations](../db/migrations/), [store](../services/api/src/pg-store.mjs)                                 | PostgreSQL stores revisions, receipts, reviews and outbox records. Compile from stored facts and the active care receipt. Check the tenant and treatment relationship on restricted connections.                                   |
+
+## Device and consent flow
+
+1. Pair with a single-use link and active C1 reference. [Exchange](../services/api/src/exchange/token-service.mjs) and [Android proof](../android/app/src/main/kotlin/ke/co/nutriscore/android/DeviceLink.kt) bind the proof to the request and device. Issue separate credentials per surface and retailer.
+2. Verify the Ed25519 signature, issuer, audience, time window, device thumbprint and revocation list. `Dietary_Profile_Token/2` carries numeric limits without a diagnosis. The token lifetime is at most 900 seconds and the usable lease at most 300 seconds. Renew manually. Remove personalized advice when validation fails.
+3. [Consent checks](../services/api/src/consent-register.mjs) distinguish C1 care, C2 shopping uploads, C3 named payer access and C4 aggregate use. Never infer one purpose from another. Recheck tenant, recipient, expiry and withdrawal when acting.
+4. The [browser queue](../src/ui/src/app/lib/db/telemetry.ts) and [gateway](../services/api/src/telemetry-gateway.mjs) handle signed events and receipts. Withdrawing C2 must stop uploads and purge pending work independently of C1. Browser shopping history has a 90-day ceiling. Android prunes old local records on vault reads. Server schedules need separate review.
+
+## Authority and audit
+
+[The registry](../config/rbac/registry.json) defines 18 human roles, 11 service identities and 18 incompatible pairs. Change the registry first, regenerate with `npm run generate:rbac` inside the toolchain and review the policy and realm diff. [Policy](../policy/authz.rego), [decision point](../services/api/src/bff/pdp.mjs) and database row policies enforce different boundaries.
+
+- Evaluate the actor, resource zone, subject and tenant for each request. In shadow mode the configured evaluator still decides. Compare decisions by route group before enforcing OPA. Deny on evaluator failure in enforce mode. Static route coverage cannot establish runtime parity.
+- Tenant switching requires a stepped-up operator session, `tenantId` and `approvalRef`. The trusted provider must atomically consume an unexpired approval bound to requester, session, source and destination. A submitted approver object has no authority. Audit before switching. The test provider does not establish production integration.
+- Separate clinical signing, catalogue review, billing, compliance and commercial access. Keep adaptation advisory. Require independent approval for emergency reads, at most four hours of access and review within 24 hours. Verify separate retail and payer key custody and distinct quorum seats.
+- Preserve append-only audit history for grants and denials. Use [incident procedures](operations/rollback-procedures.md) on chain failures, unauthorized egress or missing evidence. Never repair a broken sequence by editing ledger rows.
+
+## Imports and outputs
+
+The optional `jobs` profile requires explicit credentials and external read-only input directories. Run only against an authorized isolated target. [Compose](../compose.yaml) wires the following inputs.
+
+| Job        | Contract and configuration                                                                                                                                                                                                                                                                                                                 |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `orders`   | `NUT_EVIDENCE_DIR` holds `products.json` and `orders.json` (`VerifiedOrders/2`). Supply `NUT_JOB_DATABASE_URL`, `NUT_IMPORT_TENANT`, `NUT_ORDER_PUBLIC_KEY` and `NUT_FEED_PUBLIC_KEY`. [Order import](../services/api/src/pipelines/order-import.mjs) checks receipt and event lineage and versions corrections. One batch is the default. |
+| `evidence` | `NUT_APPROVAL_DIR/record.json`, `NUT_EVIDENCE_DATABASE_URL` and the tenant feed the [validator](../scripts/evidence.mjs). `Evaluation/2` uses `NUT_EVALUATOR_PUBLIC_KEY`. `ReleaseApproval/2` uses `NUT_RELEASE_PUBLIC_KEY`. `Statement/2` needs separate finance and countersigning keys over identical bytes.                            |
+
+Keep raw event intake (Bronze), reconciled orders (Silver) and derived measures (Gold) separate. [Reports](../services/api/src/analytics/releases.mjs) require recipient, quarter, lineage, purpose and budget checks. The provisional charge is ε = 0.25 per new artifact, capped at 1 per tenant per calendar year. Recheck authorization before reusing an artifact. Direct raw commercial reporting is excluded. [Remaining validation](ROADMAP.md) includes independent privacy review and concurrent database enforcement.

@@ -18,7 +18,7 @@ Every AI agent and human engineer modifying this repository MUST obey these 6 pr
   - **Windows (PowerShell):** `.\bin\nut.ps1 <verb>` (e.g., `.\bin\nut.ps1 opa test policy/ -v`) or `docker compose exec toolchain ...`
   - **POSIX (Linux/macOS):** `./bin/nut <verb>` or `docker compose exec toolchain ...`
 - _Single Host Exception:_ Loading the unpacked extension in Chrome Developer Mode (`chrome://extensions` → `./dist/extension`).
-- _See:_ [ADR-002](docs/adr/002-docker-exclusive-build.md) & [Golden Path 6](docs/architecture/golden-paths.md).
+- _See:_ [Docker and build procedure](docs/chrome-extension/DEVELOPMENT.md).
 
 ### Rule 2: Zero Hardcoded Patient PII or Clinic Identifiers (Rule R5 & Stage B)
 
@@ -26,7 +26,7 @@ Every AI agent and human engineer modifying this repository MUST obey these 6 pr
 - Always initialize arrays with empty literals (`[]`) and render neutral empty/loading states.
 - For test fixtures, use synthetic identifiers (e.g., `patient-test-01`, domain `@example.test`).
 - _Enforced by:_ `node scripts/check-no-hardcoded-data.mjs` (pre-build) and `node scripts/check-no-fixtures-in-dist.mjs` (post-build).
-- _See:_ [ADR-009](docs/adr/009-elimination-hardcoded-pii-ci-guards.md) & [Anti-Patterns](docs/architecture/anti-patterns.md).
+- _See:_ [Data boundaries and evidence](docs/ARCHITECTURE.md).
 
 ### Rule 3: Zero Supabase Dependencies (ADR-001)
 
@@ -36,7 +36,7 @@ Every AI agent and human engineer modifying this repository MUST obey these 6 pr
   - REST API: PostgREST 12.2.3 on `/api/*` enforcing Row Level Security.
   - Gateway: Caddy 2.9.1 on `:8080` (HTTP) and `:8443` (internal TLS).
 - **NEVER** re-introduce `@supabase/*` packages, `supabase/` folders, or `VITE_SUPABASE_*` environment variables.
-- _See:_ [ADR-001](docs/adr/001-decommission-supabase.md).
+- _See:_ [Service boundaries](docs/ARCHITECTURE.md).
 
 ### Rule 4: Dietary Profile Token (DPT) Privacy & Fail-Closed Safety (ADR-010)
 
@@ -44,20 +44,20 @@ Every AI agent and human engineer modifying this repository MUST obey these 6 pr
 - Tokens must contain ONLY dimensionless numerical thresholds from `ALLOWLISTED_KEYS` (e.g., `sodium_mg_per_100g_max`).
 - **Fail-Closed on Swaps:** Never recommend a swap candidate product unless its nutritional fields are verified (`review_state >= ESTIMATED`).
 - **Conservative Banding:** Never round upper nutritional limits upward (a 500mg ceiling must never become 600mg).
-- _See:_ [ADR-010](docs/adr/010-dietary-profile-token-cryptography.md) & [Data Flow](docs/architecture/data-flow.md).
+- _See:_ [Device and consent flow](docs/ARCHITECTURE.md).
 
 ### Rule 5: Immutable WORM Audit Ledger & RLS (ADR-008 & ADR-012)
 
 - All multi-tenant tables in `iam`, `clinical`, `exchange`, and `commercial` MUST enforce Row Level Security (`FORCE ROW LEVEL SECURITY`) checking `app_private.claims()->>'tenant_id'`.
 - All application roles must be created with `NOLOGIN NOBYPASSRLS`.
 - **NEVER** execute `UPDATE`, `DELETE`, or `TRUNCATE` against `audit.ledger` or `clinical.clinical_records`. All audit events are append-only with SHA-256 hash chaining.
-- _See:_ [ADR-008](docs/adr/008-multi-tenant-cad-identity.md) & [ADR-012](docs/adr/012-append-only-worm-audit-chain.md).
+- _See:_ [Authority and audit](docs/ARCHITECTURE.md).
 
 ### Rule 6: 90-Day (3-Month) Device Storage Ceiling (ADR-005)
 
 - IndexedDB shopping ledger entries older than 90 days are purged daily by the `ledger-retention` alarm.
 - UI timeline models strictly limit query ranges to: `today`, `week`, `month`, and `3months`. Multi-year queries (`year`, `all`) are banned.
-- _See:_ [ADR-005](docs/adr/005-retention-policy.md).
+- _See:_ [Retention and incident review](docs/compliance/dpia/DPIA-draft.md).
 
 ---
 
@@ -65,18 +65,18 @@ Every AI agent and human engineer modifying this repository MUST obey these 6 pr
 
 When you are asked to touch a part of the codebase, consult these authoritative documents first:
 
-| Area of Codebase              | Target Directories                                     | Required Reading Before Editing                                                                                                                                                                                               |
-| ----------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Chrome Extension Engine**   | `src/extension/`                                       | [ADR-003](docs/adr/003-oidc-extension-signin.md), [ADR-004](docs/adr/004-side-panel-permission.md), [System Overview](docs/architecture/system-overview.md)                                                                   |
-| **Retailer Adapters**         | `src/extension/adapters/`                              | [ADR-013](docs/adr/013-retailer-adapters-dom-resilience.md), [Golden Path 3](docs/architecture/golden-paths.md#golden-path-3-adding-or-updating-a-supermarket-retailer-adapter)                                               |
-| **Shopper UI & Primitives**   | `src/ui/src/app/`                                      | [ADR-011](docs/adr/011-three-tier-design-tokens-ui-separation.md), [Golden Path 4](docs/architecture/golden-paths.md#golden-path-4-creating-a-ui-component-or-cad-view)                                                       |
-| **Clinic Admin Dashboard**    | `src/ui/src/cad/`                                      | [ADR-008](docs/adr/008-multi-tenant-cad-identity.md), [ADR-011](docs/adr/011-three-tier-design-tokens-ui-separation.md), [System Overview](docs/architecture/system-overview.md)                                              |
-| **Shared Contracts & Crypto** | `src/shared/`                                          | [ADR-010](docs/adr/010-dietary-profile-token-cryptography.md), [Data Flow](docs/architecture/data-flow.md)                                                                                                                    |
-| **Database & Migrations**     | `db/migrations/`, `db/seeds/`                          | [ADR-005](docs/adr/005-retention-policy.md), [ADR-007](docs/adr/007-migration-tool-dbmate.md), [Golden Path 2](docs/architecture/golden-paths.md#golden-path-2-modifying-database-schemas-via-dbmate)                         |
-| **API Microservice**          | `services/api/`                                        | [ADR-001](docs/adr/001-decommission-supabase.md), [Golden Path 1](docs/architecture/golden-paths.md#golden-path-1-adding-or-modifying-a-backend-api-endpoint)                                                                 |
-| **Gateway & Routing**         | `infra/caddy/`                                         | [ADR-006](docs/adr/006-gateway-caddy.md), [System Overview](docs/architecture/system-overview.md)                                                                                                                             |
-| **Identity, RBAC & Policy**   | `config/rbac/`, `policy/`, `infra/keycloak-realm.json` | [ADR-015](docs/adr/015-zero-trust-rbac-registry.md), [ADR-016](docs/adr/016-opa-pep-and-edge-auth.md), [ADR-017](docs/adr/017-break-glass-and-quorum-custody.md), [ADR-018](docs/adr/018-manifest-lock-and-zone-isolation.md) |
-| **CI, Toolchain & Docker**    | `docker/`, `compose.yaml`, `bin/`                      | [ADR-002](docs/adr/002-docker-exclusive-build.md), [Environment Runbook](docs/operations/environment-runbook.md)                                                                                                              |
+| Area of Codebase              | Target Directories                                     | Required Reading Before Editing                                                                            |
+| ----------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| **Chrome Extension Engine**   | `src/extension/`                                       | [Shared architecture](docs/ARCHITECTURE.md), [Chrome development](docs/chrome-extension/DEVELOPMENT.md)    |
+| **Retailer Adapters**         | `src/extension/adapters/`                              | [Shared architecture](docs/ARCHITECTURE.md), [Chrome development](docs/chrome-extension/DEVELOPMENT.md)    |
+| **Shopper UI & Primitives**   | `src/ui/src/app/`                                      | [Shared architecture](docs/ARCHITECTURE.md), [Chrome development](docs/chrome-extension/DEVELOPMENT.md)    |
+| **Clinic Admin Dashboard**    | `src/ui/src/cad/`                                      | [Shared architecture](docs/ARCHITECTURE.md), [Acceptance criteria](docs/ROADMAP.md)                        |
+| **Shared Contracts & Crypto** | `src/shared/`                                          | [Shared architecture](docs/ARCHITECTURE.md), [Acceptance criteria](docs/ROADMAP.md)                        |
+| **Database & Migrations**     | `db/migrations/`, `db/seeds/`                          | [Shared architecture](docs/ARCHITECTURE.md), [Environment runbook](docs/operations/environment-runbook.md) |
+| **API Microservice**          | `services/api/`                                        | [Shared architecture](docs/ARCHITECTURE.md), [Acceptance criteria](docs/ROADMAP.md)                        |
+| **Gateway & Routing**         | `infra/caddy/`                                         | [Shared architecture](docs/ARCHITECTURE.md), [Environment runbook](docs/operations/environment-runbook.md) |
+| **Identity, RBAC & Policy**   | `config/rbac/`, `policy/`, `infra/keycloak-realm.json` | [Shared architecture](docs/ARCHITECTURE.md), [Acceptance criteria](docs/ROADMAP.md)                        |
+| **CI, Toolchain & Docker**    | `docker/`, `compose.yaml`, `bin/`                      | [Shared architecture](docs/ARCHITECTURE.md), [Environment runbook](docs/operations/environment-runbook.md) |
 
 ---
 
@@ -106,7 +106,7 @@ Before you claim any task is complete or push a commit, you MUST execute the con
 10. `npm run check:routes` — 100% route PEP coverage (`0` unguarded routes).
 11. `npm run check:rls` — `FORCE ROW LEVEL SECURITY` and `NOLOGIN NOBYPASSRLS` zone DB roles intact.
 12. `npm run check:census` — Zero retired legacy role slugs (`super_admin`, `tenant_admin`, etc.) in runtime/config surfaces.
-13. `npm run check:opa` — Pinned OPA `1.4.2` syntax check & `policy/` Rego test suite passes (`60/60`).
+13. `npm run check:opa` — Pinned OPA `1.4.2` syntax check and all `policy/` Rego tests pass.
 14. `npm run check:syntax` — Extension & backend syntax checks pass.
 15. `npm run format:check` — Prettier code formatting verified.
 16. `npm run lint` — ESLint passes with 0 errors.

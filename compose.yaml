@@ -387,6 +387,7 @@ services:
       target: e2e
     profiles: [e2e]
     # Both suites create their own loopback fixture servers.
+    network_mode: none
     environment:
       <<: *common-env
       VITE_API_URL: https://api.nutriscore.co.ke/api
@@ -395,7 +396,7 @@ services:
       CI: 'true'
     volumes:
       - ./e2e/results:/app/e2e/results
-    command: ['sh', '-ec', 'npm run build && npx playwright test']
+    command: ['sh', '-ec', 'npm run build && ./node_modules/.bin/playwright test']
 
 # ---------------------------------------------------------------------------
 # Volumes

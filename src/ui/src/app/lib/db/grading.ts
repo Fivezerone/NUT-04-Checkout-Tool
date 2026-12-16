@@ -188,13 +188,16 @@ function putInCache(key: string, val: ItemEvaluation): void {
 
 // ── Canonicalisation & Gate ──────────────────────────────────────────────────
 
-function parseNumber(val: any): number | null {
+function parseNumber(val: any, unit: "G" | "MG" | "KJ" | "Kcal" | "%" = "G"): number | null {
   if (val === null || val === undefined || val === "") return null;
   if (typeof val === "object" && val !== null) {
-    if ("ValueMG" in val) return parseNumber(val.ValueMG);
-    if ("ValueG" in val) return parseNumber(val.ValueG);
-    if ("ValueKcal" in val) return parseNumber(val.ValueKcal);
-    if ("value" in val) return parseNumber(val.value);
+    // A quantity wrapper must describe the same unit as its parent field.
+    for (const key of ["unit", "Unit"]) {
+      if (key in val && String(val[key]).trim().toLowerCase() !== unit.toLowerCase()) return null;
+    }
+    const keys = Object.keys(val).filter((key) => /^value/i.test(key));
+    if (keys.length !== 1 || (keys[0] !== "value" && keys[0] !== "Value" + unit)) return null;
+    val = val[keys[0]];
   }
   if (typeof val !== "number" && typeof val !== "string") return null;
   if (typeof val === "string" && !/^\d+(?:\.\d+)?$/.test(val.trim())) return null;
@@ -221,8 +224,8 @@ export function canonicalise(record: any): NutrientVector {
   const identity = record.Identity || {};
   const safety = record.Safety || {};
 
-  let energyKj = parseNumber(n.EnergyKJ ?? n.energy_kj ?? n.energyKj);
-  let energyKcal = parseNumber(n.EnergyKcal ?? n.energy_kcal ?? n.energyKcal);
+  let energyKj = parseNumber(n.EnergyKJ ?? n.energy_kj ?? n.energyKj, "KJ");
+  let energyKcal = parseNumber(n.EnergyKcal ?? n.energy_kcal ?? n.energyKcal, "Kcal");
   if (energyKj === null && energyKcal !== null) {
     energyKj = energyKcal / KJ_TO_KCAL_FACTOR;
   } else if (energyKcal === null && energyKj !== null) {
@@ -235,11 +238,11 @@ export function canonicalise(record: any): NutrientVector {
   const carbsG = parseNumber(n.CarbohydratesG ?? n.carbs_g ?? n.carbsG ?? n.Carbohydrates);
   const proteinG = parseNumber(n.ProteinG ?? n.protein_g ?? n.proteinG ?? n.Protein);
   const fibreG = parseNumber(n.FibreG ?? n.fibre_g ?? n.fibreG ?? n.Fibre);
-  const fvlPct = parseNumber(n.FVL?.Percentage ?? n.fvl_pct ?? n.fvlPct);
+  const fvlPct = parseNumber(n.FVL?.Percentage ?? n.fvl_pct ?? n.fvlPct, "%");
 
-  const rawSodium = n.SodiumMG ?? n.sodium_mg ?? n.sodiumMg ?? n.Sodium?.ValueMG ?? n.Sodium;
+  const rawSodium = n.SodiumMG ?? n.sodium_mg ?? n.sodiumMg ?? n.Sodium;
   const rawSalt = n.SaltG ?? n.salt_g ?? n.saltG ?? n.Salt;
-  const sMg = parseNumber(rawSodium);
+  const sMg = parseNumber(rawSodium, "MG");
   const saltG = parseNumber(rawSalt);
 
   let sodiumMg: number | null = null;
@@ -262,11 +265,13 @@ export function canonicalise(record: any): NutrientVector {
     sodiumDerivedFromSalt = true;
   }
 
-  const potassiumMg = parseNumber(n.PotassiumMG ?? n.potassium_mg ?? n.potassiumMg);
-  const phosphorusMg = parseNumber(n.PhosphorusMG ?? n.phosphorus_mg ?? n.phosphorusMg);
+  const potassiumMg = parseNumber(n.PotassiumMG ?? n.potassium_mg ?? n.potassiumMg, "MG");
+  const phosphorusMg = parseNumber(n.PhosphorusMG ?? n.phosphorus_mg ?? n.phosphorusMg, "MG");
 
   const unit = String(pkg.PackSizeUnit || record.packSizeUnit || record.sizeUnit || "").trim().toLowerCase();
   const liquid = unit === "ml" || unit === "l" || unit === "cl";
+  const basisConflict = (basis === "per_100g" && liquid) ||
+    (basis === "per_100ml" && ["g", "kg", "mg"].includes(unit));
   const servingG = parseNumber(pkg.ServingSizeG || record.ServingSizeG || record.servingSizeG);
 
   let allergens: string[] | undefined = undefined;
@@ -295,6 +300,7 @@ export function canonicalise(record: any): NutrientVector {
     phosphorusMg,
     allergens,
     liquid,
+    basisConflict,
     servingG,
   };
 }
@@ -336,7 +342,8 @@ export function gateNutrients(record: any, vec: NutrientVector): {
     const value = vec[key as keyof NutrientVector];
     return typeof value === "number" && (!Number.isFinite(value) || value < bounds.min || value > bounds.max);
   });
-  const g1 = plausibleFields.length > 0 && !componentInvalid && !invalid && !vec.sodiumSaltInconsistent;
+  const g1 = plausibleFields.length > 0 && !componentInvalid && !invalid &&
+    !vec.sodiumSaltInconsistent && !vec.basisConflict;
   const g2 = g1 && missing.length === 0;
   if (!g1) missing.push("invalid_or_inconsistent");
 
@@ -598,6 +605,10 @@ export function computeGradeFromProduct(
   }
   const category = resolveFsaCategory(p?.Classification ?? {});
   const isWater = category === "WATER" || p?.Classification?.NutritionCategory === "Water";
+  if (isWater && (vec.energyKj !== 0 || vec.sugarsG !== 0 || vec.satFatG !== 0 ||
+      (category !== "WATER" && category !== "BEVERAGE"))) {
+    return { grade: "UNKNOWN", status: "insufficient_data", plausibleFields, missing: ["water_identity"] };
+  }
   if (!gate.g2 || !["HIGH_CONFIDENCE", "VERIFIED", "ESTIMATED"].includes(review) ||
       !category || !["GENERAL_FOOD", "CHEESE", "RED_MEAT", "BEVERAGE", "ADDED_FAT", "WATER"].includes(category)) {
     return { grade: "UNKNOWN", status: p ? "insufficient_data" : "not_attempted",

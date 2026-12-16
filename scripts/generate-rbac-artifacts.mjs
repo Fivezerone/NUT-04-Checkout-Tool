@@ -43,6 +43,10 @@ export async function buildGeneratedArtifacts() {
   const policyData = {
     nutriscore: {
       permissions: permissionsMap,
+      org_kind_by_role: orgKindByRole,
+      zones: Object.fromEntries(
+        Object.entries(registry.resources).map(([resource, def]) => [resource, def.zone]),
+      ),
     },
   }
   const dataJsonRaw = await formatCode(

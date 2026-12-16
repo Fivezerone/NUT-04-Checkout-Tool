@@ -530,22 +530,26 @@ var NutriScoreDB = (() => {
     limit = 3,
     now = Date.now()
   } = {}) {
-    const valid = (p) => p && p.sku_id && p.category && p.retailer && p.currency === "KES" && Number.isSafeInteger(p.price_minor) && p.price_minor > 0 && Number.isFinite(p.pack_amount) && p.pack_amount > 0 && ["g", "ml"].includes(p.pack_unit) && Date.parse(p.price_observed_at) <= now && Date.parse(p.price_expires_at) > now && VERIFIED_STATES.has(p.review_state) && Number.isFinite(p.fsa_points) && Array.isArray(p.allergens) && p.ingredients_verified === true && p.match_verified === true;
+    const validAllergens = (values) => Array.isArray(values) && values.every((a) => typeof a === "string" && a.trim().length > 0);
+    if (!validAllergens(hardExclusions)) return [];
+    const valid = (p) => p && p.sku_id && p.category && p.retailer && p.currency === "KES" && Number.isSafeInteger(p.price_minor) && p.price_minor > 0 && Number.isFinite(p.pack_amount) && p.pack_amount > 0 && ["g", "ml"].includes(p.pack_unit) && Date.parse(p.price_observed_at) <= now && Date.parse(p.price_expires_at) > now && VERIFIED_STATES.has(p.review_state) && Number.isFinite(p.fsa_points) && validAllergens(p.allergens) && p.ingredients_verified === true && p.match_verified === true;
     if (!valid(originItem) || !Number.isSafeInteger(budgetMinor) || budgetMinor <= 0) return [];
     const penalty = clinicalPenaltyFn ?? ((p) => p.fsa_points);
     const baseline = penalty(originItem);
     if (!Number.isFinite(baseline)) return [];
-    const blocked = new Set(hardExclusions.map((s) => s.toLowerCase()));
+    const normalize = (s) => s.trim().toLowerCase();
+    const blocked = new Set(hardExclusions.map(normalize));
     const pressure = strictBudget || inflation28d >= 0.05;
     const maxRatio = strictBudget ? 1 : 1.1;
     const seen = /* @__PURE__ */ new Set([originItem.sku_id]);
     const results = [];
     for (const item of candidates) {
-      if (!valid(item) || seen.has(item.sku_id) || item.category !== originItem.category || item.retailer !== originItem.retailer || item.pack_unit !== originItem.pack_unit || item.in_stock !== true || item.hard_constraints_passed !== true || item.allergens.some((a) => blocked.has(a.toLowerCase())))
+      if (!valid(item) || seen.has(item.sku_id) || item.category !== originItem.category || item.retailer !== originItem.retailer || item.pack_unit !== originItem.pack_unit || item.in_stock !== true || item.hard_constraints_passed !== true || item.allergens.some((a) => blocked.has(normalize(a))))
         continue;
       const pack = item.price_minor / originItem.price_minor;
       const unit = pack * originItem.pack_amount / item.pack_amount;
-      if (Math.max(pack, unit) > maxRatio || item.price_minor > budgetMinor) continue;
+      if (!Number.isFinite(unit) || Math.max(pack, unit) > maxRatio || item.price_minor > budgetMinor)
+        continue;
       const candidate = penalty(item);
       if (!Number.isFinite(candidate) || candidate >= baseline) continue;
       const gain = Math.min(1, (baseline - candidate) / Math.max(1, Math.abs(baseline)));
@@ -577,7 +581,7 @@ var NutriScoreDB = (() => {
     const originItem = products.find(
       (p) => p.retailer === store && p.sku_id === String(row.retailerProductId)
     );
-    if (!originItem || originItem.price_minor !== row.unitPriceMinor || originItem.title !== row.name)
+    if (!originItem || originItem.pack_unit !== "g" || originItem.price_minor !== row.unitPriceMinor || originItem.title !== row.name)
       return null;
     const candidates = products.filter(
       (p) => p.retailer === store && p.category === originItem.category && ["A", "B"].includes(p.grade) && Array.isArray(p.allergens) && p.allergens.length === 0 && Object.entries(lease.bounds).every(([key, ceiling]) => {
@@ -1014,13 +1018,15 @@ var NutriScoreDB = (() => {
     }
     evaluationLruCache.set(key, val);
   }
-  function parseNumber(val) {
+  function parseNumber(val, unit = "G") {
     if (val === null || val === void 0 || val === "") return null;
     if (typeof val === "object" && val !== null) {
-      if ("ValueMG" in val) return parseNumber(val.ValueMG);
-      if ("ValueG" in val) return parseNumber(val.ValueG);
-      if ("ValueKcal" in val) return parseNumber(val.ValueKcal);
-      if ("value" in val) return parseNumber(val.value);
+      for (const key of ["unit", "Unit"]) {
+        if (key in val && String(val[key]).trim().toLowerCase() !== unit.toLowerCase()) return null;
+      }
+      const keys = Object.keys(val).filter((key) => /^value/i.test(key));
+      if (keys.length !== 1 || keys[0] !== "value" && keys[0] !== "Value" + unit) return null;
+      val = val[keys[0]];
     }
     if (typeof val !== "number" && typeof val !== "string") return null;
     if (typeof val === "string" && !/^\d+(?:\.\d+)?$/.test(val.trim())) return null;
@@ -1057,8 +1063,8 @@ var NutriScoreDB = (() => {
     const pkg = record.Packaging || {};
     const identity = record.Identity || {};
     const safety = record.Safety || {};
-    let energyKj = parseNumber(n.EnergyKJ ?? n.energy_kj ?? n.energyKj);
-    let energyKcal = parseNumber(n.EnergyKcal ?? n.energy_kcal ?? n.energyKcal);
+    let energyKj = parseNumber(n.EnergyKJ ?? n.energy_kj ?? n.energyKj, "KJ");
+    let energyKcal = parseNumber(n.EnergyKcal ?? n.energy_kcal ?? n.energyKcal, "Kcal");
     if (energyKj === null && energyKcal !== null) {
       energyKj = energyKcal / KJ_TO_KCAL_FACTOR;
     } else if (energyKcal === null && energyKj !== null) {
@@ -1070,10 +1076,10 @@ var NutriScoreDB = (() => {
     const carbsG = parseNumber(n.CarbohydratesG ?? n.carbs_g ?? n.carbsG ?? n.Carbohydrates);
     const proteinG = parseNumber(n.ProteinG ?? n.protein_g ?? n.proteinG ?? n.Protein);
     const fibreG = parseNumber(n.FibreG ?? n.fibre_g ?? n.fibreG ?? n.Fibre);
-    const fvlPct = parseNumber(n.FVL?.Percentage ?? n.fvl_pct ?? n.fvlPct);
-    const rawSodium = n.SodiumMG ?? n.sodium_mg ?? n.sodiumMg ?? n.Sodium?.ValueMG ?? n.Sodium;
+    const fvlPct = parseNumber(n.FVL?.Percentage ?? n.fvl_pct ?? n.fvlPct, "%");
+    const rawSodium = n.SodiumMG ?? n.sodium_mg ?? n.sodiumMg ?? n.Sodium;
     const rawSalt = n.SaltG ?? n.salt_g ?? n.saltG ?? n.Salt;
-    const sMg = parseNumber(rawSodium);
+    const sMg = parseNumber(rawSodium, "MG");
     const saltG = parseNumber(rawSalt);
     let sodiumMg = null;
     let resolvedSaltG = null;
@@ -1093,10 +1099,11 @@ var NutriScoreDB = (() => {
       resolvedSaltG = saltG;
       sodiumDerivedFromSalt = true;
     }
-    const potassiumMg = parseNumber(n.PotassiumMG ?? n.potassium_mg ?? n.potassiumMg);
-    const phosphorusMg = parseNumber(n.PhosphorusMG ?? n.phosphorus_mg ?? n.phosphorusMg);
+    const potassiumMg = parseNumber(n.PotassiumMG ?? n.potassium_mg ?? n.potassiumMg, "MG");
+    const phosphorusMg = parseNumber(n.PhosphorusMG ?? n.phosphorus_mg ?? n.phosphorusMg, "MG");
     const unit = String(pkg.PackSizeUnit || record.packSizeUnit || record.sizeUnit || "").trim().toLowerCase();
     const liquid = unit === "ml" || unit === "l" || unit === "cl";
+    const basisConflict = basis === "per_100g" && liquid || basis === "per_100ml" && ["g", "kg", "mg"].includes(unit);
     const servingG = parseNumber(pkg.ServingSizeG || record.ServingSizeG || record.servingSizeG);
     let allergens = void 0;
     if (Array.isArray(safety.Allergens)) {
@@ -1123,6 +1130,7 @@ var NutriScoreDB = (() => {
       phosphorusMg,
       allergens,
       liquid,
+      basisConflict,
       servingG
     };
   }
@@ -1151,7 +1159,7 @@ var NutriScoreDB = (() => {
       const value = vec[key];
       return typeof value === "number" && (!Number.isFinite(value) || value < bounds.min || value > bounds.max);
     });
-    const g1 = plausibleFields.length > 0 && !componentInvalid && !invalid && !vec.sodiumSaltInconsistent;
+    const g1 = plausibleFields.length > 0 && !componentInvalid && !invalid && !vec.sodiumSaltInconsistent && !vec.basisConflict;
     const g2 = g1 && missing.length === 0;
     if (!g1) missing.push("invalid_or_inconsistent");
     return { g1, g2, missing, plausibleFields };
@@ -1361,6 +1369,9 @@ var NutriScoreDB = (() => {
     }
     const category = resolveFsaCategory(p?.Classification ?? {});
     const isWater = category === "WATER" || p?.Classification?.NutritionCategory === "Water";
+    if (isWater && (vec.energyKj !== 0 || vec.sugarsG !== 0 || vec.satFatG !== 0 || category !== "WATER" && category !== "BEVERAGE")) {
+      return { grade: "UNKNOWN", status: "insufficient_data", plausibleFields, missing: ["water_identity"] };
+    }
     if (!gate.g2 || !["HIGH_CONFIDENCE", "VERIFIED", "ESTIMATED"].includes(review) || !category || !["GENERAL_FOOD", "CHEESE", "RED_MEAT", "BEVERAGE", "ADDED_FAT", "WATER"].includes(category)) {
       return {
         grade: "UNKNOWN",

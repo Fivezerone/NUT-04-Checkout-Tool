@@ -13,9 +13,38 @@ import { HsmSigner } from '../../../../../services/api/src/crypto/hsm-signer.mjs
 import { createEnforcer } from '../../../../../services/api/src/bff/policy-middleware.mjs'
 import { clinicalFixture } from './support/clinical'
 import { releaseFixture } from './support/release'
+import { releaseFor } from '../../../../../services/api/src/analytics/releases.mjs'
 import { randomUUID } from 'node:crypto'
 
 const TENANT_ID = 'tenant-test-01'
+
+it('rechecks C4 on replay and enforces a shared annual budget across recipients', async () => {
+  const store = clinicalFixture(new TelemetryStore())
+  const approve = releaseFixture(store, TENANT_ID)
+  const actor = { app_role: 'role:retailer_enclave_consumer', tenant_id: TENANT_ID, org_id: 'first' }
+  const cell = { category: 'grain', shopper_count: 20, order_count: 10, impression_count: 50,
+    swap_acceptance_rate: 0.2, bhi_mean: 60 }
+  const read = (window: string, org_id = actor.org_id) =>
+    releaseFor(store, { ...actor, org_id }, 'T5', { window })
+  const first = approve('T5', 'first', '2026-Q1', [cell])
+  const artifact = await read('2026-Q1')
+  expect(await read('2026-Q1')).toEqual(artifact)
+  expect(artifact.categories[0]).not.toHaveProperty('shopper_count')
+  expect(artifact.categories[0]).not.toHaveProperty('order_count')
+  await expect(read('2026-Q1', 'second')).rejects.toThrow('APPROVAL_REQUIRED')
+  first.withdraw()
+  await expect(read('2026-Q1')).rejects.toThrow('C4_STALE')
+  for (const period of ['2026-Q2', '2026-Q3', '2026-Q4']) {
+    approve('T5', 'first', period, [cell])
+    expect((await read(period)).epsilon).toBe(0.25)
+  }
+  approve('T5', 'second', '2026-Q1', [cell])
+  await expect(read('2026-Q1', 'second')).rejects.toThrow('BUDGET_EXHAUSTED')
+  approve('T5', 'second', '2027-Q1', [cell])
+  expect((await read('2027-Q1', 'second')).period).toBe('2027-Q1')
+  approve('T5', 'first', '2027-Q2', [cell, { ...cell, category: 'other', shopper_count: 21 }])
+  await expect(read('2027-Q2')).rejects.toThrow('LINEAGE_MISMATCH')
+})
 
 async function startWave4Harness() {
   const store = clinicalFixture(new TelemetryStore())

@@ -7,7 +7,7 @@ import rego.v1
 
 default allow := false
 
-policy_ver := "nutriscore-rbac@2026-12-10"
+policy_ver := "nutriscore-rbac@2026-12-16"
 
 # ---------------------------------------------------------------- vocabulary
 clinical_staff := {"role:writing_clinician", "role:clinical_staff_dietitian"}
@@ -47,7 +47,14 @@ member_level if input.level == "member"
 
 is_platform if input.actor.org_kind == "platform"
 
-has_tenant_scope if input.resource_scope.tenant_id
+nonempty_id(value) if {
+	is_string(value)
+	trim_space(value) != ""
+}
+
+has_tenant_scope if nonempty_id(input.resource_scope.tenant_id)
+
+has_org_scope if nonempty_id(input.resource_scope.org_id)
 
 tenant_scoped := t0_resources | {"consent_registry", "audit_log", "safety_event", "org_admin", "billing_account"}
 
@@ -66,21 +73,58 @@ platform_meta_read if {
 }
 
 # ---------------------------------------------------------------- deny rules
-deny contains {"rule": "NO_PERMISSION", "reason": sprintf("no role grants %s", [perm])} if not role_allows
+deny contains {"rule": "NO_PERMISSION", "reason": "no role grants the requested action"} if not role_allows
+
+valid_principal if {
+	nonempty_id(input.actor.user_id)
+	data.nutriscore.permissions[input.actor.app_role]
+	is_array(object.get(input.actor, "roles", []))
+	every role in actor_roles {
+		data.nutriscore.permissions[role]
+	}
+}
+
+deny contains {"rule": "INVALID_PRINCIPAL", "reason": "missing or unknown principal"} if not valid_principal
+
+deny contains {"rule": "SOD_CONFLICT", "reason": "incompatible roles"} if {
+	some pair in data.nutriscore.sod.conflicts
+	pair[0] in actor_roles
+	pair[1] in actor_roles
+}
+
+deny contains {"rule": "SOD_CONFLICT", "reason": "service principals must act alone"} if {
+	count(actor_roles) > 1
+	some role in actor_roles
+	startswith(role, "svc:")
+}
 
 # P-01 scope
+approved_tenant_switch if {
+	input.purpose == "tenant_switch"
+	input.actor.app_role == "role:platform_operator"
+	is_platform
+	input.resource == "org_admin"
+	input.action == "update"
+	has_tenant_scope
+	dual_ok
+}
+
+deny contains {"rule": "P10_FOUR_EYES", "reason": "tenant switch requires an approved operator"} if {
+	input.purpose == "tenant_switch"
+	not approved_tenant_switch
+}
+
 deny contains {"rule": "P01_SCOPE", "reason": "cross-tenant access"} if {
-	input.resource_scope.tenant_id
+	has_tenant_scope
 	input.resource_scope.tenant_id != object.get(input.actor, "tenant_id", "")
 	not platform_meta_read
-	not is_platform
+	not approved_tenant_switch
 }
 
 deny contains {"rule": "P01_SCOPE", "reason": "cross-organisation access"} if {
-	input.resource_scope.org_id
+	has_org_scope
 	input.resource_scope.org_id != object.get(input.actor, "org_id", "")
 	not platform_meta_read
-	not is_platform
 }
 
 # Fail closed when the PEP forgot to supply the resource's tenant
@@ -88,7 +132,13 @@ deny contains {"rule": "P01_SCOPE_MISSING", "reason": "resource tenant scope not
 	input.resource in tenant_scoped
 	not is_platform
 	not has_tenant_scope
-	not input.resource_scope.org_id
+	not has_org_scope
+}
+
+deny contains {"rule": "P01_SCOPE_MISSING", "reason": "hospital access requires a tenant"} if {
+	input.resource in tenant_scoped
+	input.actor.org_kind == "hospital"
+	not has_tenant_scope
 }
 
 deny contains {"rule": "P01_OWN_RECORD", "reason": "patients may only access their own record"} if {
@@ -101,7 +151,7 @@ deny contains {"rule": "P01_OWN_RECORD", "reason": "patients may only access the
 deny contains {"rule": "P02_NO_RELATIONSHIP", "reason": "no active treatment relationship"} if {
 	count(actor_roles & clinical_staff) > 0
 	input.resource in t0_resources
-	not input.relationship.active
+	not input.relationship.active == true
 	not break_glass_ok
 }
 
@@ -109,7 +159,7 @@ deny contains {"rule": "P02_READ_ONLY_RELATIONSHIP", "reason": "relationship doe
 	count(actor_roles & clinical_staff) > 0
 	input.resource in t0_resources
 	input.action in write_actions
-	not input.relationship.can_write
+	not input.relationship.can_write == true
 }
 
 # Non-clinical humans reach T0 only through a masked view or break-glass (P-18)
@@ -129,22 +179,25 @@ deny contains {"rule": "P18_BREAK_GLASS_READ_ONLY", "reason": "break-glass grant
 
 break_glass_ok if {
 	input.action == "read"
-	count(input.break_glass.reason) >= 10
+	is_string(input.break_glass.reason)
+	count(trim_space(input.break_glass.reason)) >= 10
+	is_number(input.break_glass.ttl_s)
+	input.break_glass.ttl_s > 0
 	input.break_glass.ttl_s <= 14400
-	approvers := {a.user_id | some a in input.approvals; a.user_id != input.actor.user_id}
+	approvers := {a.user_id | some a in input.approvals; nonempty_id(a.user_id); a.user_id != input.actor.user_id}
 	count(approvers) >= 1
 }
 
 # P-03 clinical authority (P2): only a licensed writing_clinician decision can sign limits
 clinician_decision if {
 	"role:writing_clinician" in actor_roles
-	input.actor.lic_ok
+	input.actor.lic_ok == true
 }
 
 clinician_decision if {
 	"svc:profile_signer" in actor_roles
 	input.decision.role == "role:writing_clinician"
-	input.decision.lic_ok
+	input.decision.lic_ok == true
 }
 
 deny contains {"rule": "P03_CLINICAL_AUTHORITY", "reason": "signing limits requires a licensed writing_clinician decision"} if {
@@ -157,12 +210,14 @@ deny contains {"rule": "P03_LICENCE", "reason": "writing_clinician licence not v
 	input.resource == "clinical_profile"
 	input.action in {"create", "update", "approve"}
 	"role:writing_clinician" in actor_roles
-	not input.actor.lic_ok
+	not input.actor.lic_ok == true
 }
 
 # P-04 step-up
 mfa_ok if {
+	is_number(input.actor.acr)
 	input.actor.acr >= 2
+	is_array(input.actor.amr)
 	some m in input.actor.amr
 	m in {"otp", "webauthn", "mfa"}
 }
@@ -263,6 +318,10 @@ deny contains {"rule": "P07_FIREWALL", "reason": "commercial roles cannot reach 
 # P-08 T5 release (retail)
 release_t5_ok if {
 	input.release.template_fixed == true
+	is_number(input.release.min_cell_shoppers)
+	is_number(input.release.min_cell_orders)
+	input.release.min_cell_shoppers == floor(input.release.min_cell_shoppers)
+	input.release.min_cell_orders == floor(input.release.min_cell_orders)
 	input.release.min_cell_shoppers >= 20
 	input.release.min_cell_orders >= 10
 }
@@ -275,13 +334,11 @@ deny contains {"rule": "P08_K_ANONYMITY", "reason": "retail release must be a fi
 
 # P-09 T4 release (payer)
 release_t4_ok if {
-	input.release.template_fixed == true
-	count(input.release.expert_cert_ref) > 0
+	release_t5_ok
+	nonempty_id(input.release.expert_cert_ref)
 	is_number(input.release.linkage_risk)
 	input.release.linkage_risk >= 0
 	input.release.linkage_risk <= 0.09
-	input.release.min_cell_shoppers >= 20
-	input.release.min_cell_orders >= 10
 }
 
 deny contains {"rule": "P09_EXPERT_DETERMINATION", "reason": "payer release needs Expert Determination and linkage risk <= 0.09"} if {
@@ -293,6 +350,7 @@ deny contains {"rule": "P09_EXPERT_DETERMINATION", "reason": "payer release need
 # P-10 four-eyes
 dual_ok if {
 	some a in input.approvals
+	nonempty_id(a.user_id)
 	a.user_id != input.actor.user_id
 	a.role in {"role:platform_operator", "role:security_privacy_lead"}
 }
@@ -318,6 +376,13 @@ custodian_seats := {a.seat | some a in input.approvals; a.role == "role:key_cust
 requester_is_custodian if input.actor.user_id in custodian_users
 
 quorum_ok if {
+	every a in input.approvals {
+		a.role == "role:key_custodian"
+		nonempty_id(a.user_id)
+		a.seat in {"hospital_dpo", "platform_security", "independent"}
+	}
+	count(input.approvals) == count(custodian_users)
+	count(input.approvals) == count(custodian_seats)
 	count(custodian_users) >= 2
 	count(custodian_seats) >= 2
 	not requester_is_custodian
@@ -361,8 +426,14 @@ deny contains {"rule": "P14_INDEPENDENT_REVOCATION", "reason": "revoking C2, C3 
 }
 
 # P-15 residency
-deny contains {"rule": "P15_RESIDENCY", "reason": "zone 1-4 access only from Kenya"} if {
-	input.zone in {1, 2, 3, 4}
+valid_zone if input.zone == data.nutriscore.zones[input.resource]
+
+deny contains {"rule": "P15_RESIDENCY", "reason": "missing or mismatched resource zone"} if {
+	not valid_zone
+}
+
+deny contains {"rule": "P15_RESIDENCY", "reason": "Kenya region required"} if {
+	input.zone != 0
 	object.get(input, ["network", "region"], "") != "KE"
 }
 
@@ -376,8 +447,9 @@ timelog_ok if {
 	input.contact.staff_id == input.actor.user_id
 	input.contact.realtime_ts
 	input.contact.source != "patient_app_telemetry"
+	is_number(input.contact.minutes)
 	input.contact.minutes > 0
-	count(input.contact.channel) > 0
+	nonempty_id(input.contact.channel)
 }
 
 deny contains {"rule": "P16_BILLING_INTEGRITY", "reason": "contact log needs staff identity, real-time timestamp, channel and minutes"} if {

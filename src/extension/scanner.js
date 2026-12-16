@@ -31,9 +31,9 @@ const NUTRI_SCANNER_ROOT_MARGIN = "400px 0px"; // start scoring ~half a screen b
 const NUTRI_SCANNER_RPC_DEADLINE_MS = 1500; // ADR-9: RPC response deadline (ms)
 const NUTRI_SCANNER_SLICE_MS   = 16;   // RDA frame budget time-slice (ms)
 
-/** requestIdleCallback with 200ms deadline; falls back to rAF on unsupported browsers. */
-const _ric = typeof requestIdleCallback === "function"
-  ? (cb) => requestIdleCallback(cb, { timeout: 200 })
+/** Coalesce added subtrees before paint, including on busy pages without idle time. */
+const _nextFrame = typeof requestAnimationFrame === "function"
+  ? (cb) => requestAnimationFrame(cb)
   : (cb) => setTimeout(cb, 16);
 
 /**
@@ -100,6 +100,8 @@ class NutriScanner {
     this._queue       = [];                // candidates waiting for flush
     this._inflight    = 0;
     this._drainSched  = false;
+    this._generation  = 0;
+    this._stopped     = false;
     this._flushTimer  = undefined;
     this._breaker     = new NutriCircuitBreaker();
 
@@ -116,14 +118,26 @@ class NutriScanner {
   }
 
   start() {
+    if (this._stopped) {
+      this._seen = new WeakSet();
+      this._attempts = new WeakMap();
+      this._byEl = new WeakMap();
+    }
+    this._stopped = false;
     this._mo.observe(this._root, { childList: true, subtree: true });
     this._enqueueRoot(this._root);
   }
 
   stop() {
+    this._stopped = true;
+    this._generation++;
+    this._drainSched = false;
+    this._pending.clear();
+    this._queue.length = 0;
     this._mo.disconnect();
     if (this._io) this._io.disconnect();
     clearTimeout(this._flushTimer);
+    this._flushTimer = undefined;
   }
 
   /** Full teardown — release all DOM references so detached nodes can be GC'd. */
@@ -133,15 +147,16 @@ class NutriScanner {
     this._seen     = new WeakSet();
     this._attempts = new WeakMap();
     this._byEl     = new WeakMap();
-    this._pending.clear();
-    this._queue.length = 0;
   }
 
   /** Full rescan — resets seen/attempt state, re-discovers everything in the root. */
   rescan() {
     this._seen     = new WeakSet();
     this._attempts = new WeakMap();
-    this._enqueueRoot(this._root || document.body);
+    this._generation++;
+    this._drainSched = false;
+    this._io?.disconnect();
+    this._byEl = new WeakMap();
     this._queue.length = 0;
     this._pending.clear();
     if (!this._root?.isConnected) {
@@ -149,6 +164,7 @@ class NutriScanner {
       this._root = this._adapter?.getObserveTarget?.() || document.body;
       if (this._root) this._mo?.observe(this._root, { childList: true, subtree: true });
     }
+    this._enqueueRoot(this._root || document.body);
   }
 
   // ── 1. DISCOVERY ──────────────────────────────────────────────────────────
@@ -203,34 +219,35 @@ class NutriScanner {
         for (let j = i + 1; j < roots.length; j++) {
           this._pending.add(roots[j]);
         }
-        _ric(() => this._drainRoots());
+        this._scheduleDrain();
         break;
       }
     }
   }
 
   _enqueueRoot(root) {
+    if (this._stopped || !root) return;
+    if (this._pending.has(this._root)) return;
     this._pending.add(root);
-    if (!this._leadingEdgeDone) {
-      // Leading-edge trigger: process first mutation immediately, then debounce 120ms (Spec §1.3)
-      this._leadingEdgeDone = true;
-      if (typeof performance !== 'undefined' && typeof performance.mark === 'function') {
-        performance.mark('ns:mutation-start');
-      }
-      this._drainRoots();
-      setTimeout(() => { this._leadingEdgeDone = false; }, 120);
-      return;
-    }
+    this._scheduleDrain();
+  }
+
+  _scheduleDrain() {
     if (this._drainSched) return;
     this._drainSched = true;
-    setTimeout(() => {
-      _ric(() => { this._drainSched = false; this._drainRoots(); });
-    }, 120);
+    const generation = this._generation;
+    performance.mark?.('ns:mutation-start');
+    _nextFrame(() => {
+      if (generation !== this._generation) return;
+      this._drainSched = false;
+      this._drainRoots();
+    });
   }
 
   // ── 2. VIEWPORT GATING + MICRO-BATCHING ───────────────────────────────────
 
   _onIntersect(entries) {
+    if (this._stopped || !this._io) return;
     for (const e of entries) {
       if (!e.isIntersecting) continue;
       this._io.unobserve(e.target);
@@ -290,7 +307,9 @@ class NutriScanner {
   }
 
   _scheduleRpcTimeout(batch, resolve) {
+    const generation = this._generation;
     return setTimeout(() => {
+      if (generation !== this._generation) return resolve();
       this._breaker?.recordFailure();
       self.NutriObs?.count("sw_rpc_timeout", 1);
       batch.forEach((c) => this._retryLater(c));
@@ -301,12 +320,13 @@ class NutriScanner {
   async _score(batch) {
     if (this._checkBreaker(batch)) return;
     const page = location.href;
+    const generation = this._generation;
     return new Promise(resolve => {
       const payloads = batch.map(c => ({ product_name: c.item?.name || c.item?.product_name, retailer_product_id: c.item?.id || c.item?.retailer_product_id, price: c.item?.price, url: c.item?.url, name_hash: c.item?.name_hash }));
       const timer = this._scheduleRpcTimeout(batch, resolve);
       this._safeSend({ action: "CHECK_PRODUCT_SCORES_BATCH", retailer: this._adapter.getRetailerCode(), payloads, trace: { id: batch._id } }, (response) => {
         if (timer) clearTimeout(timer);
-        if (page !== location.href || response?.error === "ROUTE_EXCLUDED") { resolve(); return; }
+        if (generation !== this._generation || page !== location.href || response?.error === "ROUTE_EXCLUDED") { resolve(); return; }
         self.NutriObs?.measure("sw_rpc_ms", batch._rStart);
         try {
           if (!response?.ok) { self.NutriObs?.count("sw_rpc_fail", 1); this._breaker?.recordFailure(); }
@@ -347,7 +367,9 @@ class NutriScanner {
     }
     // ADR-9: Full jitter backoff: Math.random() * Math.min(2000, 150 * 2 ** n)
     const delay = Math.random() * Math.min(2000, 150 * Math.pow(2, n));
+    const generation = this._generation;
     setTimeout(() => {
+      if (generation !== this._generation) return;
       this._seen.delete(c.el); // eligible for re-discovery
       this._enqueueRoot(c.el);
     }, delay);

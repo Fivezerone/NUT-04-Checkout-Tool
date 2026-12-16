@@ -1,4 +1,9 @@
-import { computePsi, computeCalibrationEce } from './predictive.mjs'
+import {
+  computePsi,
+  computeCalibrationEce,
+  MIN_PATIENT_QUARTERS_FOR_ML,
+  PSI_DRIFT_ALERT_THRESHOLD,
+} from './predictive.mjs'
 import { createHmac } from 'node:crypto'
 
 const tiers = [
@@ -79,19 +84,37 @@ function ratio(n, d) {
 }
 
 export function pilotScorecard(x) {
+  const share = (n, d) =>
+    Number.isSafeInteger(n) && Number.isSafeInteger(d) && n <= d ? ratio(n, d) : null
   const shares = [
-    ratio(x.installs, x.invited),
-    ratio(x.weekly, x.enrolled),
-    ratio(x.graded, x.listings),
-    ratio(x.accepted, x.offers),
-    ratio(x.retained, x.enrolled),
-    ratio(x.atTarget, x.evaluable),
-    ratio(x.falseBlocks, x.adjudicated),
+    share(x.installs, x.invited),
+    share(x.weekly, x.enrolled),
+    share(x.graded, x.listings),
+    share(x.accepted, x.offers),
+    share(x.retained, x.enrolled),
+    share(x.atTarget, x.evaluable),
+    share(x.falseBlocks, x.adjudicated),
   ]
   const [install, weekly, coverage, acceptance, retention, target, falseBlocks] = shares
   const minutes = ratio(x.minutes, x.patientMonths)
   const cost = ratio(x.costMinor, x.enrolled)
   const orderRatio = ratio(x.orderValue, x.holdoutValue)
+  const denominators = Object.fromEntries(
+    ['invited', 'enrolled', 'listings', 'offers', 'evaluable', 'adjudicated', 'holdoutOrders'].map(
+      (k) => [k, Number.isSafeInteger(x[k]) && x[k] >= 0 ? x[k] : null],
+    ),
+  )
+  // Only aggregate ranges leave the scorecard. Do not persist subgroup labels or member rows.
+  const groups = Array.isArray(x.subgroups) ? x.subgroups : []
+  const rates = groups.map((g) => share(g?.retained, g?.enrolled))
+  const retentionGap =
+    rates.length >= 2 &&
+    rates.every((v) => v !== null) &&
+    groups.reduce((sum, g) => sum + g.enrolled, 0) === x.enrolled &&
+    groups.reduce((sum, g) => sum + g.retained, 0) === x.retained
+      ? Math.max(...rates) - Math.min(...rates)
+      : null
+  const quote = ['accepted', 'declined'].includes(x.quote) ? x.quote : 'unknown'
   const safety =
     x.safetyEvents === 0 &&
     x.privacyIncidents === 0 &&
@@ -118,8 +141,8 @@ export function pilotScorecard(x) {
     install >= 0.4,
     weekly >= 0.5,
     acceptance >= 0.2,
-    x.bhiDelta >= 8,
-    x.medianAdherence >= 70 && target >= 0.5,
+    Number.isFinite(x.bhiDelta) && x.bhiDelta >= 8,
+    Number.isFinite(x.medianAdherence) && x.medianAdherence >= 70 && target >= 0.5,
     retention >= 0.6,
   ]
   const day90 =
@@ -127,6 +150,7 @@ export function pilotScorecard(x) {
     shares.every((s) => s !== null && s <= 1) &&
     minutes !== null &&
     minutes <= 10 &&
+    denominators.holdoutOrders > 0 &&
     orderRatio >= 0.95 &&
     orderRatio <= 1.05 &&
     Number.isFinite(x.marginDelta) &&
@@ -137,6 +161,9 @@ export function pilotScorecard(x) {
     day30,
     day60,
     day90,
+    denominators,
+    retentionGap,
+    reviewReady: day90 && retentionGap !== null && quote !== 'unknown' && cost !== null,
     install,
     weekly,
     coverage,
@@ -148,7 +175,7 @@ export function pilotScorecard(x) {
     costPerEnrollmentMinor: cost,
     orderRatio,
     attrition: retention == null ? null : 1 - retention,
-    quote: ['accepted', 'declined'].includes(x.quote) ? x.quote : 'unknown',
+    quote,
     revenueRecognized: false,
   }
 }
@@ -156,17 +183,19 @@ export function pilotScorecard(x) {
 export function shadowEvaluation(x) {
   const { predictions = [], reference = [], observed = [] } = x
   const distribution = (v) =>
+    Array.isArray(v) &&
     v.length > 0 &&
     v.every((n) => Number.isFinite(n) && n >= 0) &&
     Math.abs(v.reduce((a, b) => a + b, 0) - 1) < 1e-6
   if (
+    !Array.isArray(predictions) ||
     !predictions.length ||
     !distribution(reference) ||
     !distribution(observed) ||
     reference.length !== observed.length ||
     predictions.some(
       (p) =>
-        ![0, 1].includes(p.outcome) ||
+        ![0, 1].includes(p?.outcome) ||
         [p.prob, p.baseline].some((n) => !Number.isFinite(n) || n < 0 || n > 1),
     )
   ) {
@@ -176,25 +205,52 @@ export function shadowEvaluation(x) {
     predictions.reduce((s, p) => s + (p[k] - p.outcome) ** 2, 0) / predictions.length
   const drift = computePsi(reference, observed)
   const calibration = computeCalibrationEce(predictions)
-  const passes =
-    predictions.length >= 500 &&
-    x.predictors > 0 &&
-    predictions.filter((p) => p.outcome === 1).length >= 10 * x.predictors &&
+  const representative =
+    x.selectionBiasReviewed === true &&
+    ['retailer', 'household', 'budget'].every((key) => {
+      const loss = x.subgroupLoss?.[key]
+      return Number.isFinite(loss) && loss >= 0 && loss <= 0.05
+    })
+  const safe =
+    representative &&
     x.siteHoldout === true &&
     x.temporalHoldout === true &&
     x.unresolvedHarm === 0 &&
+    x.unknownFeatures === 0 &&
+    Number.isSafeInteger(x.shadowWeeks) &&
     x.shadowWeeks >= 8 &&
-    drift < 0.2 &&
+    drift < PSI_DRIFT_ALERT_THRESHOLD
+  const passes =
+    safe &&
+    predictions.length >= MIN_PATIENT_QUARTERS_FOR_ML &&
+    Number.isSafeInteger(x.predictors) &&
+    x.predictors > 0 &&
+    predictions.filter((p) => p.outcome === 1).length >= 10 * x.predictors &&
+    Number.isFinite(x.calibrationSlope) &&
+    x.calibrationSlope >= 0.8 &&
+    x.calibrationSlope <= 1.2 &&
     Number.isFinite(x.maxEce) &&
+    x.maxEce >= 0 &&
+    x.maxEce <= 1 &&
     calibration <= x.maxEce &&
     brier('prob') < brier('baseline')
   return {
     status: passes ? 'review' : 'hold',
     serving: false,
+    representative,
     drift,
     calibration,
     brier: brier('prob'),
     baseline: brier('baseline'),
-    segmentReview: x.silhouette >= 0.25 && x.jaccard >= 0.75 && x.smallestGroup >= 50,
+    segmentReview:
+      safe &&
+      Number.isFinite(x.silhouette) &&
+      x.silhouette >= 0.25 &&
+      x.silhouette <= 1 &&
+      Number.isFinite(x.jaccard) &&
+      x.jaccard >= 0.75 &&
+      x.jaccard <= 1 &&
+      Number.isSafeInteger(x.smallestGroup) &&
+      x.smallestGroup >= 50,
   }
 }

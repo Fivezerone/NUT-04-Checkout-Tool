@@ -383,8 +383,15 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
 
   it('enforce mode enforces real OPA Rego rules (licence, MFA, dietitian compile, KE residency, super_admin block) and fails closed if OPA stops', async () => {
     const opa = await startOpaServer()
+    let pending = true
     const h = await startTestApp({
       opaUrl: opa.opaUrl,
+      consumeTenantSwitchApproval: async (request: Record<string, string>) => {
+        if (!pending || request.reference !== 'test-approval' || request.requester !== 'plat-enf-01' ||
+          request.sourceTenant !== 'tenant-test-01' || request.targetTenant !== '00000000-0000-0000-0000-000000000000') return null
+        pending = false
+        return { user_id: 'plat-enf-02', role: 'role:platform_operator', expires_at: new Date(Date.now() + 60000).toISOString() }
+      },
       enforceGroups: {
         AUTH: 'enforce',
         CONSENT: 'enforce',
@@ -593,7 +600,7 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
       })
       expect(soloPlatSwitch.status).toBe(403)
 
-      const platSwitch = await fetch(`${h.baseUrl}/v1/auth/switch-tenant`, {
+      const switchWithApproval = (approvalRef?: string) => fetch(`${h.baseUrl}/v1/auth/switch-tenant`, {
         method: 'POST',
         headers: { 'x-ns-region': 'KE',
           'Content-Type': 'application/json',
@@ -604,9 +611,13 @@ describe('Wave 2 T-2.2 & T-2.3 (RB-05, RB-08): Real OPA 1.4.2 PEP shadow->enforc
         body: JSON.stringify({
           tenantId: '00000000-0000-0000-0000-000000000000',
           approvals: [{ user_id: 'plat-enf-02', role: 'role:platform_operator' }],
+          approvalRef,
         }),
       })
-      expect(platSwitch.status).toBe(200)
+      expect((await switchWithApproval()).status).toBe(403)
+      const platSwitch = await switchWithApproval('test-approval')
+      expect(platSwitch.status, await platSwitch.text()).toBe(200)
+      expect((await switchWithApproval('test-approval')).status).toBe(403)
 
       // 4. N8 Fail closed when OPA goes down in enforce mode (even for otherwise valid requests)
       await opa.close()

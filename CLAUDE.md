@@ -31,7 +31,7 @@ All commands must execute inside Docker containers via `.\bin\nut.ps1` (PowerShe
 
 ## Documentation Navigation
 
-- Master Index: [docs/README.md](docs/README.md)
-- Architecture Decision Records: [docs/adr/](docs/adr/)
-- Living Blueprints: [docs/architecture/](docs/architecture/)
+- [Documentation index](README.md)
+- [Shared architecture](docs/ARCHITECTURE.md)
+- [Status](docs/PROJECT_STATUS.md) and [roadmap](docs/ROADMAP.md)
 - Operations & Runbooks: [docs/operations/](docs/operations/)

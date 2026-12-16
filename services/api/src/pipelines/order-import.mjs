@@ -19,7 +19,13 @@ export function orderLine(line, product, scoring) {
     price_minor: line.unit_minor,
     matched: false,
   }
-  if (!product) return base
+  if (
+    !product ||
+    !['g', 'ml'].includes(product.unit) ||
+    !Number.isFinite(product.amount) ||
+    product.amount <= 0
+  )
+    return base
   const density = product.unit === 'g' ? 1 : product.density_g_ml
   if (!Number.isFinite(density) || density <= 0 || !Number.isFinite(product.amount * density))
     return base

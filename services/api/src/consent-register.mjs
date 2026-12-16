@@ -15,7 +15,18 @@ const PURPOSE_MAPPINGS = {
 export function normalizePurpose(purpose) {
   if (RETIRED_PURPOSES.has(purpose)) return null
   if (STATUTORY_PURPOSES.has(purpose)) return purpose
-  return PURPOSE_MAPPINGS[purpose] || null
+  return typeof purpose === 'string' && Object.hasOwn(PURPOSE_MAPPINGS, purpose)
+    ? PURPOSE_MAPPINGS[purpose]
+    : null
+}
+
+function validPayerWindow(grantedMs, expMs) {
+  if (!Number.isFinite(grantedMs) || !Number.isFinite(expMs) || expMs <= grantedMs) return false
+  const anniversary = new Date(grantedMs)
+  const month = anniversary.getUTCMonth()
+  anniversary.setUTCFullYear(anniversary.getUTCFullYear() + 1)
+  if (anniversary.getUTCMonth() !== month) anniversary.setUTCDate(0)
+  return expMs <= anniversary.getTime()
 }
 
 export class ConsentRegisterService {
@@ -72,7 +83,15 @@ export class ConsentRegisterService {
         : []
 
     if (normPurpose === 'C3') {
-      if (recipients.length !== 1) {
+      const raw = entry.recipients ?? [entry.recipient_ref]
+      if (
+        !Array.isArray(raw) ||
+        raw.length !== 1 ||
+        typeof raw[0] !== 'string' ||
+        !raw[0].trim() ||
+        raw[0].trim() !== raw[0] ||
+        (entry.recipient_ref != null && entry.recipient_ref !== raw[0])
+      ) {
         const err = new Error(
           'C3_RECIPIENT_REQUIRED: Payer sharing (C3) requires a named recipient_ref or recipients[]',
         )
@@ -90,16 +109,7 @@ export class ConsentRegisterService {
       }
       const grantedMs = entry.granted_at ? new Date(entry.granted_at).getTime() : Date.now()
       const expMs = new Date(entry.expires_at).getTime()
-      const anniversary = new Date(grantedMs)
-      const month = anniversary.getUTCMonth()
-      anniversary.setUTCFullYear(anniversary.getUTCFullYear() + 1)
-      if (anniversary.getUTCMonth() !== month) anniversary.setUTCDate(0)
-      if (
-        !Number.isFinite(grantedMs) ||
-        !Number.isFinite(expMs) ||
-        expMs <= grantedMs ||
-        expMs > anniversary.getTime()
-      ) {
+      if (!validPayerWindow(grantedMs, expMs)) {
         const err = new Error(
           'C3_EXPIRY_INVALID: Payer sharing (C3) expiry must be between granted_at and 12 months',
         )
@@ -142,16 +152,33 @@ export class ConsentRegisterService {
       return false
     }
 
-    const targetCategory = normalizePurpose(requiredPurpose) || requiredPurpose
+    const targetCategory = normalizePurpose(requiredPurpose)
+    if (!targetCategory || !Number.isFinite(now)) return false
     const subjectRef = options?.subjectRef ? String(options.subjectRef) : null
     const recipientRef = options?.recipientRef ? String(options.recipientRef) : null
 
     // Authoritative store lookup — throws if store unreachable (fail-closed)
     const record = await this.store.getConsent(consentRef)
 
-    if (!record || (record.state && record.state !== 'active')) return false
+    if (!record || record.state !== 'active' || !record.granted_at) return false
     if (options.tenantId && String(record.tenant_id) !== String(options.tenantId)) return false
     if (subjectRef && record.patient_ref !== subjectRef) return false
+    if (targetCategory === 'C3') {
+      if (
+        !recipientRef?.trim() ||
+        !options.tenantId ||
+        !subjectRef ||
+        !Array.isArray(record.recipients) ||
+        record.recipients.length !== 1 ||
+        record.recipients[0] !== recipientRef ||
+        (record.recipient_ref != null && record.recipient_ref !== recipientRef) ||
+        !validPayerWindow(
+          new Date(record.granted_at).getTime(),
+          new Date(record.expires_at).getTime(),
+        )
+      )
+        return false
+    }
     if (recipientRef) {
       const recips = Array.isArray(record.recipients) ? record.recipients : []
       if (record.recipient_ref !== recipientRef && !recips.includes(recipientRef)) {

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
-import { computeGradeFromProduct, canonicalise } from '../lib/db/grading'
+import { computeGradeFromProduct, canonicalise, evaluateItem, interpretProduct } from '../lib/db/grading'
 import { retentionCutoff, getTimeframe } from '../lib/timeframes'
 import { ConsentRegisterService } from '../../../../../services/api/src/consent-register.mjs'
 import { compileClinicalProfile } from '../../../../../services/api/src/cia/profile-compiler.mjs'
@@ -48,6 +48,40 @@ describe('Evidence and scoring boundaries', () => {
     expect(computeGradeFromProduct({ ...record(label), display_only: true }).grade).toBe('UNKNOWN')
   })
 
+  it('rejects 10,000 labels with incompatible unit wrappers on all grade paths', () => {
+    const invalid = [
+      { SodiumMG: { ValueG: 1 } }, { SugarsG: { ValueMG: 1 } },
+      { EnergyKJ: { ValueKcal: 1 } }, { SaturatedFatG: { value: 1, unit: 'mg' } },
+      { SodiumMG: { ValueMG: 1, ValueG: 2 } },
+    ]
+    for (let i = 0; i < 10000; i++) {
+      const row = record({ ...label, EnergyKJ: 100 + Math.floor(i / invalid.length), ...invalid[i % invalid.length] })
+      if (computeGradeFromProduct(row).grade !== 'UNKNOWN' || evaluateItem(row).grade !== null ||
+          interpretProduct(row).canDisplayGrade) throw new Error('Unsafe unit case ' + i)
+    }
+    expect(canonicalise(record({ ...label, SodiumMG: { ValueMG: 12 } })).sodiumMg).toBe(12)
+    expect(computeGradeFromProduct({ ...record({ ...label, Basis: 'per_100ml' }),
+      Packaging: { PackSizeUnit: 'g' } }).grade).toBe('UNKNOWN')
+  })
+
+  it('keeps category letter transitions consistent across evaluation and display', () => {
+    const solids = [[-1, 'A'], [0, 'B'], [2, 'B'], [3, 'C'], [10, 'C'], [11, 'D'], [18, 'D'], [19, 'E']] as const
+    const drinks = [[1, 'B'], [2, 'C'], [5, 'C'], [6, 'D'], [9, 'D'], [10, 'E']] as const
+    for (const code of ['GENERAL_FOOD', 'CHEESE', 'RED_MEAT', 'ADDED_FAT', 'BEVERAGE']) {
+      for (const [score, grade] of code === 'BEVERAGE' ? drinks : solids) {
+        const row = { ...record({ ...label, EnergyKJ: 0, SugarsG: 0, FatG: 1,
+          SodiumMG: Math.max(0, score) * 80, FibreG: score < 0 ? 1 : 0 }),
+          Classification: { FSACategoryCode: code } }
+        expect(computeGradeFromProduct(row)).toMatchObject({ score, grade })
+        expect(evaluateItem(row)).toMatchObject({ score, grade })
+        expect(interpretProduct(row).canDisplayGrade).toBe(true)
+      }
+    }
+    const water = { ...record({ ...label, EnergyKJ: 0, SugarsG: 0 }), Classification: { NutritionCategory: 'Water' } }
+    expect(computeGradeFromProduct(water).grade).toBe('A')
+    expect(computeGradeFromProduct({ ...water, Nutrition: label }).grade).toBe('UNKNOWN')
+  })
+
   it('caps history in elapsed milliseconds across leap and month boundaries', () => {
     for (const date of ['2028-03-31T01:00:00Z', '2027-08-31T23:55:00Z']) {
       const at = Date.parse(date)
@@ -61,6 +95,10 @@ describe('Evidence and scoring boundaries', () => {
     const line = { sku: 'item', qty: 1, unit_minor: 50 }
     const engine = { canonicalise, computeGradeFromProduct }
     expect(orderLine(line, p, engine).matched).toBe(false)
+    for (const change of [{ unit: 'oz' }, { amount: 0 }, { amount: -1 }, { amount: '25' },
+      { nutrition: { ...label, Basis: 'per_100g' } }]) {
+      expect(orderLine(line, { ...p, density_g_ml: 1, ...change }, engine).matched).toBe(false)
+    }
     const item = orderLine(line, { ...p, density_g_ml: 0.8 }, engine)
     expect(item).toMatchObject({ matched: true, pack_mass_g: 160, nutrients_per_100g: { sodium_mg: 187.5 } })
     expect(() => orderLine({ ...line, unit_minor: 0 }, p, engine)).toThrow()
@@ -89,7 +127,23 @@ describe('Purpose, device and recipient isolation', () => {
         expect(await service.hasActiveConsent(ref, purpose, now, { ...options, tenantId: randomUUID() })).toBe(false)
       }
       expect(await service.hasActiveConsent('C3.first', 'C3', now, { ...scope, recipientRef: 'second' })).toBe(false)
+      expect(await service.hasActiveConsent('C3.first', 'C3', now, scope)).toBe(false)
       expect(await service.hasActiveConsent('C3.second', 'C3', now, { ...scope, recipientRef: 'second' })).toBe(Boolean(mask & 4))
+    }
+  })
+
+  it('checks C3 anniversary and recipient integrity again on stored receipts', async () => {
+    const granted_at = '2028-02-29T10:00:00Z'
+    const expires_at = '2029-02-28T10:00:00Z'
+    const options = { ...scope, recipientRef: 'first' }
+    const check = (patch: object) => new ConsentRegisterService({ async getConsent() {
+      return { purpose: 'C3', state: 'active', granted_at, expires_at, patient_ref: scope.subjectRef,
+        tenant_id: scope.tenantId, recipients: ['first'], ...patch }
+    } }).hasActiveConsent('test', 'C3', now, options)
+    expect(await check({})).toBe(true)
+    for (const patch of [{ expires_at: null }, { expires_at: '2029-02-28T10:00:00.001Z' },
+      { state: null }, { recipients: ['first', 'second'] }, { recipient_ref: 'second' }]) {
+      expect(await check(patch)).toBe(false)
     }
   })
 
@@ -141,6 +195,10 @@ describe('Pilot and release controls', () => {
       ingredients_verified: true, match_verified: true, hard_constraints_passed: true, in_stock: true }
     const candidates = [1, 2, 3].map((n) => ({ ...originItem, sku_id: String(n), fsa_points: n }))
     const opts = { originItem, now, budgetMinor: 110 }
+    for (const allergens of [[' Wheat '], [null], [' ']]) {
+      expect(recommendSwaps({ ...opts, hardExclusions: ['wheat'],
+        candidates: [{ ...candidates[0], allergens }] })).toEqual([])
+    }
     for (let n = 0; n <= 3; n++) {
       const rows = candidates.slice(0, n)
       const expected = recommendSwaps({ ...opts, candidates: rows })
@@ -166,6 +224,7 @@ describe('Pilot and release controls', () => {
       expect(compareBasketLine(item, [base, { ...next, ...change }], lease, now)).toBeNull()
     }
     expect(compareBasketLine(item, [base, next], { ...lease, aud: 'ext:carrefour' }, now)).toBeNull()
+    expect(compareBasketLine(item, [base, next].map(p => ({ ...p, pack_unit: 'ml' })), lease, now)).toBeNull()
   })
 
   it('requires two distinct signers for a statement and binds the exact tenant and amount', () => {
@@ -194,6 +253,57 @@ describe('Pilot and release controls', () => {
     expect(pilotScorecard({ enrolled: 0 })).toMatchObject({ day90: false, retention: null })
     expect(shadowEvaluation({})).toMatchObject({ status: 'hold', serving: false })
     expect(() => verifyLaunch({ registry: { dpia: {} } })).toThrow('DPIA_NOT_CLEARED')
+  })
+
+  it('keeps pilot performance separate from complete evaluator evidence and revenue', () => {
+    const metrics = { invited: 100, installs: 40, enrolled: 40, weekly: 20, graded: 80, listings: 100,
+      offers: 50, accepted: 10, retained: 24, atTarget: 10, evaluable: 20, adjudicated: 100,
+      falseBlocks: 1, minutes: 400, patientMonths: 40, holdoutOrders: 10, orderValue: 95,
+      holdoutValue: 100, marginDelta: 0, safetyEvents: 0, privacyIncidents: 0, overdue: 0,
+      withdrawalsAudited: true, protocol: 'test', signoff: 'test', launchVerified: true,
+      priorityCoverage: 0.8, quote: 'declined', costMinor: 1200,
+      subgroups: [{ enrolled: 20, retained: 10 }, { enrolled: 20, retained: 14 }] }
+    const score = pilotScorecard(metrics)
+    expect(score).toMatchObject({ entry: true, day30: true, day60: true, day90: true, reviewReady: true,
+      attrition: 0.4, denominators: { holdoutOrders: 10, enrolled: 40 }, revenueRecognized: false })
+    expect(score.retentionGap).toBeCloseTo(0.2)
+    for (const change of [{ subgroups: metrics.subgroups.slice(1) }, { costMinor: null }, { quote: '' }]) {
+      expect(pilotScorecard({ ...metrics, ...change })).toMatchObject({ day90: true, reviewReady: false })
+    }
+    for (const change of [{ holdoutOrders: 0 }, { privacyIncidents: 1 }, { retained: 41 }, { installs: 32.5 }]) {
+      expect(pilotScorecard({ ...metrics, ...change }).day90).toBe(false)
+    }
+  })
+
+  it('holds tier B for failed restoration, throughput, reconciliation or reversible cutover', () => {
+    const plan = { sites: 2, shoppers: 100, patients: 10, eventsPerDay: 100, peakPerSecond: 50, listings: 2500 }
+    const window = { requests: 1, errorRate: 0.005, p95Ratio: 1.2, lagSeconds: 30 }
+    const evidence = { sustainedPerSecond: 100, rtoMinutes: 60, rpoMinutes: 5, lostWithdrawals: 0,
+      lostAudit: 0, mismatches: 0, reconciledRows: 100, singleWriter: true, reverseReplay: true,
+      failover: true, windows: [window, window] }
+    expect(qualifyCapacity(plan, evidence)).toMatchObject({ ready: true, tier: 'B' })
+    for (const change of [{ sustainedPerSecond: 99 }, { rtoMinutes: 61 }, { rpoMinutes: 6 },
+      { lostWithdrawals: 1 }, { lostAudit: 1 }, { mismatches: 1 }, { windows: [window] },
+      { singleWriter: false }, { reverseReplay: false }, { failover: false }]) {
+      expect(qualifyCapacity(plan, { ...evidence, ...change }).ready).toBe(false)
+    }
+  })
+
+  it('separates forecast and segment review, keeping both offline under drift or harm', () => {
+    const model = { predictions: Array.from({ length: 500 }, (_, i) => ({
+      prob: i % 2, outcome: i % 2, baseline: 0.5 })), reference: [0.5, 0.5], observed: [0.5, 0.5],
+      shadowWeeks: 8, predictors: 25, siteHoldout: true, temporalHoldout: true, calibrationSlope: 0.8,
+      maxEce: 0.1, unresolvedHarm: 0, unknownFeatures: 0, selectionBiasReviewed: true,
+      subgroupLoss: { retailer: 0.05, household: 0.01, budget: 0 }, silhouette: 0.25,
+      jaccard: 0.75, smallestGroup: 50 }
+    expect(shadowEvaluation(model)).toMatchObject({ status: 'review', segmentReview: true, serving: false })
+    expect(shadowEvaluation({ ...model, calibrationSlope: 1.21 })).toMatchObject({ status: 'hold', segmentReview: true })
+    expect(shadowEvaluation({ ...model, smallestGroup: 49 })).toMatchObject({ status: 'review', segmentReview: false })
+    for (const change of [{ unknownFeatures: 1 }, { subgroupLoss: {} }, { unresolvedHarm: 1 },
+      { observed: [0.9, 0.1] }, { temporalHoldout: false }, { siteHoldout: false },
+      { subgroupLoss: { ...model.subgroupLoss, household: 0.051 } }]) {
+      expect(shadowEvaluation({ ...model, ...change })).toMatchObject({ status: 'hold', segmentReview: false, serving: false })
+    }
   })
 
   it('binds signed documents to schema, bytes and expiry', () => {
