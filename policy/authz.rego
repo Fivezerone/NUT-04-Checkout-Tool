@@ -72,6 +72,13 @@ platform_meta_read if {
 	input.actor.org_kind == "platform"
 }
 
+# Independent oversight and external evaluator roles may inspect audit_log metadata.
+oversight_audit_read if {
+	input.action == "read"
+	input.resource == "audit_log"
+	input.actor.org_kind in {"independent", "evaluator"}
+}
+
 # ---------------------------------------------------------------- deny rules
 deny contains {"rule": "NO_PERMISSION", "reason": "no role grants the requested action"} if not role_allows
 
@@ -118,6 +125,7 @@ deny contains {"rule": "P01_SCOPE", "reason": "cross-tenant access"} if {
 	has_tenant_scope
 	input.resource_scope.tenant_id != object.get(input.actor, "tenant_id", "")
 	not platform_meta_read
+	not oversight_audit_read
 	not approved_tenant_switch
 }
 
@@ -125,12 +133,14 @@ deny contains {"rule": "P01_SCOPE", "reason": "cross-organisation access"} if {
 	has_org_scope
 	input.resource_scope.org_id != object.get(input.actor, "org_id", "")
 	not platform_meta_read
+	not oversight_audit_read
 }
 
 # Fail closed when the PEP forgot to supply the resource's tenant
 deny contains {"rule": "P01_SCOPE_MISSING", "reason": "resource tenant scope not supplied"} if {
 	input.resource in tenant_scoped
 	not is_platform
+	not oversight_audit_read
 	not has_tenant_scope
 	not has_org_scope
 }
@@ -148,9 +158,17 @@ deny contains {"rule": "P01_OWN_RECORD", "reason": "patients may only access the
 }
 
 # P-02 treatment relationship (clinical staff) and read-only break-glass
+directory_listing if {
+	input.resource == "identity_vault"
+	input.action == "read"
+	input.patient_ref == ""
+	input.level == "directory"
+}
+
 deny contains {"rule": "P02_NO_RELATIONSHIP", "reason": "no active treatment relationship"} if {
 	count(actor_roles & clinical_staff) > 0
 	input.resource in t0_resources
+	not directory_listing
 	not input.relationship.active == true
 	not break_glass_ok
 }
@@ -466,6 +484,7 @@ within_window if {
 
 deny contains {"rule": "P19_PROTOCOL_WINDOW", "reason": "outside the signed evaluation protocol window"} if {
 	"role:independent_evaluator" in actor_roles
+	not oversight_audit_read
 	not within_window
 }
 

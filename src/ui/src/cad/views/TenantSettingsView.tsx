@@ -64,7 +64,10 @@ export const TenantSettingsView: React.FC = () => {
             <span>Facility Configuration & Privacy Parameters</span>
           </h1>
           <p className="text-xs text-muted-foreground mt-1">
-            Tenant ID: <code className="bg-surface-raised px-1 py-0.5 rounded font-mono text-strong">{claims.tenantId}</code>
+            Tenant ID:{' '}
+            <code className="bg-surface-raised px-1 py-0.5 rounded font-mono text-strong">
+              {claims.tenantId || activeTenant?.id || '00000000-0000-0000-0000-000000000000'}
+            </code>
           </p>
         </div>
 
@@ -197,23 +200,29 @@ export const TenantSettingsView: React.FC = () => {
             Per-tenant data key encryption active. Destroying key crypto-shreds tenant data.
           </div>
 
-          <button
-            type="submit"
-            disabled={isSaving}
-            className="flex items-center space-x-2 px-5 py-2.5 bg-brand text-on-brand hover:bg-brand-hover rounded-xl text-xs font-bold shadow-xs transition-colors disabled:opacity-50 cursor-pointer"
-          >
-            {saved ? (
-              <>
-                <Check className="w-4 h-4" />
-                <span>Saved Changes</span>
-              </>
-            ) : (
-              <>
-                <Save className="w-4 h-4" />
-                <span>{isSaving ? 'Saving...' : 'Save Configuration'}</span>
-              </>
-            )}
-          </button>
+          {claims.role === 'role:platform_operator' || claims.role === 'role:cto' ? (
+            <button
+              type="submit"
+              disabled={isSaving}
+              className="flex items-center space-x-2 px-5 py-2.5 bg-brand text-on-brand hover:bg-brand-hover rounded-xl text-xs font-bold shadow-xs transition-colors disabled:opacity-50 cursor-pointer"
+            >
+              {saved ? (
+                <>
+                  <Check className="w-4 h-4" />
+                  <span>Saved Changes</span>
+                </>
+              ) : (
+                <>
+                  <Save className="w-4 h-4" />
+                  <span>{isSaving ? 'Saving...' : 'Save Configuration'}</span>
+                </>
+              )}
+            </button>
+          ) : (
+            <span className="text-xs font-medium text-muted-foreground">
+              Read-only view (changes require platform operator or CTO approval)
+            </span>
+          )}
         </div>
       </form>
     </div>

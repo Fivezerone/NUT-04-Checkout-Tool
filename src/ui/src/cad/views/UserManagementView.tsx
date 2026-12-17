@@ -68,16 +68,21 @@ export const UserManagementView: React.FC = () => {
   const selectedTenantId = isPlatformOperator || isClinicalLead ? targetTenantId : claims.tenantId
 
   useEffect(() => {
-    loadMembers()
-  }, [claims.tenantId])
-
-  useEffect(() => {
     if (!isPlatformOperator && !isClinicalLead) return
     const preferredTenant = tenantChoices.some((tenant) => tenant.id === claims.tenantId)
       ? claims.tenantId
       : tenantChoices[0]?.id || ''
     setTargetTenantId(preferredTenant)
   }, [claims.role, claims.tenantId, availableTenants])
+
+  useEffect(() => {
+    if ((isPlatformOperator || isClinicalLead) && !targetTenantId) {
+      setMembers([])
+      setLoading(false)
+      return
+    }
+    loadMembers()
+  }, [claims.tenantId, targetTenantId, isPlatformOperator, isClinicalLead])
 
   useEffect(() => {
     const dialog = dialogRef.current

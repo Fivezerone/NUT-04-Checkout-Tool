@@ -142,6 +142,7 @@ if (realm?.browserFlow !== 'browser-mfa-non-patient') {
 const nsCoreScope = (realm?.clientScopes || []).find((s) => s.name === 'ns-core')
 const mapperNames = new Set((nsCoreScope?.protocolMappers || []).map((m) => m.name))
 for (const requiredMapper of [
+  'sub',
   'app_role',
   'org_kind',
   'org_id',

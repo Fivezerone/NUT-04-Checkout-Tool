@@ -1061,6 +1061,27 @@ describe('Wave 1 T-1.5 (RB-06, RB-12, RB-18): Fail-closed claims, remove /v1/aut
     expect(insurerClaims.orgKind).toBe('insurer')
     expect(insurerClaims.tenantId).toBe('')
 
+    const kcLoa2Claims = normalizeVerifiedClaims({
+      sub: 'usr-kc-aal2',
+      tenant_id: 'tenant-test-01',
+      org_kind: 'hospital',
+      app_role: 'role:writing_clinician',
+      acr: 'aal2',
+      amr: [],
+    })
+    expect(kcLoa2Claims.acr).toBe(2)
+    expect(kcLoa2Claims.amr).toEqual(['pwd', 'otp'])
+
+    const pwdOnlyClaims = normalizeVerifiedClaims({
+      sub: 'usr-pwd-only',
+      tenant_id: 'tenant-test-01',
+      org_kind: 'hospital',
+      app_role: 'role:writing_clinician',
+      acr: 'aal2',
+      amr: ['pwd'],
+    })
+    expect(pwdOnlyClaims.amr).toEqual(['pwd'])
+
     // Even when strictAuth is false (default dev/test), /v1/auth/session must NOT mint cookies
     const h = await startTestApp({ strictAuth: false })
     try {

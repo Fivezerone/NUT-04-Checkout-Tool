@@ -1084,6 +1084,20 @@ export function createApiApp(options = {}) {
     ) {
       const actor = await resolveActorSession(req, res)
       if (!actor) return
+      const reqTenant = new URL(req.url, 'http://localhost').searchParams.get('tenantId')
+      const crossTenantAuditRoles = [
+        'role:platform_operator',
+        'role:security_privacy_lead',
+        'role:general_counsel',
+        'role:cto',
+        'role:independent_evaluator',
+        'role:safety_ethics_board_member',
+        'role:catalogue_reviewer',
+        'role:key_custodian',
+      ]
+      const scopedTenant = crossTenantAuditRoles.includes(actor.app_role)
+        ? reqTenant || actor.tenant_id
+        : actor.tenant_id
       const dec = await enforcePdpWithAudit({
         req,
         res,
@@ -1094,12 +1108,12 @@ export function createApiApp(options = {}) {
         actor,
         resource: 'audit',
         action: 'read',
-        tenantId: actor.tenant_id,
+        tenantId: scopedTenant === 'all' ? '' : scopedTenant,
         purpose: 'audit',
       })
       if (!dec) return
 
-      const cadEntries = await store.listCadAudit(actor.tenant_id, 1000)
+      const cadEntries = await store.listCadAudit(scopedTenant, 1000)
       const verification =
         auditEntries.length > 0
           ? verifyAuditLedger(auditEntries, auditRoots)
@@ -1153,12 +1167,13 @@ export function createApiApp(options = {}) {
         actor,
         resource: 'patient_directory',
         action: 'read',
+        level: 'directory',
         tenantId: actor.tenant_id,
         failClosedOnAuditErr: true,
       })
       if (!dec) return
 
-      const patients = await store.getPatientDirectory(actor.tenant_id)
+      const patients = await store.getPatientDirectory(actor.tenant_id, actor)
       const masked = maskObject('patient_directory', actor.app_role, patients) || []
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ data: masked }))
@@ -1396,7 +1411,21 @@ export function createApiApp(options = {}) {
     })
   }
 
-  const server = createServer(requestListener)
+  const server = createServer((req, res) => {
+    Promise.resolve(requestListener(req, res)).catch((err) => {
+      console.error('[API] Unhandled request error:', err?.message || err)
+      if (!res.headersSent) {
+        sendProblem(res, {
+          status: 500,
+          code: 'INTERNAL_SERVER_ERROR',
+          title: 'Internal Server Error',
+          detail: 'Unexpected server error',
+        })
+      } else if (!res.writableEnded) {
+        res.end()
+      }
+    })
+  })
   return {
     server,
     store,

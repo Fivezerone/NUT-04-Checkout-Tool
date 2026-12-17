@@ -736,11 +736,25 @@ export async function handleCadRoutes({
         'role:writing_clinician',
         'role:clinical_staff_dietitian',
         'role:hospital_compliance_admin',
+        'role:security_privacy_lead',
+        'role:general_counsel',
+        'role:patient',
       ],
     })
     if (!actor) return true
     const scoped = async (rows, key) => {
-      if (actor.app_role === 'role:hospital_compliance_admin') return rows
+      if (
+        [
+          'role:hospital_compliance_admin',
+          'role:security_privacy_lead',
+          'role:general_counsel',
+        ].includes(actor.app_role)
+      ) {
+        return rows
+      }
+      if (actor.app_role === 'role:patient') {
+        return rows.filter((row) => row[key] === actor.user_id)
+      }
       const permitted = []
       for (const row of rows) {
         const rel = await store.treatmentRelationship(actor.tenant_id, actor.user_id, row[key])
@@ -925,8 +939,13 @@ export async function handleCadRoutes({
         'role:general_counsel',
         'role:hospital_compliance_admin',
         'role:writing_clinician',
+        'role:clinical_staff_dietitian',
         'role:clinical_lead',
         'role:cto',
+        'role:independent_evaluator',
+        'role:safety_ethics_board_member',
+        'role:catalogue_reviewer',
+        'role:key_custodian',
       ],
     })
     if (!actor) return true
@@ -938,6 +957,10 @@ export async function handleCadRoutes({
       'role:security_privacy_lead',
       'role:general_counsel',
       'role:cto',
+      'role:independent_evaluator',
+      'role:safety_ethics_board_member',
+      'role:catalogue_reviewer',
+      'role:key_custodian',
     ].includes(normActor)
       ? reqTenant || actor.tenant_id
       : actor.tenant_id

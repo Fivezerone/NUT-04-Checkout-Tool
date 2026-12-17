@@ -59,6 +59,7 @@ export interface AuditLogEntry {
   event_id: string
   tenant_id: string
   seq: number
+  hash_version?: number
   occurred_at: string
   actor_id: string
   actor_role: string
@@ -68,6 +69,10 @@ export interface AuditLogEntry {
   resource_type: string
   resource_id?: string
   subject_ref?: string
+  purpose?: string
+  policy_ver?: string
+  policy_rule?: string
+  policy_decision?: string
   reason: string
   prev_hash?: string
   row_hash: string

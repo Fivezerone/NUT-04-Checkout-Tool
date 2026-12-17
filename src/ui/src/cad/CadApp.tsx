@@ -159,13 +159,14 @@ const CadMainContent: React.FC = () => {
     ) {
       return <TenantOperationsView onNavigate={handleNavigate} />
     }
-    if (claims.role === 'role:writing_clinician' || claims.role === 'role:clinical_lead') {
+    if (claims.role === 'role:writing_clinician') {
       return <ClinicianWorkspaceView onNavigate={handleNavigate} />
     }
     if (claims.role === 'role:clinical_staff_dietitian') {
       return <DieticianInsightsView onNavigate={handleNavigate} />
     }
     if (
+      claims.role === 'role:clinical_lead' ||
       claims.role === 'role:general_counsel' ||
       claims.role === 'role:independent_evaluator' ||
       claims.role === 'role:safety_ethics_board_member' ||

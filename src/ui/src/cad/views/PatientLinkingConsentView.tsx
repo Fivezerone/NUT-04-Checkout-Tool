@@ -22,6 +22,8 @@ import {
 export const PatientLinkingConsentView: React.FC = () => {
   const { claims } = useCadAuth()
   const isWritingClinician = claims.role === 'role:writing_clinician'
+  const canRevoke = !claims.role || ['role:writing_clinician', 'role:hospital_compliance_admin', 'role:patient'].includes(claims.role)
+  const canCryptoShred = !claims.role || claims.role === 'role:writing_clinician'
 
   const [links, setLinks] = useState<PatientLinkRecord[]>([])
   const [consents, setConsents] = useState<ConsentRecord[]>([])
@@ -366,7 +368,7 @@ export const PatientLinkingConsentView: React.FC = () => {
                   </div>
 
                   <div className="flex items-center space-x-2">
-                    {consent.status === 'active' && (consent.purpose !== 'payer_sharing' || consent.consent_ref) && (
+                    {canRevoke && consent.status === 'active' && (consent.purpose !== 'payer_sharing' || consent.consent_ref) && (
                       <button
                         type="button"
                         onClick={() => handleRevokeConsent(consent.patientRef, consent.purpose, consent.consent_ref)}
@@ -376,7 +378,7 @@ export const PatientLinkingConsentView: React.FC = () => {
                       </button>
                     )}
 
-                    {!consent.patientRef.startsWith('SHREDDED') && (
+                    {canCryptoShred && !consent.patientRef.startsWith('SHREDDED') && (
                       <button
                         type="button"
                         onClick={() => setShredTarget(consent.patientRef)}

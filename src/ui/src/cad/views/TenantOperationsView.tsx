@@ -6,7 +6,8 @@ import { useCadAuth } from '../context/AuthContext'
 import { cadApi, type OverviewMetrics, type TenantMember } from '../api/cad-api'
 
 export function TenantOperationsView({ onNavigate }: { onNavigate: (tab: string) => void }) {
-  const { activeTenant } = useCadAuth()
+  const { activeTenant, claims } = useCadAuth()
+  const isBillingAdmin = claims.role === 'role:hospital_billing_admin'
   const [members, setMembers] = useState<TenantMember[]>([])
   const [metrics, setMetrics] = useState<OverviewMetrics | null>(null)
   const [loading, setLoading] = useState(true)
@@ -17,7 +18,7 @@ export function TenantOperationsView({ onNavigate }: { onNavigate: (tab: string)
     setLoadError(null)
     try {
       const [memberList, overview] = await Promise.all([
-        cadApi.getMembers(activeTenant?.id),
+        isBillingAdmin ? Promise.resolve([] as TenantMember[]) : cadApi.getMembers(activeTenant?.id),
         cadApi.getOverviewMetrics(),
       ])
       setMembers(memberList || [])
@@ -29,7 +30,7 @@ export function TenantOperationsView({ onNavigate }: { onNavigate: (tab: string)
     } finally {
       setLoading(false)
     }
-  }, [activeTenant?.id])
+  }, [activeTenant?.id, isBillingAdmin])
 
   useEffect(() => {
     loadOps()
@@ -58,8 +59,12 @@ export function TenantOperationsView({ onNavigate }: { onNavigate: (tab: string)
               <RefreshCw size={15} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
               Refresh
             </button>
-            <button type="button" className="ui-button ui-button-primary" onClick={() => onNavigate('users')}>
-              Manage staff
+            <button
+              type="button"
+              className="ui-button ui-button-primary"
+              onClick={() => onNavigate(isBillingAdmin ? 'billing' : 'users')}
+            >
+              {isBillingAdmin ? 'Manage billing' : 'Manage staff'}
             </button>
           </div>
         }
@@ -117,20 +122,24 @@ export function TenantOperationsView({ onNavigate }: { onNavigate: (tab: string)
           </h2>
           <div className="mt-4 grid gap-3">
             {[
-              [
-                'Licence verification',
-                licencesDue > 0
-                  ? `${licencesDue} clinician credential(s) need validation`
-                  : 'Zero pending licence checks',
-                licencesDue > 0 ? 'warning' : 'neutral',
-                'users',
-              ],
-              [
-                'Consent review',
-                'Patient linking and consent authorization queue',
-                'info',
-                'consent',
-              ],
+              ...(!isBillingAdmin
+                ? [
+                    [
+                      'Licence verification',
+                      licencesDue > 0
+                        ? `${licencesDue} clinician credential(s) need validation`
+                        : 'Zero pending licence checks',
+                      licencesDue > 0 ? 'warning' : 'neutral',
+                      'users',
+                    ],
+                    [
+                      'Consent review',
+                      'Patient linking and consent authorization queue',
+                      'info',
+                      'consent',
+                    ],
+                  ]
+                : []),
               [
                 'Billing review',
                 'Your current plan includes cohort analytics',

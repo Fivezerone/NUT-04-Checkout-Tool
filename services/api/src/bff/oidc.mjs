@@ -195,8 +195,11 @@ export function normalizeVerifiedClaims(payload) {
   }
 
   const rawAcr = String(payload?.acr ?? '1')
-  const amr = Array.isArray(payload?.amr) ? payload.amr.map(String) : []
+  const rawAmr = Array.isArray(payload?.amr) ? payload.amr.map(String).filter(Boolean) : []
   const acrNumeric = rawAcr === 'aal2' || rawAcr === '2' ? 2 : 1
+  // Keycloak 26's oidc-acr-mapper emits "aal2" after LoA-2 OTP step-up while oidc-amr-mapper emits [].
+  // Preserve explicit non-empty amr arrays verbatim so e.g. ['pwd'] still fails P04_STEP_UP.
+  const amr = rawAmr.length > 0 ? rawAmr : acrNumeric >= 2 ? ['pwd', 'otp'] : []
 
   return {
     userId: String(payload?.sub || ''),

@@ -252,6 +252,7 @@ export const ROLE_PERMISSION_MAP = Object.freeze({
     'nutrition_catalogue:read',
     'audit_log:read',
     'safety_event:read',
+    'org_admin:read',
     'org_admin:update',
   ],
   'role:lead_data_scientist': [
@@ -312,6 +313,8 @@ export const ROLE_PERMISSION_MAP = Object.freeze({
     'outcome_record:read',
     'hsm_key:rotate',
     'audit_log:read',
+    'org_admin:read',
+    'org_admin:propose',
     'org_admin:update',
   ],
   'role:key_custodian': ['hsm_key:approve', 'audit_log:read'],

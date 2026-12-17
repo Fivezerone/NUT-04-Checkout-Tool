@@ -278,7 +278,8 @@ export function createEnforcer({
     const effectiveTenant = tenantId ?? actor?.tenant_id ?? '00000000-0000-0000-0000-000000000000'
     const effSubjectRef =
       patientRef ||
-      (canonicalRole === 'role:patient' && ['audit_log', 'org_admin'].includes(canonicalResource)
+      (canonicalRole === 'role:patient' &&
+      ['audit_log', 'org_admin', 'consent_registry'].includes(canonicalResource)
         ? actor?.user_id
         : null)
 

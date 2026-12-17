@@ -302,6 +302,27 @@ test_rule_p19_fires if "P19_PROTOCOL_WINDOW" in rules(ev("2027-06-01T00:00:00Z")
 
 test_rule_p02_fires if "P02_NO_RELATIONSHIP" in rules(object.union(sign_in(wc), {"relationship": {"active": false, "can_write": false}}))
 
+test_patient_directory_listing_allowed_for_clinician if authz.allow with input as {
+	"actor": wc,
+	"resource": "identity_vault",
+	"action": "read",
+	"zone": 1,
+	"level": "directory",
+	"patient_ref": "",
+	"resource_scope": {"tenant_id": "t1"},
+	"network": {"region": "KE"},
+}
+
+test_identity_vault_read_without_directory_level_still_requires_relationship if "P02_NO_RELATIONSHIP" in rules({
+	"actor": wc,
+	"resource": "identity_vault",
+	"action": "read",
+	"zone": 1,
+	"patient_ref": "",
+	"resource_scope": {"tenant_id": "t1"},
+	"network": {"region": "KE"},
+})
+
 # Fail-closed scope tests
 test_missing_org_kind_cross_tenant_blocked if "P01_SCOPE" in rules({
 	"actor": object.union({"user_id": "u-wc", "app_role": "role:writing_clinician", "tenant_id": "t1", "lic_ok": true}, mfa),
@@ -348,4 +369,45 @@ test_dd2_hospital_compliance_admin_cannot_write_targets if not authz.allow with 
 	"actor": object.union({"user_id": "hca-1", "app_role": "role:hospital_compliance_admin", "tenant_id": "t1", "org_kind": "hospital"}, mfa),
 	"resource": "clinical_profile", "action": "create", "zone": 1, "patient_ref": "p-1",
 	"resource_scope": {"tenant_id": "t1"}, "network": {"region": "KE"},
+}
+
+test_oversight_audit_log_read_without_tenant if {
+	authz.allow with input as {
+		"actor": {"user_id": "ethics-01", "app_role": "role:safety_ethics_board_member", "org_kind": "independent", "acr": 2, "amr": ["pwd", "otp"]},
+		"resource": "audit_log",
+		"action": "read",
+		"zone": 2,
+		"subject_is_actor": false,
+		"network": {"region": "KE"},
+	}
+	authz.allow with input as {
+		"actor": {"user_id": "cust-01", "app_role": "role:key_custodian", "org_kind": "independent", "acr": 2, "amr": ["pwd", "otp"]},
+		"resource": "audit_log",
+		"action": "read",
+		"zone": 2,
+		"subject_is_actor": false,
+		"network": {"region": "KE"},
+	}
+}
+
+test_evaluator_audit_log_read_still_keeps_p19_on_reports if {
+	authz.allow with input as {
+		"actor": {"user_id": "eval-01", "app_role": "role:independent_evaluator", "org_kind": "evaluator", "acr": 2, "amr": ["pwd", "otp"]},
+		"resource": "audit_log",
+		"action": "read",
+		"zone": 2,
+		"subject_is_actor": false,
+		"network": {"region": "KE"},
+	}
+	not authz.allow with input as {
+		"actor": {"user_id": "eval-01", "app_role": "role:independent_evaluator", "org_kind": "evaluator", "org_id": "evaluation", "acr": 2, "amr": ["pwd", "otp"]},
+		"resource": "payer_report",
+		"action": "read",
+		"zone": 4,
+		"subject_is_actor": true,
+		"level": "cohort",
+		"now": "2027-03-01T00:00:00Z",
+		"network": {"region": "KE"},
+		"release": {"consent_verified": true, "org_id": "evaluation", "template_fixed": true, "expert_cert_ref": "ED-2027-01", "linkage_risk": 0.05, "min_cell_shoppers": 25, "min_cell_orders": 10},
+	}
 }

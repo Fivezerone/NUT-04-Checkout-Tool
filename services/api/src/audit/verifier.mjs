@@ -79,11 +79,32 @@ export function verifyCadAuditLedger(entries) {
       reason: 'No audit records available to verify',
     }
   }
-  const sorted = [...entries].sort((a, b) => a.seq - b.seq)
+  const byTenant = new Map()
+  for (const entry of entries) {
+    const key = String(entry.tenant_id || '')
+    const bucket = byTenant.get(key)
+    if (bucket) bucket.push(entry)
+    else byTenant.set(key, [entry])
+  }
+  if (byTenant.size > 1) {
+    let totalChecked = 0
+    for (const tenantEntries of byTenant.values()) {
+      const sub = verifyCadAuditLedger(tenantEntries)
+      if (sub.status !== 'verified') {
+        return {
+          ...sub,
+          checked: totalChecked + (sub.checked || 0),
+        }
+      }
+      totalChecked += sub.checked || 0
+    }
+    return { status: 'verified', checked: totalChecked, roots_verified: 1 }
+  }
+  const sorted = [...entries].sort((a, b) => Number(a.seq) - Number(b.seq))
   let expectedPrevHash = INITIAL_PREV_HASH
   for (let i = 0; i < sorted.length; i++) {
     const entry = sorted[i]
-    if (i > 0 && entry.seq !== sorted[i - 1].seq + 1) {
+    if (i > 0 && Number(entry.seq) !== Number(sorted[i - 1].seq) + 1) {
       return {
         status: 'failed',
         checked: i,

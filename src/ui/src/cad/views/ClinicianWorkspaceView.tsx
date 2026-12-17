@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback } from 'preact/hooks'
 import { AlertTriangle, ClipboardPlus, FileClock, HeartPulse, RefreshCw, UserRound } from 'lucide-react'
 import { MetricCard, PageHeader } from '../components/Primitives'
-import { cadApi, type NutrientTarget, type OverviewMetrics } from '../api/cad-api'
+import { useCadAuth } from '../context/AuthContext'
+import { cadApi, type NutrientTarget } from '../api/cad-api'
 
 interface PatientDirectoryEntry {
   id: string
@@ -12,42 +13,46 @@ interface PatientDirectoryEntry {
 }
 
 export function ClinicianWorkspaceView({ onNavigate }: { onNavigate: (tab: string) => void }) {
+  const { claims } = useCadAuth()
+  const canReadDirectory =
+    claims.role === 'role:writing_clinician' || claims.role === 'role:clinical_staff_dietitian'
   const [patients, setPatients] = useState<PatientDirectoryEntry[]>([])
   const [targets, setTargets] = useState<NutrientTarget[]>([])
-  const [metrics, setMetrics] = useState<OverviewMetrics | null>(null)
   const [selectedRef, setSelectedRef] = useState<string>('')
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
 
   const loadWorkspace = useCallback(async () => {
+    if (!canReadDirectory) {
+      setPatients([])
+      setTargets([])
+      setLoading(false)
+      return
+    }
     setLoading(true)
     setLoadError(null)
     try {
-      const [dir, tgtList, overview] = await Promise.all([
-        cadApi.getPatientDirectory(),
-        cadApi.getTargets(),
-        cadApi.getOverviewMetrics(),
-      ])
+      const dir = await cadApi.getPatientDirectory()
       setPatients(dir)
-      setTargets(tgtList)
-      setMetrics(overview)
+      const activeSubject = selectedRef || dir[0]?.patient_ref || ''
       if (dir.length > 0 && !selectedRef) {
         setSelectedRef(dir[0].patient_ref)
       }
+      const tgtList = activeSubject ? await cadApi.getTargets(activeSubject) : []
+      setTargets(tgtList)
     } catch (err: any) {
       setLoadError(err?.message || 'Unable to load clinical workspace records.')
     } finally {
       setLoading(false)
     }
-  }, [selectedRef])
+  }, [selectedRef, canReadDirectory])
 
   useEffect(() => {
     loadWorkspace()
   }, [loadWorkspace])
 
   const selectedPatient = patients.find((p) => p.patient_ref === selectedRef) || null
-  const pendingCosignCount =
-    metrics?.pending_cosign ?? targets.filter((t) => t.status === 'pending_cosign').length
+  const pendingCosignCount = targets.filter((t) => t.status === 'pending_cosign').length
   const criticalCount = targets.filter((t) => t.severity === 'critical' && t.status === 'active').length
 
   return (

@@ -275,6 +275,7 @@
         "nutrition_catalogue:read",
         "audit_log:read",
         "safety_event:read",
+        "org_admin:read",
         "org_admin:update"
       ]
     },
@@ -387,6 +388,8 @@
         "outcome_record:read",
         "hsm_key:rotate",
         "audit_log:read",
+        "org_admin:read",
+        "org_admin:propose",
         "org_admin:update"
       ]
     },

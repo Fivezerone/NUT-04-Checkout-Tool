@@ -58,12 +58,27 @@ export async function verifyAuditHashChainCrypto(
   if (!items || items.length === 0) {
     return 'unavailable'
   }
-  const sorted = [...items].sort((a, b) => a.seq - b.seq)
+  const byTenant = new Map<string, AuditLogEntry[]>()
+  for (const entry of items) {
+    const key = String(entry.tenant_id || '')
+    const bucket = byTenant.get(key)
+    if (bucket) bucket.push(entry)
+    else byTenant.set(key, [entry])
+  }
+  if (byTenant.size > 1) {
+    for (const tenantItems of byTenant.values()) {
+      const status = await verifyAuditHashChainCrypto(tenantItems)
+      if (status !== 'verified') return status
+    }
+    return 'verified'
+  }
+
+  const sorted = [...items].sort((a, b) => Number(a.seq) - Number(b.seq))
   let expectedPrev = INITIAL_PREV_HASH
 
   for (let i = 0; i < sorted.length; i++) {
     const entry = sorted[i]
-    if (i > 0 && entry.seq !== sorted[i - 1].seq + 1) {
+    if (i > 0 && Number(entry.seq) !== Number(sorted[i - 1].seq) + 1) {
       return 'failed'
     }
     if (i === 0 && entry.prev_hash && entry.prev_hash !== INITIAL_PREV_HASH) {
@@ -72,21 +87,42 @@ export async function verifyAuditHashChainCrypto(
     if ((entry.prev_hash || INITIAL_PREV_HASH) !== expectedPrev) {
       return 'failed'
     }
-    const canonical = [
-      String(entry.seq),
-      String(entry.occurred_at),
-      String(entry.tenant_id),
-      String(entry.actor_id),
-      String(entry.actor_role),
-      String(entry.action),
-      String(entry.mutation_type),
-      String(entry.resource_type),
-      String(entry.resource_id ?? ''),
-      String(entry.subject_ref ?? ''),
-      String(entry.reason),
-      String(expectedPrev),
-    ].join('|')
-    const recomputed = await sha256Hex(canonical)
+    const hv = entry.hash_version !== undefined ? Number(entry.hash_version) : 1
+    const fields =
+      hv === 2
+        ? [
+            String(entry.seq),
+            String(entry.occurred_at),
+            String(entry.tenant_id),
+            String(entry.actor_id),
+            String(entry.actor_role),
+            String(entry.action),
+            String(entry.mutation_type),
+            String(entry.resource_type),
+            String(entry.resource_id ?? ''),
+            String(entry.subject_ref ?? ''),
+            String(entry.reason),
+            String(entry.purpose ?? ''),
+            String(entry.policy_ver ?? ''),
+            String(entry.policy_rule ?? ''),
+            String(entry.policy_decision ?? ''),
+            String(expectedPrev),
+          ]
+        : [
+            String(entry.seq),
+            String(entry.occurred_at),
+            String(entry.tenant_id),
+            String(entry.actor_id),
+            String(entry.actor_role),
+            String(entry.action),
+            String(entry.mutation_type),
+            String(entry.resource_type),
+            String(entry.resource_id ?? ''),
+            String(entry.subject_ref ?? ''),
+            String(entry.reason),
+            String(expectedPrev),
+          ]
+    const recomputed = await sha256Hex(fields.join('|'))
     if (recomputed !== entry.row_hash) {
       return 'failed'
     }
@@ -320,6 +356,7 @@ export const AuditLogView: React.FC = () => {
         ]}
         data={logs}
         keyExtractor={(r) => r.event_id}
+        rowLabel={(r) => `#${r.seq} ${r.action}`}
         searchable
         searchPlaceholder="Filter audit trail by action, actor, resource, or reason..."
         emptyTitle="No audit records found"

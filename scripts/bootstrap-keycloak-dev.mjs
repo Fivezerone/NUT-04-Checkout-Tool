@@ -170,6 +170,39 @@ async function main() {
     mode: 0o600,
   })
 
+  // 3. Ensure ns-core client scope includes oidc-sub-mapper so access tokens carry `sub` (Keycloak 26+)
+  const scopesRes = await fetch(`${realmApi}/client-scopes`, { headers: hdr })
+  if (!scopesRes.ok) throw new Error(`Failed to list client-scopes (${scopesRes.status})`)
+  const scopes = await scopesRes.json()
+  const nsCore = scopes.find((s) => s.name === 'ns-core')
+  if (nsCore) {
+    const hasSub = (nsCore.protocolMappers || []).some(
+      (m) => m.name === 'sub' || m.protocolMapper === 'oidc-sub-mapper',
+    )
+    if (!hasSub) {
+      const addMapperRes = await fetch(
+        `${realmApi}/client-scopes/${nsCore.id}/protocol-mappers/models`,
+        {
+          method: 'POST',
+          headers: hdr,
+          body: JSON.stringify({
+            name: 'sub',
+            protocol: 'openid-connect',
+            protocolMapper: 'oidc-sub-mapper',
+            consentRequired: false,
+            config: {
+              'introspection.token.claim': 'true',
+              'access.token.claim': 'true',
+            },
+          }),
+        },
+      )
+      if (!addMapperRes.ok) {
+        throw new Error(`Failed to add oidc-sub-mapper to ns-core (${addMapperRes.status})`)
+      }
+    }
+  }
+
   console.log(
     `[bootstrap-keycloak-dev] Initialized ${pwUpdated} synthetic dev users and ${svcUpdated} svc-* service accounts in realm '${REALM}'.`,
   )

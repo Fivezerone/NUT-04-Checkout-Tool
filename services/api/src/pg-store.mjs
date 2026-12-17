@@ -11,6 +11,10 @@ import { ingestVerifiedBatch } from './exchange/event-proof.mjs'
 import { computeCadAuditRowHash, INITIAL_PREV_HASH } from './audit/verifier.mjs'
 
 const { Pool } = pg
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+function isUuid(val) {
+  return typeof val === 'string' && UUID_RE.test(val)
+}
 
 export class PostgresTelemetryStore {
   constructor(options = {}) {
@@ -94,7 +98,7 @@ export class PostgresTelemetryStore {
   }
 
   async getTenant(tenantId) {
-    if (!tenantId || tenantId === '00000000-0000-0000-0000-000000000000') return null
+    if (!isUuid(tenantId) || tenantId === '00000000-0000-0000-0000-000000000000') return null
     const res = await this.pool.query(
       'SELECT id, name, slug, status, config, config_version, created_at, updated_at FROM public.tenants WHERE id = $1::uuid',
       [tenantId],
@@ -122,6 +126,9 @@ export class PostgresTelemetryStore {
   // --- Staff & Members ---
 
   async listMembers(tenantId) {
+    if (!isUuid(tenantId) || tenantId === '00000000-0000-0000-0000-000000000000') {
+      return []
+    }
     const res = await this.pool.query(
       `SELECT tenant_id, user_id, email, role, licence_number, licence_expiry, licence_verified, status, created_at
        FROM public.tenant_members WHERE tenant_id = $1::uuid ORDER BY created_at DESC`,
@@ -168,6 +175,7 @@ export class PostgresTelemetryStore {
   // --- Targets ---
 
   async listTargets(tenantId, subject = null) {
+    if (!isUuid(tenantId) || tenantId === '00000000-0000-0000-0000-000000000000') return []
     const res = await this.pool.query(
       `SELECT * FROM public.patient_targets WHERE tenant_id = $1::uuid AND ($2::text IS NULL OR subject_ref=$2) ORDER BY created_at DESC`,
       [tenantId, subject],
@@ -176,7 +184,7 @@ export class PostgresTelemetryStore {
   }
 
   async targetScope(tenantId, targetId) {
-    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(targetId)) return null
+    if (!isUuid(tenantId) || !isUuid(targetId)) return null
     const { rows } = await this.pool.query(
       'SELECT subject_ref,set_by FROM public.patient_targets WHERE tenant_id=$1 AND target_id=$2',
       [tenantId, targetId],
@@ -246,6 +254,13 @@ export class PostgresTelemetryStore {
   // --- Health Modes ---
 
   async listHealthModes(tenantId) {
+    if (!tenantId || tenantId === '00000000-0000-0000-0000-000000000000') {
+      const res = await this.pool.query(
+        'SELECT * FROM public.health_modes ORDER BY updated_at DESC',
+      )
+      return res.rows
+    }
+    if (!isUuid(tenantId)) return []
     const res = await this.pool.query(
       'SELECT * FROM public.health_modes WHERE tenant_id = $1::uuid ORDER BY updated_at DESC',
       [tenantId],
@@ -305,6 +320,7 @@ export class PostgresTelemetryStore {
   // --- Patient Links & Consents ---
 
   async listPatientLinks(tenantId, actor = null) {
+    if (!isUuid(tenantId) || tenantId === '00000000-0000-0000-0000-000000000000') return []
     return inTenant(
       this.pool,
       tenantId,
@@ -381,6 +397,7 @@ export class PostgresTelemetryStore {
   }
 
   async listTenantConsents(tenantId, actor = null) {
+    if (!isUuid(tenantId) || tenantId === '00000000-0000-0000-0000-000000000000') return []
     return inTenant(
       this.pool,
       tenantId,
@@ -539,18 +556,25 @@ export class PostgresTelemetryStore {
       await client.query('BEGIN')
       await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`audit_ledger_${tId}`])
       const prevRes = await client.query(
-        'SELECT seq, row_hash FROM audit.ledger WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1',
+        'SELECT seq, tenant_seq, row_hash FROM audit.ledger WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1',
         [tId],
       )
       const prevHash = prevRes.rows[0]?.row_hash || INITIAL_PREV_HASH
+      const countRes = await client.query(
+        'SELECT COUNT(*)::bigint AS total FROM audit.ledger WHERE tenant_id = $1',
+        [tId],
+      )
+      const tenantSeq = Number(countRes.rows[0]?.total || 0) + 1
       const seqRes = await client.query(
         "SELECT nextval(pg_get_serial_sequence('audit.ledger', 'seq')) AS next_seq",
       )
       const seq = Number(seqRes.rows[0].next_seq)
+      const eventId = entry.event_id || randomUUID()
       const occurredAt = new Date().toISOString()
 
       const payload = {
-        seq,
+        seq: tenantSeq,
+        event_id: eventId,
         hash_version: hashVersion,
         tenant_id: tId,
         occurred_at: occurredAt,
@@ -573,23 +597,37 @@ export class PostgresTelemetryStore {
 
       const ins = await client.query(
         `INSERT INTO audit.ledger (
-           seq, chain_id, tenant_id, occurred_at, actor_ref, actor_role, actor_code_ver,
-           purpose, action, resource_ref, subject_ref, before_hash, after_hash,
-           policy_ver, policy_rule, policy_decision, reason, prev_hash, row_hash
-         ) VALUES ($1, $2, $3, $4::timestamptz, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
-         RETURNING seq, chain_id, tenant_id, occurred_at, actor_ref AS actor_id, actor_role, action,
-                   purpose, resource_ref, subject_ref, policy_ver, policy_rule, policy_decision,
-                   reason, prev_hash, row_hash`,
+           seq, tenant_seq, event_id, hash_version, chain_id, tenant_id, occurred_at,
+           actor_ref, actor_role, actor_code_ver, session_id,
+           purpose, action, mutation_type, resource_type, resource_id, resource_ref, subject_ref,
+           before_hash, after_hash, policy_ver, policy_rule, policy_decision, reason, prev_hash, row_hash
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6, $7::timestamptz,
+           $8, $9, $10, $11,
+           $12, $13, $14, $15, $16, $17, $18,
+           $19, $20, $21, $22, $23, $24, $25, $26
+         )
+         RETURNING seq, tenant_seq, event_id, hash_version, chain_id, tenant_id, occurred_at,
+                   actor_ref AS actor_id, actor_role, session_id, action, mutation_type,
+                   resource_type, resource_id, purpose, resource_ref, subject_ref,
+                   policy_ver, policy_rule, policy_decision, reason, prev_hash, row_hash`,
         [
           seq,
+          tenantSeq,
+          eventId,
+          hashVersion,
           entry.chain_id || 'platform',
           tId,
           occurredAt,
           payload.actor_id,
           payload.actor_role,
           entry.code_ver || 'api@1.0.0',
+          payload.session_id,
           payload.purpose,
           payload.action,
+          payload.mutation_type,
+          payload.resource_type,
+          payload.resource_id,
           `${payload.resource_type}${payload.resource_id ? '/' + payload.resource_id : ''}`,
           payload.subject_ref,
           entry.before_hash || null,
@@ -603,7 +641,17 @@ export class PostgresTelemetryStore {
         ],
       )
       await client.query('COMMIT')
-      return { ...ins.rows[0], hash_version: hashVersion }
+      const inserted = ins.rows[0]
+      return {
+        ...inserted,
+        seq: Number(inserted.tenant_seq ?? inserted.seq),
+        global_seq: Number(inserted.seq),
+        hash_version: Number(inserted.hash_version ?? hashVersion),
+        occurred_at:
+          inserted.occurred_at instanceof Date
+            ? inserted.occurred_at.toISOString()
+            : String(inserted.occurred_at),
+      }
     } catch (err) {
       await client.query('ROLLBACK')
       throw err
@@ -613,24 +661,37 @@ export class PostgresTelemetryStore {
   }
 
   async listCadAudit(tenantId, limit = 100) {
+    const mapAuditRow = (row) => ({
+      ...row,
+      event_id: row.event_id || `ev-${row.seq}`,
+      seq: Number(row.tenant_seq ?? row.seq),
+      global_seq: Number(row.seq),
+      hash_version: Number(row.hash_version ?? 1),
+      mutation_type: row.mutation_type || 'read',
+      resource_type: row.resource_type || row.resource_ref || 'unknown',
+      occurred_at:
+        row.occurred_at instanceof Date ? row.occurred_at.toISOString() : String(row.occurred_at),
+    })
     if (!tenantId || tenantId === 'all') {
       const res = await this.pool.query(
-        `SELECT seq, chain_id, tenant_id, occurred_at, actor_ref AS actor_id, actor_role, action,
-                purpose, resource_ref, subject_ref, policy_ver, policy_rule, policy_decision,
-                reason, prev_hash, row_hash
+        `SELECT seq, tenant_seq, event_id, hash_version, chain_id, tenant_id, occurred_at,
+                actor_ref AS actor_id, actor_role, session_id, action, mutation_type,
+                resource_type, resource_id, purpose, resource_ref, subject_ref,
+                policy_ver, policy_rule, policy_decision, reason, prev_hash, row_hash
          FROM audit.ledger ORDER BY seq DESC LIMIT $1`,
         [limit],
       )
-      return res.rows
+      return res.rows.map(mapAuditRow)
     }
     const res = await this.pool.query(
-      `SELECT seq, chain_id, tenant_id, occurred_at, actor_ref AS actor_id, actor_role, action,
-              purpose, resource_ref, subject_ref, policy_ver, policy_rule, policy_decision,
-              reason, prev_hash, row_hash
+      `SELECT seq, tenant_seq, event_id, hash_version, chain_id, tenant_id, occurred_at,
+              actor_ref AS actor_id, actor_role, session_id, action, mutation_type,
+              resource_type, resource_id, purpose, resource_ref, subject_ref,
+              policy_ver, policy_rule, policy_decision, reason, prev_hash, row_hash
        FROM audit.ledger WHERE tenant_id = $1 ORDER BY seq DESC LIMIT $2`,
       [String(tenantId), limit],
     )
-    return res.rows
+    return res.rows.map(mapAuditRow)
   }
 
   async listAuditEntriesAfterSeq(afterSeq = 0, limit = 5000) {
@@ -677,9 +738,11 @@ export class PostgresTelemetryStore {
 
   // --- Patient Directory & Overview ---
 
-  async getPatientDirectory(tenantId) {
-    const links = (await this.listPatientLinks(tenantId)).filter((l) => l.status === 'confirmed')
-    const consents = await this.listTenantConsents(tenantId)
+  async getPatientDirectory(tenantId, actor = null) {
+    const links = (await this.listPatientLinks(tenantId, actor)).filter(
+      (l) => l.status === 'confirmed',
+    )
+    const consents = await this.listTenantConsents(tenantId, actor)
     const targets = await this.listTargets(tenantId)
     return links.map((link) => ({
       id: link.id,
@@ -717,6 +780,7 @@ export class PostgresTelemetryStore {
   }
 
   async treatmentRelationship(tenant, clinician, subject) {
+    if (!isUuid(tenant)) return null
     return inTenant(
       this.pool,
       tenant,

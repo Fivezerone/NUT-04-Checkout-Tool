@@ -13,11 +13,16 @@ interface DieticianInsightsProps {
 
 export function DieticianInsightsView({ onNavigate, cohortTrend }: DieticianInsightsProps) {
   const [liveTrend, setLiveTrend] = useState<TrendPoint[]>(cohortTrend || [])
-  const [loading, setLoading] = useState<boolean>(!cohortTrend)
+  const [loading, setLoading] = useState<boolean>(false)
   const [loadError, setLoadError] = useState<string | null>(null)
 
   const loadInsights = useCallback(async () => {
-    if (cohortTrend) return
+    if (!cohortTrend) {
+      setLiveTrend([])
+      setLoading(false)
+      setLoadError(null)
+      return
+    }
     setLoading(true)
     setLoadError(null)
     try {
@@ -36,9 +41,10 @@ export function DieticianInsightsView({ onNavigate, cohortTrend }: DieticianInsi
       setLiveTrend(cohortTrend)
       setLoading(false)
     } else {
-      loadInsights()
+      setLiveTrend([])
+      setLoading(false)
     }
-  }, [cohortTrend, loadInsights])
+  }, [cohortTrend])
 
   const points = cohortTrend ?? liveTrend
   const hasData = points.length > 0

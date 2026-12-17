@@ -67,11 +67,12 @@ function toCadUserClaims(claims: CanonicalClaims | null): CadUserClaims {
 
 function hasServerMfaAssurance(acr?: string | number, amr?: string[]): boolean {
   const acrStr = acr !== undefined ? String(acr) : ''
-  return Boolean(
-    acrStr === 'aal2' ||
-      acrStr === '2' ||
-      (Array.isArray(amr) && (amr.includes('otp') || amr.includes('webauthn'))),
-  )
+  const hasAcr2 = acrStr === 'aal2' || acrStr === '2'
+  if (!hasAcr2) return false
+  if (Array.isArray(amr) && amr.length > 0) {
+    return amr.includes('otp') || amr.includes('webauthn') || amr.includes('mfa')
+  }
+  return true
 }
 
 const AuthContext = createContext<AuthContextType>({
@@ -93,6 +94,14 @@ const AuthContext = createContext<AuthContextType>({
 })
 
 export const useCadAuth = () => useContext(AuthContext)
+
+const TENANT_LISTING_ROLES = new Set<CadRole>([
+  'role:platform_operator',
+  'role:cto',
+  'role:security_privacy_lead',
+  'role:hospital_compliance_admin',
+  'role:hospital_billing_admin',
+])
 
 export const CadAuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<{ id: string; email?: string } | null>(null)
@@ -152,19 +161,31 @@ export const CadAuthProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return { ...defaultClaims, email }
   }
 
-  const refreshTenants = useCallback(async (targetTenantId: string) => {
-    try {
-      const list = await cadApi.getTenants()
-      setAvailableTenants(list)
-      const matched = list.find((t) => t.id === targetTenantId) || null
-      if (matched) {
-        setActiveTenant(matched)
+  const refreshTenants = useCallback(
+    async (targetTenantId: string, role?: CadRole | null, fallbackTenant?: Tenant | null) => {
+      if (!role || !TENANT_LISTING_ROLES.has(role)) {
+        if (fallbackTenant) {
+          setAvailableTenants([fallbackTenant])
+          setActiveTenant(fallbackTenant)
+        } else {
+          setAvailableTenants([])
+        }
+        return
       }
-    } catch (err) {
-      console.warn('[CAD Auth] Failed to load tenants from server:', err)
-      setAvailableTenants([])
-    }
-  }, [])
+      try {
+        const list = await cadApi.getTenants()
+        setAvailableTenants(list)
+        const matched = list.find((t) => t.id === targetTenantId) || null
+        if (matched) {
+          setActiveTenant(matched)
+        }
+      } catch (err) {
+        console.warn('[CAD Auth] Failed to load tenants from server:', err)
+        setAvailableTenants(fallbackTenant ? [fallbackTenant] : [])
+      }
+    },
+    [],
+  )
 
   useEffect(() => {
     let mounted = true
@@ -200,7 +221,11 @@ export const CadAuthProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 setActiveTenant(pkceRes.tenant)
               }
               setMfaVerified(hasServerMfaAssurance(pkceRes.claims.acr, pkceRes.claims.amr))
-              await refreshTenants(pkceRes.claims.tenantId)
+              await refreshTenants(
+                pkceRes.claims.tenantId,
+                pkceRes.claims.role as CadRole,
+                pkceRes.tenant || null,
+              )
               setIsLoading(false)
               return
             }
@@ -224,23 +249,23 @@ export const CadAuthProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 acr: capsRes.user.acr,
                 amr: capsRes.user.amr,
               })
-              setActiveTenant(
+              const resolvedTenantRecord =
                 capsRes.tenant_record || {
                   id: capsRes.tenant.id,
                   name: capsRes.tenant.label,
                   slug: capsRes.tenant.label.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-                  status: 'active',
+                  status: 'active' as const,
                   config: {},
                   config_version: 1,
                   created_at: new Date().toISOString(),
                   updated_at: new Date().toISOString(),
-                },
-              )
+                }
+              setActiveTenant(resolvedTenantRecord)
               setMfaVerified(
                 capsRes.step_up_required.length === 0 &&
                   hasServerMfaAssurance(capsRes.user.acr, capsRes.user.amr),
               )
-              await refreshTenants(capsRes.tenant.id)
+              await refreshTenants(capsRes.tenant.id, verifiedRole, resolvedTenantRecord)
               setIsLoading(false)
               return
             }
@@ -257,7 +282,7 @@ export const CadAuthProvider: React.FC<{ children: React.ReactNode }> = ({ child
             setUser({ id: userClaims.userId, email: userClaims.email })
             setClaims(userClaims)
             setMfaVerified(hasServerMfaAssurance(userClaims.acr, userClaims.amr))
-            await refreshTenants(userClaims.tenantId)
+            await refreshTenants(userClaims.tenantId, userClaims.role)
           }
         }
       } catch (err: any) {
