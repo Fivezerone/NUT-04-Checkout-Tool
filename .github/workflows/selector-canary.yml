@@ -1,9 +1,15 @@
-name: Nightly Live Selector Canary (T-04 / Spec 1.3)
+name: Nightly Synthetic Selector Regression & Live Probe
 
 on:
   schedule:
     - cron: '0 2 * * *'
   workflow_dispatch:
+    inputs:
+      live_probe:
+        description: 'Run low-budget read-only public retailer probe'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}
@@ -13,7 +19,7 @@ permissions: {}
 
 jobs:
   selector-canary:
-    name: Retailer DOM Selector Canary (<= 2% Failure Gate)
+    name: Synthetic Selector Regression & Reference Check
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -26,7 +32,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Run Retailer Selector Canary Check
+      - name: Run Synthetic Selector Regression (<= 2% Failure Gate)
         run: node scripts/verify-selector-canary.mjs
       - name: Run 20-Product & Top-500 Reference Regression
         run: node scripts/verify-validation-suite.mjs
+      - name: Run Read-Only Public Retailer Probe (non-blocking if external origin unreachable)
+        env:
+          LIVE_PROBE_ENABLED: ${{ inputs.live_probe == true && 'true' || vars.LIVE_PROBE_ENABLED || 'false' }}
+        run: node scripts/probe-live-retailers.mjs
+      - name: Sanitize & upload nightly reports
+        if: always()
+        run: node scripts/sanitize-ci-artifacts.mjs --require reports/selectors.json,reports/catalog-validation.json,reports/live-probe.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-selector-reports-${{ github.run_id }}
+          path: |
+            reports/selectors.json
+            reports/catalog-validation.json
+            reports/live-probe.json
+          retention-days: 14

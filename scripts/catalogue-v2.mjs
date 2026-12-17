@@ -1,11 +1,18 @@
+import { execFileSync } from 'node:child_process'
 import { createHash, createPublicKey, verify } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { RETAILER_BY_ID, RETAILER_REGISTRY, REQUIRED_RETAILERS } from './retailer-registry.mjs'
 
-const pinned = {
-  carrefour: 'ceab75c7eb07a980dc933f08ff250edff4338671e02fb05023dcd12bec83dbca',
-  naivas: '393cf793c83b3deaa4ed688f94dd3821ed3b728af9d44fa3372440cd5a8e678f',
-  quickmart: '7a2775523d3d9b8a59d370365e7bc7affb3a1864b73b327ee650e6f810b792ca',
+const pinned = Object.fromEntries(RETAILER_REGISTRY.map((r) => [r.id, r.sha256]))
+
+export class CatalogValidationError extends Error {
+  constructor(code, message, details = {}) {
+    super(`${code}: ${message}`)
+    this.name = 'CatalogValidationError'
+    this.code = code
+    this.details = details
+  }
 }
 
 const sha = (value) => createHash('sha256').update(value).digest('hex')
@@ -79,26 +86,205 @@ export async function scoring() {
   )
 }
 
-export const catalogueRetailers = Object.freeze(Object.keys(pinned))
+export const catalogueRetailers = Object.freeze([...REQUIRED_RETAILERS])
 
-export function readPinnedCatalogue(store, directory = 'src/extension/data') {
-  if (!Object.hasOwn(pinned, store)) throw new Error('UNKNOWN_CATALOGUE')
+export function readPinnedCatalogue(store, directory = 'src/extension/data', options = {}) {
+  const entry = RETAILER_BY_ID[String(store || '').toLowerCase()]
+  if (!entry) {
+    throw new CatalogValidationError('UNKNOWN_CATALOGUE', `Unknown retailer "${store}"`, {
+      retailer: store,
+    })
+  }
+  const filePath = join(directory, entry.dataFile)
   let source
   try {
-    source = readFileSync(join(directory, store + '_products.json'), 'utf8').replaceAll(
-      '\r\n',
-      '\n',
-    )
+    source = readFileSync(filePath, 'utf8').replaceAll('\r\n', '\n')
   } catch (error) {
     if (error.code === 'ENOENT') {
-      throw new Error('CATALOGUE_REQUIRED ' + store, { cause: error })
+      throw new CatalogValidationError(
+        'CATALOG_REQUIRED_MISSING',
+        `Required catalog missing for ${store} at ${filePath}`,
+        { retailer: store, path: filePath, cause: error },
+      )
     }
     throw error
   }
-  if (sha(source) !== pinned[store]) throw new Error('CATALOGUE_HASH_MISMATCH ' + store)
-  const rows = JSON.parse(source)
-  if (!Array.isArray(rows) || !rows.length) throw new Error('EMPTY_CATALOGUE')
+  if (options.verifyChecksum !== false) {
+    const actualHash = sha(source)
+    if (actualHash !== entry.sha256) {
+      throw new CatalogValidationError(
+        'CATALOG_CHECKSUM_MISMATCH',
+        `Checksum mismatch for ${store} at ${filePath} (expected ${entry.sha256}, got ${actualHash})`,
+        { retailer: store, path: filePath, expected: entry.sha256, actual: actualHash },
+      )
+    }
+  }
+  let rows
+  try {
+    rows = JSON.parse(source)
+  } catch (error) {
+    throw new CatalogValidationError(
+      'CATALOG_SCHEMA_INVALID',
+      `Malformed JSON catalog for ${store} at ${filePath}: ${error.message}`,
+      { retailer: store, path: filePath },
+    )
+  }
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new CatalogValidationError(
+      'CATALOG_SCHEMA_INVALID',
+      `Catalog for ${store} at ${filePath} must be a non-empty JSON array`,
+      { retailer: store, path: filePath, count: Array.isArray(rows) ? rows.length : 0 },
+    )
+  }
+  for (let i = 0; i < Math.min(rows.length, 50); i++) {
+    const row = rows[i]
+    if (!row || typeof row !== 'object' || !row.Identity?.ProductID || !row.Identity?.ProductName) {
+      throw new CatalogValidationError(
+        'CATALOG_SCHEMA_INVALID',
+        `Catalog row ${i} for ${store} missing Identity.ProductID or Identity.ProductName`,
+        { retailer: store, path: filePath, rowIndex: i },
+      )
+    }
+    if (row.Identity?.Retailer && String(row.Identity.Retailer).toLowerCase() !== entry.id) {
+      throw new CatalogValidationError(
+        'CATALOG_SCHEMA_INVALID',
+        `Catalog row ${i} in ${filePath} belongs to ${row.Identity.Retailer}, expected ${entry.code}`,
+        { retailer: store, path: filePath, rowIndex: i },
+      )
+    }
+  }
+  const minRows = options.minRows ?? 0
+  if (minRows > 0 && rows.length < minRows) {
+    throw new CatalogValidationError(
+      'CATALOG_UNDERSIZED',
+      `Catalog for ${store} has ${rows.length} rows, below required minimum ${minRows}`,
+      { retailer: store, path: filePath, count: rows.length, minRows },
+    )
+  }
   return rows
+}
+
+export function verifyPackagedCatalogFolder(folder) {
+  const lockPath = join(folder, 'catalogue-lock.json')
+  let lock
+  try {
+    lock = JSON.parse(readFileSync(lockPath, 'utf8'))
+  } catch (error) {
+    throw new CatalogValidationError(
+      'CATALOG_REQUIRED_MISSING',
+      `Packaged catalogue-lock.json missing or invalid at ${lockPath}`,
+      { path: lockPath, cause: error },
+    )
+  }
+  const errors = []
+  for (const entry of RETAILER_REGISTRY) {
+    if (!entry.requiredBenchmark) continue
+    const filePath = join(folder, entry.dataFile)
+    try {
+      const content = readFileSync(filePath, 'utf8')
+      const rows = JSON.parse(content)
+      if (!Array.isArray(rows) || rows.length < entry.sampleSize) {
+        errors.push({
+          retailer: entry.id,
+          code: 'CATALOG_UNDERSIZED',
+          path: filePath,
+          count: Array.isArray(rows) ? rows.length : 0,
+        })
+      } else if (lock[entry.id]?.output && sha(content) !== lock[entry.id].output) {
+        errors.push({
+          retailer: entry.id,
+          code: 'CATALOG_CHECKSUM_MISMATCH',
+          path: filePath,
+        })
+      }
+    } catch (error) {
+      errors.push({
+        retailer: entry.id,
+        code: error.code === 'ENOENT' ? 'CATALOG_REQUIRED_MISSING' : 'CATALOG_SCHEMA_INVALID',
+        path: filePath,
+        message: error.message,
+      })
+    }
+  }
+  if (errors.length > 0) {
+    const first = errors[0]
+    throw new CatalogValidationError(
+      first.code,
+      `Packaged catalog check failed for ${errors.map((e) => `${e.retailer}(${e.code})`).join(', ')}`,
+      { errors },
+    )
+  }
+  return lock
+}
+
+export function verifyExtensionZipCatalogs(zipPath) {
+  let listing
+  try {
+    listing = execFileSync('unzip', ['-Z1', zipPath], { encoding: 'utf8' })
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+  } catch (error) {
+    throw new CatalogValidationError(
+      'CATALOG_REQUIRED_MISSING',
+      `Failed to inspect extension ZIP at ${zipPath}: ${error.message}`,
+      { path: zipPath },
+    )
+  }
+  const filesInZip = new Set(listing)
+  if (!filesInZip.has('data/catalogue-lock.json')) {
+    throw new CatalogValidationError(
+      'CATALOG_REQUIRED_MISSING',
+      `Extension ZIP ${zipPath} missing data/catalogue-lock.json`,
+      { path: zipPath },
+    )
+  }
+  const lock = JSON.parse(
+    execFileSync('unzip', ['-p', zipPath, 'data/catalogue-lock.json'], {
+      encoding: 'utf8',
+      maxBuffer: 10 * 1024 * 1024,
+    }),
+  )
+  const errors = []
+  for (const entry of RETAILER_REGISTRY) {
+    if (!entry.requiredBenchmark) continue
+    const zipEntry = `data/${entry.dataFile}`
+    if (!filesInZip.has(zipEntry)) {
+      errors.push({ retailer: entry.id, code: 'CATALOG_REQUIRED_MISSING', path: zipEntry })
+      continue
+    }
+    const content = execFileSync('unzip', ['-p', zipPath, zipEntry], {
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    })
+    let rows
+    try {
+      rows = JSON.parse(content)
+    } catch {
+      errors.push({ retailer: entry.id, code: 'CATALOG_SCHEMA_INVALID', path: zipEntry })
+      continue
+    }
+    if (!Array.isArray(rows) || rows.length < entry.sampleSize) {
+      errors.push({
+        retailer: entry.id,
+        code: 'CATALOG_UNDERSIZED',
+        path: zipEntry,
+        count: Array.isArray(rows) ? rows.length : 0,
+      })
+      continue
+    }
+    if (lock[entry.id]?.output && sha(content) !== lock[entry.id].output) {
+      errors.push({ retailer: entry.id, code: 'CATALOG_CHECKSUM_MISMATCH', path: zipEntry })
+    }
+  }
+  if (errors.length > 0) {
+    throw new CatalogValidationError(
+      errors[0].code,
+      `Extension ZIP ${zipPath} failed catalog integrity: ${errors.map((e) => `${e.retailer}(${e.code})`).join(', ')}`,
+      { zipPath, errors },
+    )
+  }
+  return { zipPath, verifiedRetailers: REQUIRED_RETAILERS, lock }
 }
 
 export async function packageCatalogues(folder) {

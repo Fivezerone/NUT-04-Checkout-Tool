@@ -91,7 +91,8 @@ FROM deps AS e2e
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN mkdir -p /opt/ms-playwright \
   && ./node_modules/.bin/playwright install --with-deps chromium \
-  && chmod -R a+rX /opt/ms-playwright
+  && chmod -R a+rX /opt/ms-playwright \
+  && node -e "import('playwright').then(async ({ chromium }) => { const b = await chromium.launch({ headless: true, args: ['--no-sandbox'] }); await b.close(); console.log('✓ Playwright Chromium launch verified.'); })"
 
 COPY --chown=appuser:appgroup . .
 USER appuser

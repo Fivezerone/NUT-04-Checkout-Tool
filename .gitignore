@@ -19,6 +19,8 @@ eslint-report.txt
 publish-report.json
 test-results/
 playwright-report/
+e2e/results/
+reports/
 *.zip
 
 # Assessment / log exports (may contain user data)

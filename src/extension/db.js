@@ -58,6 +58,7 @@ var NutriScoreDB = (() => {
     extractBrand: () => extractBrand,
     extractSize: () => extractSize,
     extractUrlSlug: () => extractUrlSlug,
+    filterLedgerEntriesForTimeframe: () => filterLedgerEntriesForTimeframe,
     flushTelemetryQueue: () => flushTelemetryQueue,
     gateNutrients: () => gateNutrients,
     generateUlid: () => generateUlid,
@@ -102,6 +103,7 @@ var NutriScoreDB = (() => {
     resetTelemetryCounters: () => resetTelemetryCounters,
     resolveBatch: () => resolveBatch,
     resolveDisplayCategory: () => resolveDisplayCategory,
+    resolveProductIdentity: () => resolveProductIdentity,
     resolveProductMatch: () => resolveProductMatch,
     resolveTimeframe: () => resolveTimeframe,
     savePendingCartSync: () => savePendingCartSync,
@@ -1864,6 +1866,71 @@ var NutriScoreDB = (() => {
     await tx.done;
     return resolutions;
   }
+  function resolveProductIdentity(obs, catalog) {
+    const ret = String(obs.retailer || "NAIVAS").toUpperCase();
+    const byId = /* @__PURE__ */ new Map();
+    const singleIdx = /* @__PURE__ */ new Map();
+    const blkIdx = /* @__PURE__ */ new Map();
+    for (const prod of catalog) {
+      const pid = String(prod.Identity?.ProductID || prod.product_id || prod.productId || prod.id || "");
+      if (!pid) continue;
+      byId.set(pid, prod);
+      for (const entry of buildNmeIndexForProduct(ret, prod)) {
+        if (entry.value?.is_blk) {
+          const list = blkIdx.get(entry.key) || [];
+          list.push(pid);
+          blkIdx.set(entry.key, list);
+        } else if (entry.value?.product_id && !singleIdx.has(entry.key)) {
+          singleIdx.set(entry.key, String(entry.value.product_id));
+        }
+      }
+    }
+    const pick = (pid, method, p) => {
+      if (!pid) return null;
+      const prod = byId.get(pid);
+      if (!prod) return null;
+      const rs = String(prod.Validation?.ReviewState || prod.review_state || "ESTIMATED").toUpperCase();
+      return { productId: pid, method, p, reviewState: p >= 0.92 ? rs : "ESTIMATED" };
+    };
+    if (obs.gtin) {
+      const hit = pick(singleIdx.get(`gtin:${String(obs.gtin).trim()}`), "M1", 1);
+      if (hit) return hit;
+    }
+    if (obs.sku) {
+      const hit = pick(singleIdx.get(`sku:${ret}:${String(obs.sku).trim()}`), "M2", 0.99);
+      if (hit) return hit;
+    }
+    if (obs.name) {
+      const normName = normalizeProductName(obs.name);
+      const brand = extractBrand(obs.name);
+      const size = extractSize(obs.sizeText || obs.name);
+      const hit = pick(singleIdx.get(buildK3Key(ret, brand, normName, size)), "M3", 0.99);
+      if (hit) return hit;
+      const cands = blkIdx.get(buildBlkKey(ret, brand, getSizeBucket(size))) || [];
+      let bestPid = null;
+      let bestScore = 0;
+      for (const cid of cands) {
+        const c = byId.get(cid);
+        const cName = c?.Identity?.ProductName || c?.canonical_name || c?.name || "";
+        const nCand = normalizeProductName(cName);
+        const score = calibratedMatchProbability({
+          tokenJw: Math.max(computeTokenSetSimilarity(obs.name, cName), jaroWinkler(normName, nCand)),
+          trigramCos: char3GramCosine(normName, nCand),
+          sizeRatio: 0.9,
+          brandEq: brand === extractBrand(cName, c?.brand) ? 1 : 0,
+          catAgree: 0.5
+        });
+        if (score > bestScore) {
+          bestScore = score;
+          bestPid = cid;
+        }
+      }
+      if (bestPid && bestScore >= 0.8) {
+        return pick(bestPid, "M4", Number(bestScore.toFixed(3)));
+      }
+    }
+    return { productId: null, method: null, p: 0, reviewState: "UNVERIFIED" };
+  }
   async function rebuildNmeIndex(database) {
     const db = database || await getDB();
     if (!db.objectStoreNames.contains("nme_index")) return 0;
@@ -2049,125 +2116,195 @@ var NutriScoreDB = (() => {
     });
   }
 
-  // node_modules/date-fns/toDate.mjs
-  function toDate(argument) {
-    const argStr = Object.prototype.toString.call(argument);
-    if (argument instanceof Date || typeof argument === "object" && argStr === "[object Date]") {
-      return new argument.constructor(+argument);
-    } else if (typeof argument === "number" || argStr === "[object Number]" || typeof argument === "string" || argStr === "[object String]") {
-      return new Date(argument);
-    } else {
-      return /* @__PURE__ */ new Date(NaN);
-    }
-  }
-
-  // node_modules/date-fns/constructFrom.mjs
-  function constructFrom(date, value) {
-    if (date instanceof Date) {
-      return new date.constructor(value);
-    } else {
-      return new Date(value);
-    }
-  }
-
-  // node_modules/date-fns/addDays.mjs
-  function addDays(date, amount) {
-    const _date = toDate(date);
-    if (isNaN(amount)) return constructFrom(date, NaN);
-    if (!amount) {
-      return _date;
-    }
-    _date.setDate(_date.getDate() + amount);
-    return _date;
-  }
-
-  // node_modules/date-fns/addMonths.mjs
-  function addMonths(date, amount) {
-    const _date = toDate(date);
-    if (isNaN(amount)) return constructFrom(date, NaN);
-    if (!amount) {
-      return _date;
-    }
-    const dayOfMonth = _date.getDate();
-    const endOfDesiredMonth = constructFrom(date, _date.getTime());
-    endOfDesiredMonth.setMonth(_date.getMonth() + amount + 1, 0);
-    const daysInMonth = endOfDesiredMonth.getDate();
-    if (dayOfMonth >= daysInMonth) {
-      return endOfDesiredMonth;
-    } else {
-      _date.setFullYear(
-        endOfDesiredMonth.getFullYear(),
-        endOfDesiredMonth.getMonth(),
-        dayOfMonth
-      );
-      return _date;
-    }
-  }
-
-  // node_modules/date-fns/_lib/defaultOptions.mjs
-  var defaultOptions = {};
-  function getDefaultOptions() {
-    return defaultOptions;
-  }
-
-  // node_modules/date-fns/startOfWeek.mjs
-  function startOfWeek(date, options) {
-    const defaultOptions2 = getDefaultOptions();
-    const weekStartsOn = options?.weekStartsOn ?? options?.locale?.options?.weekStartsOn ?? defaultOptions2.weekStartsOn ?? defaultOptions2.locale?.options?.weekStartsOn ?? 0;
-    const _date = toDate(date);
-    const day = _date.getDay();
-    const diff = (day < weekStartsOn ? 7 : 0) + day - weekStartsOn;
-    _date.setDate(_date.getDate() - diff);
-    _date.setHours(0, 0, 0, 0);
-    return _date;
-  }
-
-  // node_modules/date-fns/startOfDay.mjs
-  function startOfDay(date) {
-    const _date = toDate(date);
-    _date.setHours(0, 0, 0, 0);
-    return _date;
-  }
-
-  // node_modules/date-fns/addWeeks.mjs
-  function addWeeks(date, amount) {
-    const days = amount * 7;
-    return addDays(date, days);
-  }
-
-  // node_modules/date-fns/startOfMonth.mjs
-  function startOfMonth(date) {
-    const _date = toDate(date);
-    _date.setDate(1);
-    _date.setHours(0, 0, 0, 0);
-    return _date;
-  }
-
-  // node_modules/date-fns/subDays.mjs
-  function subDays(date, amount) {
-    return addDays(date, -amount);
-  }
-
-  // node_modules/date-fns/subMonths.mjs
-  function subMonths(date, amount) {
-    return addMonths(date, -amount);
-  }
-
-  // node_modules/date-fns/subWeeks.mjs
-  function subWeeks(date, amount) {
-    return addWeeks(date, -amount);
-  }
-
   // src/ui/src/app/lib/timeframes.ts
-  function retentionCutoff(now = /* @__PURE__ */ new Date()) {
-    return now.getTime() - 90 * 864e5;
+  var DEFAULT_BUSINESS_TIME_ZONE = "Africa/Nairobi";
+  var DEFAULT_BUSINESS_LOCALE = "en-US";
+  var WEEKDAY_MAP = {
+    Sun: 0,
+    Mon: 1,
+    Tue: 2,
+    Wed: 3,
+    Thu: 4,
+    Fri: 5,
+    Sat: 6
+  };
+  var dtfPartsCache = /* @__PURE__ */ new Map();
+  function getPartsFormatter(timeZone) {
+    let fmt = dtfPartsCache.get(timeZone);
+    if (!fmt) {
+      fmt = new Intl.DateTimeFormat("en-US", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        weekday: "short",
+        hour12: false
+      });
+      dtfPartsCache.set(timeZone, fmt);
+    }
+    return fmt;
   }
-  function getTimeframe(key, nowMs = Date.now()) {
+  function getZonedCalendarParts(epochMs, timeZone = DEFAULT_BUSINESS_TIME_ZONE) {
+    const parts = getPartsFormatter(timeZone).formatToParts(new Date(epochMs));
+    let year = 1970;
+    let month = 1;
+    let day = 1;
+    let hour = 0;
+    let minute = 0;
+    let second = 0;
+    let weekday = 0;
+    for (const p of parts) {
+      if (p.type === "year") year = Number(p.value);
+      else if (p.type === "month") month = Number(p.value);
+      else if (p.type === "day") day = Number(p.value);
+      else if (p.type === "hour") {
+        const h = Number(p.value);
+        hour = h === 24 ? 0 : h;
+      } else if (p.type === "minute") minute = Number(p.value);
+      else if (p.type === "second") second = Number(p.value);
+      else if (p.type === "weekday") weekday = WEEKDAY_MAP[p.value] ?? 0;
+    }
+    return { year, month, day, hour, minute, second, weekday };
+  }
+  function getZoneOffsetMs(epochMs, timeZone) {
+    const p = getZonedCalendarParts(epochMs, timeZone);
+    const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second, 0);
+    const wholeSecEpoch = Math.floor(epochMs / 1e3) * 1e3;
+    return asUtc - wholeSecEpoch;
+  }
+  function zonedDateTimeToEpochMs(parts, timeZone = DEFAULT_BUSINESS_TIME_ZONE) {
+    const utcGuess = Date.UTC(
+      parts.year,
+      parts.month - 1,
+      parts.day,
+      parts.hour ?? 0,
+      parts.minute ?? 0,
+      parts.second ?? 0,
+      parts.ms ?? 0
+    );
+    const offset1 = getZoneOffsetMs(utcGuess, timeZone);
+    const pass1 = utcGuess - offset1;
+    const offset2 = getZoneOffsetMs(pass1, timeZone);
+    return utcGuess - offset2;
+  }
+  function startOfHourInZone(epochMs, timeZone = DEFAULT_BUSINESS_TIME_ZONE) {
+    const p = getZonedCalendarParts(epochMs, timeZone);
+    return zonedDateTimeToEpochMs(
+      { year: p.year, month: p.month, day: p.day, hour: p.hour, minute: 0, second: 0, ms: 0 },
+      timeZone
+    );
+  }
+  function startOfDayInZone(epochMs, timeZone = DEFAULT_BUSINESS_TIME_ZONE) {
+    const p = getZonedCalendarParts(epochMs, timeZone);
+    return zonedDateTimeToEpochMs(
+      { year: p.year, month: p.month, day: p.day, hour: 0, minute: 0, second: 0, ms: 0 },
+      timeZone
+    );
+  }
+  function startOfWeekInZone(epochMs, timeZone = DEFAULT_BUSINESS_TIME_ZONE) {
+    const p = getZonedCalendarParts(epochMs, timeZone);
+    const diffToMonday = (p.weekday + 6) % 7;
+    const mondayUtc = new Date(Date.UTC(p.year, p.month - 1, p.day - diffToMonday));
+    return zonedDateTimeToEpochMs(
+      {
+        year: mondayUtc.getUTCFullYear(),
+        month: mondayUtc.getUTCMonth() + 1,
+        day: mondayUtc.getUTCDate(),
+        hour: 0,
+        minute: 0,
+        second: 0,
+        ms: 0
+      },
+      timeZone
+    );
+  }
+  function startOfMonthInZone(epochMs, timeZone = DEFAULT_BUSINESS_TIME_ZONE) {
+    const p = getZonedCalendarParts(epochMs, timeZone);
+    return zonedDateTimeToEpochMs(
+      { year: p.year, month: p.month, day: 1, hour: 0, minute: 0, second: 0, ms: 0 },
+      timeZone
+    );
+  }
+  function addDaysInZone(epochMs, days, timeZone = DEFAULT_BUSINESS_TIME_ZONE) {
+    const p = getZonedCalendarParts(epochMs, timeZone);
+    const shifted = new Date(Date.UTC(p.year, p.month - 1, p.day + days));
+    return zonedDateTimeToEpochMs(
+      {
+        year: shifted.getUTCFullYear(),
+        month: shifted.getUTCMonth() + 1,
+        day: shifted.getUTCDate(),
+        hour: p.hour,
+        minute: p.minute,
+        second: p.second,
+        ms: 0
+      },
+      timeZone
+    );
+  }
+  function addHoursInZone(epochMs, hours, timeZone = DEFAULT_BUSINESS_TIME_ZONE) {
+    const p = getZonedCalendarParts(epochMs, timeZone);
+    const shifted = new Date(Date.UTC(p.year, p.month - 1, p.day, p.hour + hours));
+    return zonedDateTimeToEpochMs(
+      {
+        year: shifted.getUTCFullYear(),
+        month: shifted.getUTCMonth() + 1,
+        day: shifted.getUTCDate(),
+        hour: shifted.getUTCHours(),
+        minute: p.minute,
+        second: p.second,
+        ms: 0
+      },
+      timeZone
+    );
+  }
+  function addMonthsInZone(epochMs, months, timeZone = DEFAULT_BUSINESS_TIME_ZONE) {
+    const p = getZonedCalendarParts(epochMs, timeZone);
+    const targetMonthIndex = p.month - 1 + months;
+    const targetYear = p.year + Math.floor(targetMonthIndex / 12);
+    const normMonth = (targetMonthIndex % 12 + 12) % 12;
+    const maxDayInMonth = new Date(Date.UTC(targetYear, normMonth + 1, 0)).getUTCDate();
+    return zonedDateTimeToEpochMs(
+      {
+        year: targetYear,
+        month: normMonth + 1,
+        day: Math.min(p.day, maxDayInMonth),
+        hour: p.hour,
+        minute: p.minute,
+        second: p.second,
+        ms: 0
+      },
+      timeZone
+    );
+  }
+  function formatTickLabelInZone(epochMs, bucketUnit, timeZone = DEFAULT_BUSINESS_TIME_ZONE, locale = DEFAULT_BUSINESS_LOCALE) {
+    const d = new Date(epochMs);
+    if (bucketUnit === "hour") {
+      return new Intl.DateTimeFormat(locale, {
+        timeZone,
+        hour: "2-digit",
+        minute: "2-digit"
+      }).format(d);
+    }
+    return new Intl.DateTimeFormat(locale, {
+      timeZone,
+      month: "short",
+      day: "numeric"
+    }).format(d);
+  }
+  var RETENTION_DAYS = 90;
+  function retentionCutoff(now = /* @__PURE__ */ new Date()) {
+    return now.getTime() - RETENTION_DAYS * 864e5;
+  }
+  function getTimeframe(key, nowMs = Date.now(), options = {}) {
+    const timeZone = options.timeZone || DEFAULT_BUSINESS_TIME_ZONE;
     const now = new Date(nowMs);
     switch (key) {
       case "today": {
-        const start = startOfDay(now).getTime();
-        const prevStart = subDays(start, 1).getTime();
+        const start = startOfDayInZone(nowMs, timeZone);
+        const prevStart = addDaysInZone(start, -1, timeZone);
         const elapsed = nowMs - start;
         return {
           key,
@@ -2175,15 +2312,16 @@ var NutriScoreDB = (() => {
           start,
           end: nowMs,
           bucket: "hour",
+          timeZone,
           previous: {
             start: prevStart,
-            end: prevStart + elapsed
+            end: Math.min(prevStart + elapsed, start - 1)
           }
         };
       }
       case "week": {
-        const start = startOfWeek(now, { weekStartsOn: 1 }).getTime();
-        const prevStart = subWeeks(start, 1).getTime();
+        const start = startOfWeekInZone(nowMs, timeZone);
+        const prevStart = addDaysInZone(start, -7, timeZone);
         const elapsed = nowMs - start;
         return {
           key,
@@ -2191,15 +2329,16 @@ var NutriScoreDB = (() => {
           start,
           end: nowMs,
           bucket: "day",
+          timeZone,
           previous: {
             start: prevStart,
-            end: prevStart + elapsed
+            end: Math.min(prevStart + elapsed, start - 1)
           }
         };
       }
       case "month": {
-        const start = startOfMonth(now).getTime();
-        const prevStart = subMonths(start, 1).getTime();
+        const start = startOfMonthInZone(nowMs, timeZone);
+        const prevStart = addMonthsInZone(start, -1, timeZone);
         const elapsed = nowMs - start;
         return {
           key,
@@ -2207,6 +2346,7 @@ var NutriScoreDB = (() => {
           start,
           end: nowMs,
           bucket: "day",
+          timeZone,
           previous: {
             start: prevStart,
             end: Math.min(prevStart + elapsed, start - 1)
@@ -2221,6 +2361,7 @@ var NutriScoreDB = (() => {
           start,
           end: nowMs,
           bucket: "week",
+          timeZone,
           previous: null
           // Older data does not exist under 90-day retention policy
         };
@@ -3084,62 +3225,59 @@ var NutriScoreDB = (() => {
 
   // src/ui/src/app/lib/db/analytics.ts
   var VALID_TIMEFRAMES = /* @__PURE__ */ new Set(["today", "week", "month", "3months"]);
-  function resolveTimeframe(timeframeKey, now = Date.now()) {
+  function resolveTimeframe(timeframeKey, now = Date.now(), options = {}) {
     const normalized = VALID_TIMEFRAMES.has(timeframeKey) ? timeframeKey : "3months";
-    const tf = getTimeframe(normalized, now);
-    const tickLabelFn = (ts) => {
-      const d = new Date(ts);
-      if (tf.bucket === "hour") {
-        return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      }
-      return d.toLocaleDateString([], { month: "short", day: "numeric" });
-    };
+    const timeZone = options.timeZone || DEFAULT_BUSINESS_TIME_ZONE;
+    const locale = options.locale || DEFAULT_BUSINESS_LOCALE;
+    const tf = getTimeframe(normalized, now, { timeZone });
+    const tickLabelFn = (ts) => formatTickLabelInZone(ts, tf.bucket, timeZone, locale);
     return {
       windowStart: tf.start,
       windowEnd: tf.end,
       bucketUnit: tf.bucket,
+      timeZone,
+      locale,
       tickLabelFormat: "short",
       tickLabelFn
     };
   }
+  function filterLedgerEntriesForTimeframe(entries, timeframeKey, options = {}) {
+    const nowMs = options.nowMs ?? Date.now();
+    const timeZone = options.timeZone || DEFAULT_BUSINESS_TIME_ZONE;
+    const normalized = VALID_TIMEFRAMES.has(timeframeKey) ? timeframeKey : "3months";
+    const tf = getTimeframe(normalized, nowMs, { timeZone });
+    const cutoff = retentionCutoff(new Date(nowMs));
+    const effectiveStart = Math.max(tf.start, cutoff);
+    const retailerFilter = options.retailerFilter || "all";
+    return entries.filter((e) => {
+      const ts = e.addedAt ?? e.firstSeenAt ?? 0;
+      const inTime = ts >= effectiveStart && ts <= tf.end;
+      const inRetailer = retailerFilter === "all" || e.retailer && e.retailer.toUpperCase() === retailerFilter;
+      return inTime && inRetailer && e.status !== "removed";
+    });
+  }
   function generateBucketSlots(tf) {
     const { windowStart, windowEnd, bucketUnit, tickLabelFn } = tf;
+    const timeZone = tf.timeZone || DEFAULT_BUSINESS_TIME_ZONE;
     const slots = [];
-    const cursor = new Date(windowStart);
-    if (bucketUnit === "hour") {
-      cursor.setMinutes(0, 0, 0);
-    } else if (bucketUnit === "day") {
-      cursor.setHours(0, 0, 0, 0);
-    } else {
-      cursor.setHours(0, 0, 0, 0);
-      cursor.setDate(cursor.getDate() - (cursor.getDay() + 6) % 7);
-    }
+    let cursorMs = bucketUnit === "hour" ? startOfHourInZone(windowStart, timeZone) : bucketUnit === "day" ? startOfDayInZone(windowStart, timeZone) : startOfWeekInZone(windowStart, timeZone);
     let safety = 0;
-    while (cursor.getTime() <= windowEnd && safety++ < 500) {
-      const ts = cursor.getTime();
-      slots.push({ key: `${bucketUnit}-${ts}`, ts, label: tickLabelFn(ts) });
-      if (bucketUnit === "hour") cursor.setHours(cursor.getHours() + 1);
-      else if (bucketUnit === "day") cursor.setDate(cursor.getDate() + 1);
-      else cursor.setDate(cursor.getDate() + 7);
+    while (cursorMs <= windowEnd && safety++ < 500) {
+      slots.push({ key: `${bucketUnit}-${cursorMs}`, ts: cursorMs, label: tickLabelFn(cursorMs) });
+      if (bucketUnit === "hour") cursorMs = addHoursInZone(cursorMs, 1, timeZone);
+      else if (bucketUnit === "day") cursorMs = addDaysInZone(cursorMs, 1, timeZone);
+      else cursorMs = addDaysInZone(cursorMs, 7, timeZone);
     }
     return slots;
   }
-  function entryBucketKey(ts, bu) {
-    const d = new Date(ts);
+  function entryBucketKey(ts, bu, timeZone = DEFAULT_BUSINESS_TIME_ZONE) {
     if (bu === "hour") {
-      const s2 = new Date(d);
-      s2.setMinutes(0, 0, 0);
-      return `hour-${s2.getTime()}`;
+      return `hour-${startOfHourInZone(ts, timeZone)}`;
     }
     if (bu === "day") {
-      const s2 = new Date(d);
-      s2.setHours(0, 0, 0, 0);
-      return `day-${s2.getTime()}`;
+      return `day-${startOfDayInZone(ts, timeZone)}`;
     }
-    const s = new Date(d);
-    s.setHours(0, 0, 0, 0);
-    s.setDate(s.getDate() - (s.getDay() + 6) % 7);
-    return `week-${s.getTime()}`;
+    return `week-${startOfWeekInZone(ts, timeZone)}`;
   }
   var GRADE_ORDER = ["A", "B", "C", "D", "E"];
   function computeAverageGrade(counts) {
@@ -3206,7 +3344,8 @@ var NutriScoreDB = (() => {
       return;
     }
     state.validCount++;
-    const key = entryBucketKey(e.addedAt, tf.bucketUnit);
+    const ts = e.addedAt ?? e.firstSeenAt ?? 0;
+    const key = entryBucketKey(ts, tf.bucketUnit, tf.timeZone || DEFAULT_BUSINESS_TIME_ZONE);
     if (!acc[key]) return;
     acc[key].n += 1;
     if (sodium !== null) {

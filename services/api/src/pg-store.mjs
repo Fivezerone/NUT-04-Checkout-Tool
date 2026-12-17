@@ -25,6 +25,8 @@ export class PostgresTelemetryStore {
     this.pool = options.pool || new Pool({ connectionString, max: options.maxPool || 20 })
     this.healthy = true
     this.queueDepth = 0
+    this._countsCache = { bronze: 0, shadow: 0, updatedAtMs: 0 }
+    this._countsTtlMs = options.countsTtlMs || 15_000
   }
 
   async close() {
@@ -35,6 +37,15 @@ export class PostgresTelemetryStore {
     const res = await this.pool.query('SELECT 1 AS ok')
     this.healthy = res.rows?.[0]?.ok === 1
     return this.healthy
+  }
+
+  async pingSchema() {
+    const res = await this.pool.query(
+      `SELECT 1 AS ok, to_regclass('public.tenants') IS NOT NULL AS has_tenants,
+              to_regclass('public.telemetry_bronze') IS NOT NULL AS has_bronze`,
+    )
+    const row = res.rows?.[0]
+    return Boolean(row?.ok === 1 && row?.has_tenants && row?.has_bronze)
   }
 
   setHealthy(status) {
@@ -1020,14 +1031,98 @@ export class PostgresTelemetryStore {
     return ingestVerifiedBatch(this.pool, events, isShadow)
   }
 
+  async refreshTelemetryCounts() {
+    const [bronzeRes, shadowRes] = await Promise.all([
+      this.pool.query('SELECT COUNT(*)::int AS c FROM public.telemetry_bronze'),
+      this.pool.query('SELECT COUNT(*)::int AS c FROM public.telemetry_shadow'),
+    ])
+    this._countsCache = {
+      bronze: bronzeRes.rows[0]?.c || 0,
+      shadow: shadowRes.rows[0]?.c || 0,
+      updatedAtMs: Date.now(),
+    }
+    return this.getCachedTelemetryCounts()
+  }
+
+  async getCachedTelemetryCounts() {
+    const now = Date.now()
+    if (
+      this._countsCache.updatedAtMs === 0 ||
+      now - this._countsCache.updatedAtMs > this._countsTtlMs
+    ) {
+      await this.refreshTelemetryCounts()
+    }
+    return {
+      bronze_count: this._countsCache.bronze,
+      shadow_count: this._countsCache.shadow,
+      age_ms: Math.max(0, Date.now() - this._countsCache.updatedAtMs),
+    }
+  }
+
   async getBronzeCount() {
-    const res = await this.pool.query('SELECT COUNT(*)::int AS c FROM public.telemetry_bronze')
-    return res.rows[0]?.c || 0
+    const cached = await this.getCachedTelemetryCounts()
+    return cached.bronze_count
   }
 
   async getShadowCount() {
-    const res = await this.pool.query('SELECT COUNT(*)::int AS c FROM public.telemetry_shadow')
-    return res.rows[0]?.c || 0
+    const cached = await this.getCachedTelemetryCounts()
+    return cached.shadow_count
+  }
+
+  async loadCanaryControllerState(controllerId = 'default') {
+    try {
+      const res = await this.pool.query(
+        `SELECT controller_id, seq, frozen, freeze_reason, last_action_at, last_heartbeat_at, flags_json
+         FROM exchange.canary_controller_state WHERE controller_id = $1`,
+        [controllerId],
+      )
+      if (!res.rows[0]) return null
+      return { ...res.rows[0], seq: Number(res.rows[0].seq) }
+    } catch {
+      return null
+    }
+  }
+
+  async saveCanaryControllerState(controllerId, state) {
+    await this.pool.query(
+      `INSERT INTO exchange.canary_controller_state (
+         controller_id, seq, frozen, freeze_reason, last_action_at, last_heartbeat_at, flags_json, updated_at
+       ) VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0), to_timestamp($6 / 1000.0), $7::jsonb, now())
+       ON CONFLICT (controller_id) DO UPDATE SET
+         seq = EXCLUDED.seq,
+         frozen = EXCLUDED.frozen,
+         freeze_reason = EXCLUDED.freeze_reason,
+         last_action_at = EXCLUDED.last_action_at,
+         last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+         flags_json = EXCLUDED.flags_json,
+         updated_at = now()`,
+      [
+        controllerId,
+        state.seq,
+        Boolean(state.frozen),
+        state.freezeReason || null,
+        state.lastActionTimestamp || Date.now(),
+        state.lastHeartbeatTimestamp || Date.now(),
+        JSON.stringify({
+          flags: state.flags,
+          flagStages: state.flagStages,
+          stagePromotedAt: state.stagePromotedAt,
+        }),
+      ],
+    )
+  }
+
+  async appendCanaryAudit(controllerId, entry) {
+    await this.pool.query(
+      `INSERT INTO exchange.canary_audit_log (controller_id, action, seq, details)
+       VALUES ($1, $2, $3, $4::jsonb)`,
+      [
+        controllerId,
+        String(entry.action || 'EVENT'),
+        Number(entry.seq || 1),
+        JSON.stringify(entry.details || {}),
+      ],
+    )
   }
 
   // --- MFA TOTP Secrets & Email OTP Challenges ---

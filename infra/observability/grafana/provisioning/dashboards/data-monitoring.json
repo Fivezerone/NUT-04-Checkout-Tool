@@ -1,0 +1,41 @@
+{
+  "title": "NUT-04 Data & Monitoring Health",
+  "uid": "nut04-data-monitoring",
+  "schemaVersion": 39,
+  "version": 1,
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Canary Heartbeat Age (s)",
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 0 },
+      "targets": [{ "expr": "time() - nut04_canary_last_heartbeat_seconds" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Cached Bronze / Shadow Counts",
+      "gridPos": { "h": 6, "w": 8, "x": 8, "y": 0 },
+      "targets": [
+        { "expr": "nut04_store_bronze_count", "legendFormat": "Bronze" },
+        { "expr": "nut04_store_shadow_count", "legendFormat": "Shadow" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "DB & Idempotency Errors",
+      "gridPos": { "h": 6, "w": 8, "x": 16, "y": 0 },
+      "targets": [
+        {
+          "expr": "rate(nut04_db_errors_total[5m])",
+          "legendFormat": "DB Errors"
+        },
+        {
+          "expr": "rate(nut04_idempotency_save_errors_total[5m])",
+          "legendFormat": "Idempotency Errors"
+        }
+      ]
+    }
+  ]
+}

@@ -276,16 +276,19 @@ class NutriScanner {
       this._inflight++;
       const obs = typeof NutriObs !== "undefined" ? NutriObs : null;
       const batchId = obs?.startTrace ? obs.startTrace() : `b_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const batchMark = `ns:batch:${batchId}`;
-      const rpcStartMark = `ns:rpc_start:${batchId}`;
-      batch._id = batchId;
-      batch._mk = batchMark;
-      batch._rStart = rpcStartMark;
-      obs?.mark(batchMark);
+      const batchCtx = {
+        id: batchId,
+        batchMark: `ns:batch:${batchId}`,
+        rpcStartMark: `ns:rpc_start:${batchId}`,
+      };
+      batch._ctx = batchCtx;
+      obs?.mark(batchCtx.batchMark);
       obs?.mark("ns:batch");
-      obs?.mark(rpcStartMark);
+      obs?.mark(batchCtx.rpcStartMark);
 
       void this._score(batch).finally(() => {
+        obs?.clearMarks?.(`ns:batch:${batchCtx.id}`);
+        obs?.clearMarks?.(`ns:rpc_start:${batchCtx.id}`);
         this._inflight--;
         if (this._queue.length > 0) void this._flush();
       });
@@ -321,32 +324,51 @@ class NutriScanner {
     if (this._checkBreaker(batch)) return;
     const page = location.href;
     const generation = this._generation;
+    const ctx = batch._ctx || { id: null, batchMark: "ns:batch", rpcStartMark: "ns:rpc_start" };
+    let settled = false;
     return new Promise(resolve => {
       const payloads = batch.map(c => ({ product_name: c.item?.name || c.item?.product_name, retailer_product_id: c.item?.id || c.item?.retailer_product_id, price: c.item?.price, url: c.item?.url, name_hash: c.item?.name_hash }));
-      const timer = this._scheduleRpcTimeout(batch, resolve);
-      this._safeSend({ action: "CHECK_PRODUCT_SCORES_BATCH", retailer: this._adapter.getRetailerCode(), payloads, trace: { id: batch._id } }, (response) => {
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const timer = this._scheduleRpcTimeout(batch, finish);
+      this._safeSend({ action: "CHECK_PRODUCT_SCORES_BATCH", retailer: this._adapter.getRetailerCode(), payloads, trace: { id: ctx.id } }, (response) => {
         if (timer) clearTimeout(timer);
-        if (generation !== this._generation || page !== location.href || response?.error === "ROUTE_EXCLUDED") { resolve(); return; }
-        self.NutriObs?.measure("sw_rpc_ms", batch._rStart);
+        if (settled || generation !== this._generation || page !== location.href || response?.error === "ROUTE_EXCLUDED") { finish(); return; }
+        self.NutriObs?.measure("sw_rpc_ms", ctx.rpcStartMark, null, ctx.id);
         try {
           if (!response?.ok) { self.NutriObs?.count("sw_rpc_fail", 1); this._breaker?.recordFailure(); }
           else this._breaker?.recordSuccess();
           const results = response?.ok ? (response.response?.results || []) : [];
+          let injectedCount = 0;
           batch.forEach((c, i) => {
             if (c.el?.isConnected === false) return;
             const r = results[i];
             if (!r || (r.status === "error" && r.retryable)) { this._retryLater(c); return; }
             const product = (r.status === "SUCCESS" && r.data) ? r.data : (r.data || r);
             this._adapter.inject(c.el, product);
-            self.NutriObs?.mark("ns:painted");
-            self.NutriObs?.measure("badge_ms", batch._mk);
+            injectedCount++;
           });
+          if (injectedCount > 0) {
+            self.NutriObs?.mark("ns:painted");
+            self.NutriObs?.measure("badge_ms", ctx.batchMark, null, ctx.id);
+            if (typeof requestAnimationFrame === "function") {
+              const paintStart = typeof performance !== "undefined" ? performance.now() : 0;
+              requestAnimationFrame(() => {
+                if (typeof performance !== "undefined" && paintStart > 0) {
+                  self.NutriObs?.hist?.("badge_ms", Math.max(0, performance.now() - paintStart));
+                }
+              });
+            }
+          }
         } catch {
           this._breaker?.recordFailure();
           self.NutriObs?.count("eval_error", 1);
           batch.forEach((c) => this._retryLater(c));
         }
-        resolve();
+        finish();
       });
     });
   }

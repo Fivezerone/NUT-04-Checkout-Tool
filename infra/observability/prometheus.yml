@@ -1,0 +1,24 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+
+scrape_configs:
+  - job_name: 'nut04-api'
+    metrics_path: /v1/metrics/prometheus
+    static_configs:
+      - targets: ['api:4000']
+        labels:
+          service: 'api'
+          env: 'stage'
+
+  - job_name: 'nut04-otel-collector'
+    static_configs:
+      - targets: ['otel-collector:8889']

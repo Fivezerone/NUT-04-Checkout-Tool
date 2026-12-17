@@ -1,16 +1,13 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# NUT-04 Checkout Tool — Hardened CI/CD Pipeline
+# NUT-04 Checkout Tool — Consolidated CI/CD Pipeline & Release Gate
 # ─────────────────────────────────────────────────────────────────────────────
 #
-# Job 1 (lint-verify):    Runs on PR & main → formatting, lint, typecheck, syntax
-# Job 2 (security-gates): Runs on PR & main → Gitleaks, prod npm audit, MV3,
-#                                             residency, CAD security, no-PII
-# Job 3 (test):           Runs on PR & main → Vitest suite + coverage + validation
-# Job 4 (build):          Runs on PR & main → full build, budget, contrast, dist
-#                                             checks, API Docker build, SBOM, SHA256
-# Job 5 (deploy):         Runs on main only → verifies SHA256, publishes to CWS
-#                                             when configured, tags & releases
-# Notify:                 Fires on failure  → posts safe JSON alert to webhook
+# Required PR & main checks (10 jobs) feed the single aggregate gate:
+#   NUT-04 / required
+#
+# Release publication (deploy) depends on both `required` and `build`, runs
+# serialized on `main`, verifies launch qualification + CWS version state, and
+# distinguishes dry-run (`NOT_REQUESTED`) from missing config (`PUBLISH_CONFIG_MISSING`).
 # ─────────────────────────────────────────────────────────────────────────────
 
 name: CI/CD Pipeline
@@ -20,20 +17,29 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  merge_group:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish_requested:
+        description: 'Request Chrome Web Store publication (requires production approval & CWS secrets)'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   NODE_VERSION: '22'
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
-# Least privilege default — every job must opt into minimum required scopes
 permissions: {}
 
 jobs:
   # ───────────────────────────────────────────────────────────────────────────
-  # Job 1: Lint, Format, Typecheck & Syntax Verification
+  # Job 1: Lint, Format, Typecheck, Syntax & Workflow Contract
   # ───────────────────────────────────────────────────────────────────────────
   lint-verify:
     name: '🔍 Lint & Verify'
@@ -57,6 +63,9 @@ jobs:
       - name: Install dependencies (scripts disabled)
         run: npm ci --ignore-scripts
 
+      - name: Verify workflow contract
+        run: node scripts/check-workflow-contract.mjs
+
       - name: Syntax-check Node & extension scripts
         run: |
           node --check src/extension/content.js
@@ -76,6 +85,17 @@ jobs:
 
       - name: Check truncation safety rules
         run: npm run check:truncation
+
+      - name: Emit step summary
+        if: always()
+        run: |
+          node scripts/generate-ci-summary.mjs \
+            --job lint-verify \
+            --status "${{ job.status == 'success' && 'PASS' || 'FAIL' }}" \
+            --error-code "${{ job.status == 'success' && 'NONE' || 'LINT_VERIFY_FAILED' }}" \
+            --assertion "Syntax, format, lint, typecheck, manifest, truncation & workflow contract" \
+            --repro ".\\bin\\nut.ps1 ci" \
+            --output-md reports/summary-lint-verify.md
 
   # ───────────────────────────────────────────────────────────────────────────
   # Job 2: Static Security, Residency & Supply-Chain Gates
@@ -140,8 +160,19 @@ jobs:
       - name: Advisory full dependency audit (root + dev)
         run: npm audit --audit-level=critical || echo "::warning::Dev dependency advisory detected; review weekly"
 
+      - name: Emit step summary
+        if: always()
+        run: |
+          node scripts/generate-ci-summary.mjs \
+            --job security-gates \
+            --status "${{ job.status == 'success' && 'PASS' || 'FAIL' }}" \
+            --error-code "${{ job.status == 'success' && 'NONE' || 'SECURITY_GATE_FAILED' }}" \
+            --assertion "Gitleaks, audit, MV3 permissions, residency, CAD security & fail-closed guards" \
+            --repro ".\\bin\\nut.ps1 ci" \
+            --output-md reports/summary-security.md
+
   # ───────────────────────────────────────────────────────────────────────────
-  # Job 3: Automated Testing & Validation Suites
+  # Job 3: Application Unit & Policy Tests
   # ───────────────────────────────────────────────────────────────────────────
   test:
     name: '🧪 Test & Benchmarks'
@@ -168,7 +199,7 @@ jobs:
       - name: Check migrations and tenant boundaries on disposable PostgreSQL
         run: docker compose --profile ci run --rm db-check
 
-      - name: Install the same pinned policy engine used by Docker CI
+      - name: Install pinned OPA 1.4.2 and run policy checks
         run: |
           id=$(docker create openpolicyagent/opa:1.4.2@sha256:35a093d9ae828373cf88f68ecaa8189ab26287468074a3b78f0601d9c8b7a4f5)
           trap 'docker rm "$id" >/dev/null' EXIT
@@ -176,42 +207,177 @@ jobs:
           chmod +x "$RUNNER_TEMP/opa"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/opa" check policy
+          "$RUNNER_TEMP/opa" test policy/ -v
 
-      - name: Generate the CSS inspected by the regression suite
+      - name: Verify RBAC, route PEP coverage, RLS & legacy role census
+        run: |
+          npm run check:rbac
+          npm run check:routes
+          npm run check:rls
+          npm run check:census
+
+      - name: Generate UI CSS inspected by regression suite
         run: npm run build:ui
         env:
           VITE_API_URL: 'https://api.nutriscore.co.ke/api'
           VITE_OIDC_ISSUER: 'https://auth.nutriscore.co.ke/realms/nutriscore'
           VITE_CLINICAL_RETENTION_YEARS: '20'
 
-      - name: Run Vitest suite with coverage
-        run: npx vitest run --no-cache src/ui/src/app/__tests__ --coverage --reporter=verbose
+      - name: Run full Vitest suite with JUnit & coverage-on-failure
+        run: npx vitest run --no-cache src/ui/src/app/__tests__ --coverage
         env:
+          CI: 'true'
+          TZ: 'Africa/Nairobi'
           VITE_API_URL: 'https://api.nutriscore.co.ke/api'
           VITE_OIDC_ISSUER: 'https://auth.nutriscore.co.ke/realms/nutriscore'
 
-      - name: Run Kenyan Reference & Selector Canary Suites
+      - name: Verify & sanitize required test artifacts
+        if: always()
         run: |
-          node scripts/verify-selector-canary.mjs
-          node scripts/verify-validation-suite.mjs
+          node scripts/generate-ci-summary.mjs \
+            --job test \
+            --status "${{ job.status == 'success' && 'PASS' || 'FAIL' }}" \
+            --error-code "${{ job.status == 'success' && 'NONE' || 'VITEST_OR_POLICY_FAILED' }}" \
+            --assertion "Vitest regression suite, OPA tests, RBAC/route/RLS gates" \
+            --repro "docker compose --profile ci run --rm --no-deps ci npm run test" \
+            --output-md reports/summary-test.md
+          node scripts/sanitize-ci-artifacts.mjs --require reports/vitest.xml,coverage/coverage-summary.json,reports/summary-test.md
 
-      - name: Upload coverage report
+      - name: Upload Vitest & coverage diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-report-${{ github.sha }}
-          path: coverage/
+          name: test-diagnostics-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: |
+            reports/vitest.xml
+            reports/summary-test.md
+            coverage/coverage-summary.json
           retention-days: 14
 
   # ───────────────────────────────────────────────────────────────────────────
-  # Job 4: Full Build, Post-Build Guards, Container Verification & SBOM
-  # Runs on BOTH PRs and main merges to catch build/budget/dist leaks pre-merge
+  # Job 4: Dual-Timezone Calendar & Analytics Verification
+  # ───────────────────────────────────────────────────────────────────────────
+  calendar:
+    name: '🗓️ Calendar (${{ matrix.tz }})'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        tz: ['UTC', 'Africa/Nairobi']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies (scripts disabled)
+        run: npm ci --ignore-scripts
+
+      - name: Run calendar & analytics suite in TZ=${{ matrix.tz }}
+        env:
+          CI: 'true'
+          TZ: ${{ matrix.tz }}
+        run: |
+          npx vitest run --no-cache \
+            src/ui/src/app/__tests__/timeframes.test.ts \
+            src/ui/src/app/__tests__/calendar-boundaries.test.ts \
+            src/ui/src/app/__tests__/characterization.test.ts
+
+      - name: Sanitize & verify calendar evidence
+        if: always()
+        run: |
+          node scripts/generate-ci-summary.mjs \
+            --job "calendar-${{ matrix.tz }}" \
+            --status "${{ job.status == 'success' && 'PASS' || 'FAIL' }}" \
+            --error-code "${{ job.status == 'success' && 'NONE' || 'CALENDAR_BOUNDARY_DRIFT' }}" \
+            --assertion "Deterministic Africa/Nairobi epochs and 90-day retention under TZ=${{ matrix.tz }}" \
+            --repro "docker compose --profile ci run --rm --no-deps -e TZ=${{ matrix.tz }} ci npm run test:calendar" \
+            --output-md "reports/summary-calendar-${{ matrix.tz }}.md"
+          node scripts/sanitize-ci-artifacts.mjs --require "reports/vitest.xml,reports/summary-calendar-${{ matrix.tz }}.md"
+
+      - name: Upload calendar diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: calendar-${{ matrix.tz }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: |
+            reports/vitest.xml
+            reports/summary-calendar-*.md
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 5: Three-Retailer Catalog Benchmark & Synthetic Selector Regression
+  # ───────────────────────────────────────────────────────────────────────────
+  catalog:
+    name: '🛒 Catalog & Selectors'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies (scripts disabled)
+        run: npm ci --ignore-scripts
+
+      - name: Run 3-retailer catalog validation & SKU mapping suite
+        run: node scripts/verify-validation-suite.mjs
+
+      - name: Run synthetic selector regression & fixture replay
+        run: node scripts/verify-selector-canary.mjs
+
+      - name: Verify & sanitize catalog and selector artifacts
+        if: always()
+        run: |
+          node scripts/generate-ci-summary.mjs \
+            --job catalog \
+            --status "${{ job.status == 'success' && 'PASS' || 'FAIL' }}" \
+            --error-code "${{ job.status == 'success' && 'NONE' || 'CATALOG_OR_SELECTOR_FAILED' }}" \
+            --assertion "Three-retailer pinned catalog, 20-product workbook, >=98% SKU precision, <=2% selector drift" \
+            --report reports/catalog-validation.json \
+            --repro "docker compose --profile ci run --rm --no-deps ci node scripts/verify-validation-suite.mjs" \
+            --output-md reports/summary-catalog.md
+          node scripts/sanitize-ci-artifacts.mjs --require reports/catalog-validation.json,reports/selectors.json,reports/summary-catalog.md
+
+      - name: Upload catalog & selector reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalog-validation-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: |
+            reports/catalog-validation.json
+            reports/selectors.json
+            reports/summary-catalog.md
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 6: Full Build, Post-Build Guards, Container Image, ZIP & Release Manifest
   # ───────────────────────────────────────────────────────────────────────────
   build:
     name: '📦 Build & Verify Artifacts'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [lint-verify, security-gates, test]
+    needs: [lint-verify, security-gates, test, calendar, catalog]
     permissions:
       contents: read
 
@@ -263,7 +429,6 @@ jobs:
               exit 1
             fi
           done
-          echo "✓ All extension and CAD entry points verified."
 
       - name: Run post-build UI, contrast, budget & leak checks
         run: |
@@ -274,18 +439,21 @@ jobs:
           npm run check:budget
 
       - name: Verify API container build
-        run: docker build --pull=false -f services/api/Dockerfile services/api
+        run: docker build --pull=false -f services/api/Dockerfile -t "nut04-api:${{ github.sha }}" services/api
 
-      - name: Package deterministic extension zip & SHA-256 manifest
+      - name: Package deterministic extension zip, verify ZIP catalogs, SBOM & release manifest
         env:
           BUILD_SHA: ${{ github.sha }}
         run: |
           mkdir -p "${RUNNER_TEMP}/artifacts"
           ZIP_NAME="nut04-extension-${BUILD_SHA}.zip"
-          (cd dist/extension && zip -r -X -9 "${RUNNER_TEMP}/artifacts/${ZIP_NAME}" . -x '*.zip')
+          ZIP_PATH="${RUNNER_TEMP}/artifacts/${ZIP_NAME}"
+          (cd dist/extension && zip -r -X -9 "${ZIP_PATH}" . -x '*.zip')
+          node -e "import('./scripts/catalogue-v2.mjs').then(m => console.log(JSON.stringify(m.verifyExtensionZipCatalogs('${ZIP_PATH}'))))"
           npm sbom --sbom-format cyclonedx > "${RUNNER_TEMP}/artifacts/sbom-root.cdx.json"
           (cd services/api && npm sbom --sbom-format cyclonedx > "${RUNNER_TEMP}/artifacts/sbom-api.cdx.json")
-          (cd "${RUNNER_TEMP}/artifacts" && sha256sum "${ZIP_NAME}" sbom-root.cdx.json sbom-api.cdx.json > SHA256SUMS.txt)
+          node scripts/release-manifest.mjs --sha "${BUILD_SHA}" --zip "${ZIP_PATH}" --out "${RUNNER_TEMP}/artifacts/release-manifest.json"
+          (cd "${RUNNER_TEMP}/artifacts" && sha256sum "${ZIP_NAME}" sbom-root.cdx.json sbom-api.cdx.json release-manifest.json > SHA256SUMS.txt)
           cat "${RUNNER_TEMP}/artifacts/SHA256SUMS.txt"
 
       - name: Upload verified build & SBOM artifacts
@@ -295,15 +463,253 @@ jobs:
           path: ${{ runner.temp }}/artifacts/*
           retention-days: 90
 
+      - name: Upload built CAD bundle for downstream browser & stack verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: cad-build-${{ github.sha }}
+          path: dist-ui/cad/
+          retention-days: 14
+
   # ───────────────────────────────────────────────────────────────────────────
-  # Job 5: Deploy to Chrome Web Store (main branch only, serialized)
+  # Job 7: PostgreSQL 16 Clean Install, Upgrade Path & Rollback Validation
+  # ───────────────────────────────────────────────────────────────────────────
+  validate-db-migrations:
+    name: '🗄️ PostgreSQL & dbmate Migrations'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run isolated Postgres 16 clean migration, tenant isolation & rollback checks
+        run: docker compose --profile ci run --rm db-check
+
+      - name: Verify N-1 to N schema upgrade path with synthetic rows
+        run: bash scripts/db-upgrade-test.sh
+
+      - name: Emit step summary
+        if: always()
+        run: |
+          node scripts/generate-ci-summary.mjs \
+            --job validate-db-migrations \
+            --status "${{ job.status == 'success' && 'PASS' || 'FAIL' }}" \
+            --error-code "${{ job.status == 'success' && 'NONE' || 'DB_MIGRATION_OR_UPGRADE_FAILED' }}" \
+            --assertion "Clean dbmate install, N-1 -> N upgrade with data preservation, RLS & rollback checks" \
+            --repro "docker compose --profile ci run --rm db-check" \
+            --output-md reports/summary-db.md
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 8: Deterministic Docker Extension Build Parity
+  # ───────────────────────────────────────────────────────────────────────────
+  validate-extension-docker:
+    name: '🐳 Extension Artifact Docker Build'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build deterministic extension artifact via Dockerfile
+        run: |
+          docker build \
+            --build-arg VITE_API_URL=https://api.nutriscore.co.ke/api \
+            --build-arg VITE_OIDC_ISSUER=https://auth.nutriscore.co.ke/realms/nutriscore \
+            --target builder \
+            -t nut04-extension-builder:ci \
+            .
+          docker run --rm nut04-extension-builder:ci node -e "
+            import('./scripts/catalogue-v2.mjs').then(m => {
+              const fs = require('node:fs');
+              for (const f of ['dist/extension/manifest.json','dist/extension/popup.html','dist/extension/dashboard.html','dist/extension/options.html','dist/extension/sidepanel.html','dist-ui/cad/index.html']) {
+                if (!fs.existsSync(f) || fs.statSync(f).size === 0) throw new Error('Missing or empty: ' + f);
+              }
+              m.verifyPackagedCatalogFolder('dist/extension/data');
+              console.log('✓ Containerized extension, CAD & 3-retailer catalog artifacts verified.');
+            });
+          "
+
+      - name: Emit step summary
+        if: always()
+        run: |
+          node scripts/generate-ci-summary.mjs \
+            --job validate-extension-docker \
+            --status "${{ job.status == 'success' && 'PASS' || 'FAIL' }}" \
+            --error-code "${{ job.status == 'success' && 'NONE' || 'DOCKER_EXTENSION_BUILD_FAILED' }}" \
+            --assertion "Deterministic Dockerfile builder entry points and 3-retailer packaged catalogs" \
+            --repro ".\\bin\\nut.ps1 extension" \
+            --output-md reports/summary-docker-ext.md
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 9: Full-Stack Integration (Postgres, Keycloak, OPA, PostgREST, API, Caddy, CAD)
+  # ───────────────────────────────────────────────────────────────────────────
+  stack:
+    name: '🔌 Stack Integration & Recovery'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [build, validate-db-migrations]
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download built CAD bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: cad-build-${{ github.sha }}
+          path: dist-ui/cad
+
+      - name: Provision ephemeral CI secrets for isolated stack
+        run: |
+          mkdir -p .secrets
+          printf 'nutriscore_dev_secret_pg_pass_2026' > .secrets/pg_password
+          printf 'ci_ephemeral_kc_pass_2026' > .secrets/kc_admin_password
+
+      - name: Run full-stack integration, persistence, tenant isolation & fault tests
+        run: |
+          docker compose --profile stack build api stack-test
+          docker compose --profile stack run --rm stack-test
+
+      - name: Collect stack health & tear down stack
+        if: always()
+        run: |
+          docker compose --profile stack down -v || true
+          node scripts/generate-ci-summary.mjs \
+            --job stack \
+            --status "${{ job.status == 'success' && 'PASS' || 'FAIL' }}" \
+            --error-code "${{ job.status == 'success' && 'NONE' || 'STACK_INTEGRATION_FAILED' }}" \
+            --assertion "Readiness, Postgres persistence across restart, Caddy routing, tenant RLS, telemetry & fault isolation" \
+            --report reports/stack-health.json \
+            --repro "docker compose --profile stack build api stack-test && docker compose --profile stack run --rm stack-test" \
+            --output-md reports/summary-stack.md
+          node scripts/sanitize-ci-artifacts.mjs --require reports/stack-health.json,reports/summary-stack.md
+
+      - name: Upload stack health diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stack-health-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: |
+            reports/stack-health.json
+            reports/summary-stack.md
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 10: Real Unpacked Extension & CAD Browser Verification (Playwright)
+  # ───────────────────────────────────────────────────────────────────────────
+  browser:
+    name: '🌐 Browser E2E (Built ZIP + CAD)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [build]
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download built extension ZIP & CAD bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: extension-build-${{ github.sha }}
+          path: release-artifacts
+
+      - name: Download CAD bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: cad-build-${{ github.sha }}
+          path: dist-ui/cad
+
+      - name: Unpack exact built extension ZIP for testing
+        run: |
+          mkdir -p dist/extension e2e/results
+          unzip -q "release-artifacts/nut04-extension-${{ github.sha }}.zip" -d dist/extension
+
+      - name: Run Playwright E2E suite in isolated e2e container
+        run: |
+          docker compose --profile e2e build e2e
+          docker compose --profile e2e run --rm \
+            -v "${PWD}/dist/extension:/app/dist/extension:ro" \
+            -v "${PWD}/dist-ui/cad:/app/dist-ui/cad:ro" \
+            -v "${PWD}/e2e/results:/app/e2e/results" \
+            e2e ./node_modules/.bin/playwright test
+
+      - name: Sanitize & verify Playwright evidence
+        if: always()
+        run: |
+          node scripts/generate-ci-summary.mjs \
+            --job browser \
+            --status "${{ job.status == 'success' && 'PASS' || 'FAIL' }}" \
+            --error-code "${{ job.status == 'success' && 'NONE' || 'BROWSER_E2E_FAILED' }}" \
+            --assertion "Real unpacked extension ZIP in Chromium: T-03/T-06/T-08/T-13, 3-retailer journeys & CAD a11y" \
+            --repro ".\\bin\\nut.ps1 e2e" \
+            --output-md reports/summary-browser.md
+          node scripts/sanitize-ci-artifacts.mjs --require e2e/results/playwright.xml,e2e/results/timings.json,reports/summary-browser.md
+
+      - name: Upload sanitized Playwright artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-e2e-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: |
+            e2e/results/playwright.xml
+            e2e/results/timings.json
+            reports/summary-browser.md
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Aggregate Required Merge & Release Gate
+  # ───────────────────────────────────────────────────────────────────────────
+  required:
+    name: NUT-04 / required
+    runs-on: ubuntu-latest
+    permissions: {}
+    if: ${{ always() }}
+    needs:
+      - lint-verify
+      - security-gates
+      - test
+      - calendar
+      - catalog
+      - build
+      - validate-db-migrations
+      - validate-extension-docker
+      - stack
+      - browser
+    steps:
+      - name: Require a successful result from every dependency
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        shell: bash
+        run: |
+          jq -r 'to_entries[] | [.key, .value.result] | @tsv' <<< "$RESULTS"
+          jq -e 'length == 10 and all(.[]; .result == "success")' <<< "$RESULTS" >/dev/null
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job 11: Deploy to Chrome Web Store (main branch only, serialized, gated)
   # ───────────────────────────────────────────────────────────────────────────
   deploy:
     name: '🚀 Deploy to Chrome Web Store'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [build]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [required, build]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     concurrency:
       group: deploy-production
       cancel-in-progress: false
@@ -312,19 +718,37 @@ jobs:
       contents: write
 
     steps:
-      - name: Check Chrome Web Store publish credentials
+      - name: Determine publication request mode & CWS secret readiness
         id: cws-check
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_PUBLISH: ${{ inputs.publish_requested }}
+          VAR_PUBLISH_ENABLED: ${{ vars.CWS_PUBLISH_ENABLED }}
           HAS_EXT_ID: ${{ secrets.CWS_EXTENSION_ID != '' }}
           HAS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID != '' }}
           HAS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET != '' }}
           HAS_REFRESH: ${{ secrets.CWS_REFRESH_TOKEN != '' }}
         run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DISPATCH_PUBLISH" != "true" ]; then
+            echo "status=NOT_REQUESTED" >> "$GITHUB_OUTPUT"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::NOT_REQUESTED: workflow_dispatch dry run complete; publication not requested."
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "push" ] && [ "$VAR_PUBLISH_ENABLED" != "true" ]; then
+            echo "status=NOT_REQUESTED" >> "$GITHUB_OUTPUT"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::NOT_REQUESTED: CWS_PUBLISH_ENABLED repository variable is not 'true'; production publish paused."
+            exit 0
+          fi
           if [ "$HAS_EXT_ID" = "true" ] && [ "$HAS_CLIENT_ID" = "true" ] && [ "$HAS_CLIENT_SECRET" = "true" ] && [ "$HAS_REFRESH" = "true" ]; then
+            echo "status=READY" >> "$GITHUB_OUTPUT"
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::Chrome Web Store secrets not configured; skipping CWS publish & release creation cleanly."
+            echo "status=PUBLISH_CONFIG_MISSING" >> "$GITHUB_OUTPUT"
             echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::error::PUBLISH_CONFIG_MISSING: publication was requested but Chrome Web Store credentials are incomplete."
+            exit 1
           fi
 
       - name: Check out the versioned qualification checks
@@ -332,6 +756,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Setup Node.js
+        if: steps.cws-check.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
 
       - name: Download & verify build artifact integrity
         if: steps.cws-check.outputs.enabled == 'true'
@@ -346,6 +777,10 @@ jobs:
           cd release-artifacts
           sha256sum -c SHA256SUMS.txt
 
+      - name: Enforce launch compliance gate (npm run release:check)
+        if: steps.cws-check.outputs.enabled == 'true'
+        run: npm run release:check
+
       - name: Verify signed launch evidence for this ZIP and commit
         if: steps.cws-check.outputs.enabled == 'true'
         env:
@@ -356,7 +791,18 @@ jobs:
             -e NUT_EVIDENCE_KEYS -e NUT_SIGNED_EVIDENCE -e GITHUB_SHA \
             node:22-bookworm-slim node scripts/verify-qualification.mjs
 
-      - name: Upload to Chrome Web Store
+      - name: Check CWS store version before upload (prevent duplicate submission)
+        if: steps.cws-check.outputs.enabled == 'true'
+        env:
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+        run: |
+          unzip -p "release-artifacts/nut04-extension-${{ github.sha }}.zip" manifest.json > release-artifacts/manifest.json
+          node scripts/cws-status.mjs --mode precheck --manifest release-artifacts/manifest.json
+
+      - name: Upload & submit to Chrome Web Store
         if: steps.cws-check.outputs.enabled == 'true'
         uses: mnao305/chrome-extension-upload@v5.0.0
         with:
@@ -383,7 +829,7 @@ jobs:
             echo "RELEASE_VERSION=${VERSION}"
           } >> "$GITHUB_ENV"
 
-      - name: Create GitHub Release & upload zip + SBOM + checksums
+      - name: Create GitHub Release & upload zip + SBOM + release manifest + checksums
         if: steps.cws-check.outputs.enabled == 'true'
         uses: actions/github-script@v7
         with:
@@ -404,20 +850,20 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               tag_name: process.env.RELEASE_TAG,
-              name: `NutriScore v${process.env.RELEASE_VERSION}`,
+              name: `NutriScore v${process.env.RELEASE_VERSION} (Submitted to CWS Review)`,
               body: [
                 `## NutriScore Checkout Tool v${process.env.RELEASE_VERSION}`,
                 '',
                 `**Commit:** \`${context.sha.substring(0, 8)}\``,
-                `**Deployed to Chrome Web Store**`,
+                `**Store State:** Submitted to Chrome Web Store (awaiting status reconciliation via CWS Reconciler)`,
                 '',
-                'Includes SHA-256 checksums and CycloneDX SBOMs (`sbom-root.cdx.json`, `sbom-api.cdx.json`).',
+                'Includes SHA-256 checksums, `release-manifest.json`, and CycloneDX SBOMs (`sbom-root.cdx.json`, `sbom-api.cdx.json`).',
               ].join('\n'),
               draft: false,
               prerelease: false,
             });
 
-            for (const assetName of [zipName, 'SHA256SUMS.txt', 'sbom-root.cdx.json', 'sbom-api.cdx.json']) {
+            for (const assetName of [zipName, 'SHA256SUMS.txt', 'release-manifest.json', 'sbom-root.cdx.json', 'sbom-api.cdx.json']) {
               const data = fs.readFileSync(path.join(dir, assetName));
               await github.rest.repos.uploadReleaseAsset({
                 owner: context.repo.owner,
@@ -429,35 +875,58 @@ jobs:
             }
 
   # ───────────────────────────────────────────────────────────────────────────
-  # Notification: Kenya-hosted webhook alert on pipeline failure
+  # Notification: Kenya-hosted webhook alert on pipeline failure (bounded retries)
   # ───────────────────────────────────────────────────────────────────────────
   notify-failure:
     name: '📧 Notify on Failure'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [lint-verify, security-gates, test, build, deploy]
+    needs:
+      - lint-verify
+      - security-gates
+      - test
+      - calendar
+      - catalog
+      - build
+      - validate-db-migrations
+      - validate-extension-docker
+      - stack
+      - browser
+      - deploy
     if: failure()
     permissions: {}
 
     steps:
-      - name: Emit failure alert to Kenya webhook if configured
+      - name: Emit failure alert to Kenya webhook with bounded retries
         env:
           WEBHOOK_URL: ${{ secrets.KE_ALERT_WEBHOOK_URL }}
           COMMIT_SHA: ${{ github.sha }}
           REF_NAME: ${{ github.ref_name }}
           RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          if [ -n "$WEBHOOK_URL" ]; then
-            PAYLOAD=$(jq -nc \
-              --arg service "nut04-ci-cd" \
-              --arg status "failed" \
-              --arg sha "$COMMIT_SHA" \
-              --arg ref "$REF_NAME" \
-              --arg run_id "$RUN_ID" \
-              '{service: $service, status: $status, sha: $sha, ref: $ref, run_id: $run_id}')
-            curl -fsS -X POST "$WEBHOOK_URL" \
-              -H 'Content-Type: application/json' \
-              -d "$PAYLOAD" || true
-          else
-            echo "KE_ALERT_WEBHOOK_URL not configured; failure logged in GitHub Actions."
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "status=disabled"
+            echo "::notice::KE_ALERT_WEBHOOK_URL not configured; notification status=disabled."
+            exit 0
           fi
+          FAILED_JOBS=$(jq -c '[to_entries[] | select(.value.result == "failure") | .key]' <<< "$NEEDS_JSON")
+          PAYLOAD=$(jq -nc \
+            --arg service "nut04-ci-cd" \
+            --arg status "failed" \
+            --arg sha "$COMMIT_SHA" \
+            --arg ref "$REF_NAME" \
+            --arg run_id "$RUN_ID" \
+            --arg run_attempt "$RUN_ATTEMPT" \
+            --argjson failed_jobs "$FAILED_JOBS" \
+            '{service: $service, status: $status, sha: $sha, ref: $ref, run_id: $run_id, run_attempt: $run_attempt, failed_jobs: $failed_jobs}')
+          for attempt in 1 2 3; do
+            if curl -fsS -m 10 -X POST "$WEBHOOK_URL" -H 'Content-Type: application/json' -d "$PAYLOAD"; then
+              echo "status=delivered (attempt ${attempt})"
+              exit 0
+            fi
+            sleep $((attempt * 2))
+          done
+          echo "::error::delivery_failed: alert webhook did not acknowledge after 3 attempts."
+          exit 1

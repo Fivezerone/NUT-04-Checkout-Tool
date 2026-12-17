@@ -68,6 +68,7 @@ export type {
 } from "./db/product-resolution";
 export {
   resolveProductMatch,
+  resolveProductIdentity,
   resolveBatch,
   getAllProducts,
   normalizeProductName,
@@ -115,9 +116,11 @@ export {
 } from "./db/cart";
 
 // Analytics
+export type { AnalyticsLedgerEntry, ResolvedTimeframe } from "./db/analytics";
 export {
   resolveTimeframe,
   calculateAnalytics,
+  filterLedgerEntriesForTimeframe,
 } from "./db/analytics";
 
 // Telemetry Client (WP-12, Blueprint §2.8)

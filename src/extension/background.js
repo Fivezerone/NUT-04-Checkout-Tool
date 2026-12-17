@@ -5,8 +5,8 @@
  */
 
 importScripts(
-  "obs/obs.js",
   "flags.js",
+  "obs/obs.js",
   "config.js",
   "secure-token-store.js",
   "device-lease.js",

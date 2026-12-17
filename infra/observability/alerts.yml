@@ -1,0 +1,100 @@
+groups:
+  - name: nut04-slo-alerts
+    rules:
+      - alert: Nut04BffHigh5xxRate
+        expr: |
+          (
+            sum by (release) (rate(nut04_http_requests_total{surface="bff",status_class="5xx"}[5m]))
+            /
+            clamp_min(sum by (release) (rate(nut04_http_requests_total{surface="bff"}[5m])), 1)
+          ) > 0.005
+          and sum by (release) (rate(nut04_http_requests_total{surface="bff"}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: page
+          owner: platform
+        annotations:
+          summary: 'BFF 5xx error rate exceeds 0.5% for release {{ $labels.release }}'
+          runbook: 'docs/operations/INCIDENT_RUNBOOK.md#bff-5xx'
+
+      - alert: Nut04ApiNotReady
+        expr: nut04_api_ready == 0
+        for: 1m
+        labels:
+          severity: page
+          owner: platform
+        annotations:
+          summary: 'API /v1/ready reports unhealthy dependency'
+          runbook: 'docs/operations/INCIDENT_RUNBOOK.md#gateway-green-ingestion-503'
+
+      - alert: Nut04FastBurnErrorBudget
+        expr: |
+          (
+            sum(rate(nut04_http_requests_total{status_class="5xx"}[1h]))
+            / clamp_min(sum(rate(nut04_http_requests_total[1h])), 1) >= 0.072
+          )
+          and
+          (
+            sum(rate(nut04_http_requests_total{status_class="5xx"}[5m]))
+            / clamp_min(sum(rate(nut04_http_requests_total[5m])), 1) >= 0.072
+          )
+        for: 2m
+        labels:
+          severity: page
+          owner: platform
+        annotations:
+          summary: 'Fast burn (14.4x) on 0.5% error budget'
+          runbook: 'docs/operations/INCIDENT_RUNBOOK.md#during-or-after-deployment'
+
+      - alert: Nut04SlowBurnErrorBudget
+        expr: |
+          (
+            sum(rate(nut04_http_requests_total{status_class="5xx"}[6h]))
+            / clamp_min(sum(rate(nut04_http_requests_total[6h])), 1) >= 0.03
+          )
+          and
+          (
+            sum(rate(nut04_http_requests_total{status_class="5xx"}[30m]))
+            / clamp_min(sum(rate(nut04_http_requests_total[30m])), 1) >= 0.03
+          )
+        for: 5m
+        labels:
+          severity: ticket
+          owner: platform
+        annotations:
+          summary: 'Slow burn (6.0x) on 0.5% error budget — freeze promotions'
+          runbook: 'docs/operations/INCIDENT_RUNBOOK.md#during-or-after-deployment'
+
+      - alert: Nut04CanaryControllerSilent
+        expr: (time() - nut04_canary_last_heartbeat_seconds) > 600
+        for: 1m
+        labels:
+          severity: page
+          owner: release
+        annotations:
+          summary: 'Canary controller heartbeat silent for >10 minutes'
+          runbook: 'docs/operations/INCIDENT_RUNBOOK.md#rollback-reported-behavior-persists'
+
+      - alert: Nut04TelemetrySchemaRejectHigh
+        expr: |
+          (
+            rate(nut04_telemetry_events_rejected_total{reason="SCHEMA"}[5m])
+            / clamp_min(rate(nut04_telemetry_events_submitted_total[5m]), 1)
+          ) > 0.02
+        for: 5m
+        labels:
+          severity: ticket
+          owner: telemetry
+        annotations:
+          summary: 'Telemetry schema reject rate exceeds 2%'
+          runbook: 'docs/operations/INCIDENT_RUNBOOK.md#http-200-but-data-missing'
+
+      - alert: Nut04ApiTargetDown
+        expr: up{job="nut04-api"} == 0
+        for: 1m
+        labels:
+          severity: page
+          owner: platform
+        annotations:
+          summary: 'Prometheus cannot scrape nut04-api metrics endpoint'
+          runbook: 'docs/operations/INCIDENT_RUNBOOK.md#during-or-after-deployment'

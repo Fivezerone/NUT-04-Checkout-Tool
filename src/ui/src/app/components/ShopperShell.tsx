@@ -40,6 +40,7 @@ import {
   purgeLedgerOlderThan,
   resolveTimeframe,
   calculateAnalytics,
+  filterLedgerEntriesForTimeframe,
 } from '../lib/db'
 import {
   getTimeframe,
@@ -164,17 +165,10 @@ function ShopperShellInner({ onBack }: ShopperShellProps) {
     toast.success('Display language updated')
   }
 
-  const filtered = useMemo(() => {
-    const tf = getTimeframe(range)
-    const cutoff = retentionCutoff()
-    const effectiveStart = Math.max(tf.start, cutoff)
-    return entries.filter((e) => {
-      const inTime = e.addedAt >= effectiveStart && e.addedAt <= tf.end
-      const inRetailer =
-        retailerFilter === 'all' || (e.retailer && e.retailer.toUpperCase() === retailerFilter)
-      return inTime && inRetailer && e.status !== 'removed'
-    })
-  }, [entries, range, retailerFilter])
+  const filtered = useMemo(
+    () => filterLedgerEntriesForTimeframe(entries, range, { retailerFilter }),
+    [entries, range, retailerFilter],
+  )
 
   const drillDownFiltered = useMemo(() => {
     if (!selectedGrade) return filtered

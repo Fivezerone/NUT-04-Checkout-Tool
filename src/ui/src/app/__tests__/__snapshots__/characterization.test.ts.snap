@@ -81,22 +81,28 @@ exports[`Characterization Tests > NutritionContextEngine / DiseaseEngine scorers
 exports[`Characterization Tests > calculateAnalytics snapshot 1`] = `
 {
   "basketQuality": {
-    "averageGrade": null,
+    "averageGrade": "D",
     "distribution": {
       "A": 0,
       "B": 0,
       "C": 0,
-      "D": 0,
+      "D": 1,
       "E": 0,
     },
-    "pts": 0,
+    "pts": 12,
   },
-  "categoryInsights": [],
-  "filteredPeriodEvents": 1,
+  "categoryInsights": [
+    {
+      "avgPrice": 150,
+      "category": "Confectionery",
+      "count": 1,
+    },
+  ],
+  "filteredPeriodEvents": 2,
   "healthAlerts": {
     "cvd": 0,
     "diabetes": 0,
-    "flaggedItems": 0,
+    "flaggedItems": 1,
     "hypertension": 0,
     "kidney": 0,
     "obesity": 0,
@@ -104,15 +110,15 @@ exports[`Characterization Tests > calculateAnalytics snapshot 1`] = `
   "nutrientTrends": {
     "data": [
       {
-        "hasData": false,
+        "hasData": true,
         "id": "day-1788728400000",
         "label": "Sep 7",
-        "satFat": null,
-        "satFatG": null,
-        "sodium": null,
-        "sodiumMg": null,
-        "sugar": null,
-        "sugarsG": null,
+        "satFat": 15,
+        "satFatG": 15,
+        "sodium": 150,
+        "sodiumMg": 150,
+        "sugar": 30,
+        "sugarsG": 30,
         "ts": 1788728400000,
       },
       {
@@ -139,11 +145,11 @@ exports[`Characterization Tests > calculateAnalytics snapshot 1`] = `
         "ts": 1788814800000,
       },
     ],
-    "validCount": 0,
+    "validCount": 1,
     "windowEnd": 1788868800000,
     "windowStart": 1788728400000,
   },
-  "totalStoredEvents": 1,
+  "totalStoredEvents": 3,
 }
 `;
 
