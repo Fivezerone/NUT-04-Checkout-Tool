@@ -2,10 +2,14 @@ import { defineConfig } from 'vitest/config'
 import path from 'path'
 import preact from '@preact/preset-vite'
 
-// Keep local runs and CI aligned with the deployment's calendar boundaries.
-process.env.TZ = 'Africa/Nairobi'
+// Default to Africa/Nairobi when TZ is unset, while allowing explicit TZ=UTC
+// dual-process matrix verification.
+process.env.TZ = process.env.TZ || 'Africa/Nairobi'
+
+const isCi = process.env.CI === 'true' || process.env.CI === '1'
 
 export default defineConfig({
+  cacheDir: '/tmp/nut04-vite-cache',
   plugins: [preact()],
   resolve: {
     alias: {
@@ -27,6 +31,19 @@ export default defineConfig({
     minWorkers: 1,
     maxWorkers: 2,
     testTimeout: 15000,
+    ...(isCi
+      ? {
+          reporters: ['verbose', 'junit'],
+          outputFile: {
+            junit: 'reports/vitest.xml',
+          },
+          coverage: {
+            provider: 'v8',
+            reportOnFailure: true,
+            reporter: ['text', 'json-summary'],
+          },
+        }
+      : {}),
     server: {
       deps: {
         inline: ['lucide-react', 'wouter'],

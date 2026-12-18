@@ -323,7 +323,22 @@
     return { valid: true, seq: currentSeq }
   }
 
-  async function refreshFlags(url = 'https://api.nutriscore.co.ke/v1/flags/manifest.json', fetchImpl = globalThis.fetch) {
+  function resolveDefaultManifestUrl() {
+    try {
+      const cfg =
+        (typeof self !== 'undefined' && self.NUTRI_CONFIG) ||
+        (typeof globalThis !== 'undefined' && globalThis.NUTRI_CONFIG) ||
+        null
+      const apiUrl = typeof cfg?.API_URL === 'string' ? cfg.API_URL.trim() : ''
+      if (apiUrl && /^https?:\/\//i.test(apiUrl)) {
+        const origin = new URL(apiUrl).origin
+        return `${origin}/v1/flags/manifest.json`
+      }
+    } catch {}
+    return 'https://api.nutriscore.co.ke/v1/flags/manifest.json'
+  }
+
+  async function refreshFlags(url = resolveDefaultManifestUrl(), fetchImpl = globalThis.fetch) {
     try {
       if (typeof fetchImpl !== 'function') return false
       const res = await fetchImpl(url, {

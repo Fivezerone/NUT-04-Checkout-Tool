@@ -22,8 +22,9 @@ cpSync('src/extension', extOutDir, {
 })
 
 // A missing or changed required input blocks packaging.
-const { packageCatalogues } = await import('./catalogue-v2.mjs')
+const { packageCatalogues, verifyPackagedCatalogFolder } = await import('./catalogue-v2.mjs')
 await packageCatalogues(`${extOutDir}/data`)
+verifyPackagedCatalogFolder(`${extOutDir}/data`)
 
 // 3. Inject runtime configuration into background/extension config.js (never leak localhost in dist/)
 const configPath = `${extOutDir}/config.js`

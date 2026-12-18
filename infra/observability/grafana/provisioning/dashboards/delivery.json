@@ -1,0 +1,24 @@
+{
+  "title": "NUT-04 Delivery",
+  "uid": "nut04-delivery",
+  "schemaVersion": 39,
+  "version": 1,
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Release Build & Gate Status",
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 0 },
+      "targets": [{ "expr": "nut04_api_ready", "legendFormat": "Ready" }]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Active Release Request Rate",
+      "gridPos": { "h": 6, "w": 16, "x": 8, "y": 0 },
+      "targets": [
+        { "expr": "sum by (release) (rate(nut04_http_requests_total[5m]))" }
+      ]
+    }
+  ]
+}

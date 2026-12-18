@@ -25,7 +25,7 @@
  *   7. Re-mints and signs FlagManifest with strictly increasing monotonic seq.
  */
 
-import { generateKeyPairSync } from 'node:crypto'
+import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
 import { mintFlagManifest } from './flag-signer.mjs'
 
 export const ALLOWED_FLAGS = Object.freeze([
@@ -41,6 +41,7 @@ export const ALLOWED_FLAGS = Object.freeze([
   'ns.bff.enforce',
   'ns.cad.bff_client',
   'ns.sse',
+  'ns.obs.sdk',
   'ns.adapter.core.quickmart',
   'ns.adapter.core.naivas',
   'ns.adapter.core.carrefour',
@@ -66,17 +67,31 @@ export class CanaryController {
   constructor(options = {}) {
     this.allowedFlags = new Set(ALLOWED_FLAGS)
     this.nowFn = options.nowFn || (() => Date.now())
+    this.store = options.store || null
+    this.controllerId = options.controllerId || 'default'
 
-    // Private key for signing flag manifests (generated or supplied)
+    // Private key for signing flag manifests (supplied, managed env, or dev fallback)
+    const envKey = (process.env.CANARY_SIGNING_PRIVATE_KEY || '').trim()
     if (options.privateKey) {
       this.privateKey = options.privateKey
+    } else if (envKey) {
+      this.privateKey = envKey.startsWith('-----BEGIN')
+        ? createPrivateKey(envKey)
+        : Buffer.from(envKey, 'base64url')
+    } else if (
+      process.env.NODE_ENV === 'production' &&
+      process.env.ALLOW_STAGE_A_CRYPTO !== 'true'
+    ) {
+      throw new Error(
+        'CANARY_SIGNING_KEY_REQUIRED: managed CANARY_SIGNING_PRIVATE_KEY is required in production',
+      )
     } else {
       const generated = generateKeyPairSync('ed25519')
       this.privateKey = generated.privateKey
       this.publicKey = generated.publicKey
     }
 
-    this.kid = options.kid || 'flags-root-2026-q4'
+    this.kid = options.kid || process.env.CANARY_SIGNING_KID || 'flags-root-2026-q4'
     this.seq = Number(options.initialSeq || 1)
     this.frozen = false
     this.freezeReason = null
@@ -158,7 +173,7 @@ export class CanaryController {
     return { ...this.flags[name] }
   }
 
-  setFlagCohort(name, stageIndex, reason, bypassCooldown = false) {
+  setFlagCohort(name, stageIndex, reason, bypassCooldown = false, options = {}) {
     if (!this.allowedFlags.has(name)) {
       throw new Error(`Rejected flag modification: '${name}' is not an allowlisted feature flag`)
     }
@@ -176,8 +191,23 @@ export class CanaryController {
       )
     }
 
-    const newPct = COHORT_STAGES[stageIndex]
     const oldStage = this.flagStages[name]
+    if (options.adjacentOnly && stageIndex > oldStage + 1) {
+      throw new Error(
+        `Adjacent-stage promotion required for '${name}': cannot jump from stage ${oldStage} to ${stageIndex}`,
+      )
+    }
+    if (options.enforceSoak && stageIndex > oldStage) {
+      const requiredSoakMs = (STAGE_SOAK_MINUTES[oldStage] || 0) * 60_000
+      const elapsedSoakMs = this.nowFn() - (this.stagePromotedAt[name] || 0)
+      if (elapsedSoakMs < requiredSoakMs) {
+        throw new Error(
+          `Soak period incomplete for '${name}' at stage ${oldStage}: ${Math.ceil((requiredSoakMs - elapsedSoakMs) / 60_000)}m remaining`,
+        )
+      }
+    }
+
+    const newPct = COHORT_STAGES[stageIndex]
     const oldPct = this.flags[name].cohort_pct
 
     this.flagStages[name] = stageIndex
@@ -196,8 +226,63 @@ export class CanaryController {
       toPct: newPct,
       reason,
     })
+    this._persistAsync('PROMOTION', {
+      flag: name,
+      fromStage: oldStage,
+      toStage: stageIndex,
+      reason,
+    })
 
     return this.currentManifest
+  }
+
+  disableFlagImmediately(name, reason = 'emergency_kill_switch') {
+    if (!this.allowedFlags.has(name)) {
+      throw new Error(`Rejected disable: '${name}' is not an allowlisted feature flag`)
+    }
+    const oldStage = this.flagStages[name]
+    const hadAllowIds =
+      Array.isArray(this.flags[name].allow_ids) && this.flags[name].allow_ids.length > 0
+    this.flagStages[name] = 0
+    this.flags[name].cohort_pct = 0
+    delete this.flags[name].allow_ids
+    this.flags[name].enabled = false
+    this.stagePromotedAt[name] = this.nowFn()
+    this.lastActionTimestamp = this.nowFn()
+    this.seq += 1
+
+    this.currentManifest = this._mintCurrentManifest()
+    this._recordAudit('KILL_SWITCH_DISABLE', {
+      flag: name,
+      fromStage: oldStage,
+      hadAllowIds,
+      reason,
+    })
+    this._persistAsync('KILL_SWITCH_DISABLE', { flag: name, fromStage: oldStage, reason })
+    return this.currentManifest
+  }
+
+  evaluateMetricsDryRun(metrics, options = {}) {
+    const shadow = new CanaryController({
+      nowFn: this.nowFn,
+      privateKey: this.privateKey,
+      kid: this.kid,
+      initialSeq: this.seq,
+      initialFlags: structuredClone(this.flags),
+    })
+    shadow.flagStages = { ...this.flagStages }
+    shadow.stagePromotedAt = { ...this.stagePromotedAt }
+    shadow.frozen = this.frozen
+    shadow.freezeReason = this.freezeReason
+    shadow.badgeLatencyConsecutiveBreaches = this.badgeLatencyConsecutiveBreaches
+    shadow.neutralFallbackConsecutiveBreaches = this.neutralFallbackConsecutiveBreaches
+    const result = shadow.evaluateMetrics(metrics, options)
+    return {
+      dryRun: true,
+      ...result,
+      wouldFreeze: shadow.frozen && !this.frozen,
+      resultingFlags: shadow.flags,
+    }
   }
 
   rollbackFlag(name, reason, emergencyBypass = false) {
@@ -471,6 +556,7 @@ export class CanaryController {
   getStatus() {
     return {
       seq: this.seq,
+      kid: this.kid,
       frozen: this.frozen,
       freezeReason: this.freezeReason,
       cooldownActive: this.isCooldownActive(),
@@ -479,6 +565,48 @@ export class CanaryController {
       flagStages: { ...this.flagStages },
       flags: JSON.parse(JSON.stringify(this.flags)),
     }
+  }
+
+  _persistAsync(action, details) {
+    if (!this.store || typeof this.store.saveCanaryControllerState !== 'function') return
+    const snapshot = {
+      seq: this.seq,
+      frozen: this.frozen,
+      freezeReason: this.freezeReason,
+      lastActionTimestamp: this.lastActionTimestamp,
+      lastHeartbeatTimestamp: this.lastHeartbeatTimestamp,
+      flags: this.flags,
+      flagStages: this.flagStages,
+      stagePromotedAt: this.stagePromotedAt,
+    }
+    Promise.resolve()
+      .then(() => this.store.saveCanaryControllerState(this.controllerId, snapshot))
+      .then(() =>
+        this.store.appendCanaryAudit?.(this.controllerId, { action, seq: this.seq, details }),
+      )
+      .catch(() => {})
+  }
+
+  async hydrateFromStore() {
+    if (!this.store || typeof this.store.loadCanaryControllerState !== 'function') return false
+    const saved = await this.store.loadCanaryControllerState(this.controllerId)
+    if (!saved || typeof saved.seq !== 'number') return false
+    this.seq = Math.max(this.seq, Number(saved.seq))
+    this.frozen = Boolean(saved.frozen)
+    this.freezeReason = saved.freeze_reason || null
+    if (saved.flags_json && typeof saved.flags_json === 'object') {
+      for (const flagName of ALLOWED_FLAGS) {
+        if (saved.flags_json.flags?.[flagName]) {
+          this.flags[flagName] = saved.flags_json.flags[flagName]
+          this.flagStages[flagName] =
+            saved.flags_json.flagStages?.[flagName] ?? this.flagStages[flagName]
+          this.stagePromotedAt[flagName] =
+            saved.flags_json.stagePromotedAt?.[flagName] ?? this.stagePromotedAt[flagName]
+        }
+      }
+    }
+    this.currentManifest = this._mintCurrentManifest()
+    return true
   }
 
   _mintCurrentManifest() {

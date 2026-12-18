@@ -29,6 +29,8 @@
     # strip/overwrite any client-supplied headers before forwarding to API PEP.
     header_up x-ns-region "KE"
     header_up x-ns-remote-support "0"
+    header_up traceparent {http.request.header.traceparent}
+    header_up x-request-id {http.request.header.x-request-id}
 }
 
 (gateway_routes) {
@@ -101,7 +103,7 @@ http://localhost:8080, http://127.0.0.1:8080, http://:8080 {
     redir https://localhost:8443{uri} 308
 }
 
-localhost:8443 {
+localhost:8443, gateway:8443 {
     tls internal
     header Strict-Transport-Security "max-age=31536000"
     header X-Content-Type-Options "nosniff"

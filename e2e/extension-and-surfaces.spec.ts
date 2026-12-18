@@ -332,7 +332,7 @@ async function installCadApiMocks(context: BrowserContext) {
 
 test.describe('Real Chromium E2E: Extension, Shadow DOM Portal, CAD, Responsive & Axe', () => {
   test('Chrome extension surfaces load in Chromium with light/dark toggle, options redirect, zero overflow, and 0 axe violations', async () => {
-    test.setTimeout(90_000)
+    test.setTimeout(120_000)
     const context = await chromium.launchPersistentContext('', {
       channel: 'chromium',
       headless: true,

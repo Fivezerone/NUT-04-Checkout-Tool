@@ -1,0 +1,53 @@
+{
+  "schemaVersion": "1.0.0",
+  "retailers": [
+    {
+      "id": "carrefour",
+      "code": "CARREFOUR",
+      "displayName": "Carrefour Kenya",
+      "idbStore": "carrefourProducts",
+      "adapterSpecPath": "src/extension/adapters/specs/carrefour.json",
+      "manifestHostPatterns": [
+        "https://*.carrefour.ke/*",
+        "https://*.carrefourkenya.com/*"
+      ],
+      "dataFile": "carrefour_products.json",
+      "sha256": "ceab75c7eb07a980dc933f08ff250edff4338671e02fb05023dcd12bec83dbca",
+      "requiredBenchmark": true,
+      "fallbackPackagingPolicy": "fail_closed",
+      "sampleRule": "first_500_unique_skus_v1",
+      "sampleSize": 500
+    },
+    {
+      "id": "naivas",
+      "code": "NAIVAS",
+      "displayName": "Naivas",
+      "idbStore": "naivasProducts",
+      "adapterSpecPath": "src/extension/adapters/specs/naivas.json",
+      "manifestHostPatterns": [
+        "https://*.naivas.online/*",
+        "https://*.naivas.co.ke/*"
+      ],
+      "dataFile": "naivas_products.json",
+      "sha256": "393cf793c83b3deaa4ed688f94dd3821ed3b728af9d44fa3372440cd5a8e678f",
+      "requiredBenchmark": true,
+      "fallbackPackagingPolicy": "fail_closed",
+      "sampleRule": "first_500_unique_skus_v1",
+      "sampleSize": 500
+    },
+    {
+      "id": "quickmart",
+      "code": "QUICKMART",
+      "displayName": "Quickmart",
+      "idbStore": "quickmartProducts",
+      "adapterSpecPath": "src/extension/adapters/specs/quickmart.json",
+      "manifestHostPatterns": ["https://*.quickmart.co.ke/*"],
+      "dataFile": "quickmart_products.json",
+      "sha256": "7a2775523d3d9b8a59d370365e7bc7affb3a1864b73b327ee650e6f810b792ca",
+      "requiredBenchmark": true,
+      "fallbackPackagingPolicy": "fail_closed",
+      "sampleRule": "first_500_unique_skus_v1",
+      "sampleSize": 500
+    }
+  ]
+}

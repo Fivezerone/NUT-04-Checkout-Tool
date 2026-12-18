@@ -24,6 +24,8 @@ coverage/
 .nyc_output/
 test-results/
 playwright-report/
+e2e/results/
+reports/
 
 # OS artefacts
 .DS_Store

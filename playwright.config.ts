@@ -7,10 +7,13 @@ export default defineConfig({
   timeout: process.env.CI ? 120_000 : 30_000,
   fullyParallel: false,
   workers: 1,
-  reporter: [['list']],
+  outputDir: 'e2e/results/artifacts',
+  reporter: [['list'], ['junit', { outputFile: 'e2e/results/playwright.xml' }]],
   use: {
     headless: true,
     viewport: { width: 1440, height: 900 },
+    trace: 'retain-on-failure',
+    screenshot: 'only-on-failure',
   },
   projects: [
     {

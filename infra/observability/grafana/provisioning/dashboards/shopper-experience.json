@@ -1,0 +1,39 @@
+{
+  "title": "NUT-04 Shopper Experience",
+  "uid": "nut04-shopper-experience",
+  "schemaVersion": 39,
+  "version": 1,
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Flag Manifest & Edge Requests",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum by (route, status_class) (rate(nut04_http_requests_total{surface=\"edge\"}[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Telemetry Batch Outcomes",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "rate(nut04_telemetry_events_accepted_total[5m])",
+          "legendFormat": "Accepted"
+        },
+        {
+          "expr": "rate(nut04_telemetry_events_duplicate_total[5m])",
+          "legendFormat": "Duplicate"
+        },
+        {
+          "expr": "sum by (reason) (rate(nut04_telemetry_events_rejected_total[5m]))",
+          "legendFormat": "Rejected {{reason}}"
+        }
+      ]
+    }
+  ]
+}

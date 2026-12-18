@@ -34,10 +34,15 @@ import {
 import {
   run20ProductReferenceWorkbook,
   runTop500RetailerRegression,
+  runSkuMappingBenchmark,
   computeCohensKappa,
 } from '../../../../../scripts/verify-validation-suite.mjs'
 import { resolveProductIdentity } from '../lib/db/product-resolution'
 import { readPinnedCatalogue } from '../../../../../scripts/catalogue-v2.mjs'
+import { verifyRegistryParity } from '../../../../../scripts/retailer-registry.mjs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 
 import { comparableItem } from './support/edge'
 
@@ -61,24 +66,55 @@ describe('Phase P3: Validation Benchmarks, Segmentation, Recommender & Zone 4 En
     expect(computeCohensKappa([{ a: 'stable', b: 'stable' }])).toBeNull()
   })
 
-  it('evaluates all 500 entries from each tracked retailer (T-04)', () => {
+  it('evaluates all 500 entries from each tracked retailer with normalized pack comparisons (T-04)', () => {
+    expect(verifyRegistryParity().passed).toBe(true)
     const top500 = runTop500RetailerRegression()
     expect(Object.keys(top500).sort()).toEqual(['carrefour', 'naivas', 'quickmart'])
     for (const result of Object.values(top500)) {
-      expect(result).toMatchObject({ sampled: 500, evaluated: 500, fairness_slices: { unknown_mass: 500 } })
-      const { graded, ungraded, coverage, confirmed } = result as Record<string, number>
-      expect(graded + ungraded).toBe(500)
-      expect(confirmed).toBeLessThanOrEqual(graded)
-      expect(coverage).toBe(graded / 500)
+      const r = result as any
+      expect(r.sampled).toBe(500)
+      expect(r.evaluated).toBe(500)
+      expect(r.errors).toBe(0)
+      expect(r.graded + r.expected_abstention + r.unexpected_unknown).toBe(500)
+      expect(r.graded + r.ungraded).toBe(500)
+      expect(r.confirmed).toBeLessThanOrEqual(r.graded)
+      expect(r.coverage).toBe(r.graded / 500)
+      expect(r.fairness_slices.small_pack + r.fairness_slices.standard_large_pack).toBeGreaterThan(0)
     }
   })
 
-  it.each(['carrefour', 'naivas', 'quickmart'])('rejects a missing %s snapshot', (retailer) => {
+  it.each(['carrefour', 'naivas', 'quickmart'])('rejects missing, malformed, empty, undersized, wrong-retailer, and checksum-mismatched %s catalogs', (retailer) => {
     expect(() => readPinnedCatalogue(retailer, 'missing-catalogue-directory'))
-      .toThrow('CATALOGUE_REQUIRED ' + retailer)
+      .toThrow(/CATALOG_REQUIRED_MISSING/)
+
+    const tmpDir = mkdtempSync(join(tmpdir(), 'nut04-cat-test-'))
+    try {
+      const file = join(tmpDir, `${retailer}_products.json`)
+      writeFileSync(file, '{invalid json')
+      expect(() => readPinnedCatalogue(retailer, tmpDir, { verifyChecksum: false })).toThrow(/CATALOG_SCHEMA_INVALID/)
+
+      writeFileSync(file, '[]')
+      expect(() => readPinnedCatalogue(retailer, tmpDir, { verifyChecksum: false })).toThrow(/CATALOG_SCHEMA_INVALID/)
+
+      const wrongRetailer = retailer === 'naivas' ? 'CARREFOUR' : 'NAIVAS'
+      writeFileSync(file, JSON.stringify([{ Identity: { ProductID: '1', ProductName: 'Test', Retailer: wrongRetailer } }]))
+      expect(() => readPinnedCatalogue(retailer, tmpDir, { verifyChecksum: false })).toThrow(/CATALOG_SCHEMA_INVALID/)
+
+      writeFileSync(file, JSON.stringify([{ Identity: { ProductID: '1', ProductName: 'Test', Retailer: retailer.toUpperCase() } }]))
+      expect(() => readPinnedCatalogue(retailer, tmpDir, { verifyChecksum: false, minRows: 500 })).toThrow(/CATALOG_UNDERSIZED/)
+
+      expect(() => readPinnedCatalogue(retailer, tmpDir, { verifyChecksum: true })).toThrow(/CATALOG_CHECKSUM_MISMATCH/)
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 
-  it('achieves >= 98% SKU identity mapping precision on 50 labelled Kenyan SKUs (T-05)', () => {
+  it('achieves >= 98% SKU identity mapping precision across all 3 retailers on held-out cases (T-05)', () => {
+    const skuRes = runSkuMappingBenchmark()
+    expect(skuRes.tp).toBe(60)
+    expect(skuRes.fp).toBe(0)
+    expect(skuRes.precision).toBeGreaterThanOrEqual(0.98)
+
     const catalog = Array.from({ length: 50 }, (_, i) => ({
       product_id: `sku-${i}`,
       retailer: 'NAIVAS',

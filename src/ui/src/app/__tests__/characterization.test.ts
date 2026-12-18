@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'vitest';
-import { computeGradeFromProduct, interpretProduct, calculateAnalytics } from '../lib/db';
+import { computeGradeFromProduct, interpretProduct, calculateAnalytics, filterLedgerEntriesForTimeframe } from '../lib/db';
 import { resolveTimeframe } from '../lib/db/analytics';
+import type { ShoppingLedgerRow } from '../lib/nutriscore';
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 require('../../../../extension/engine/health-flags.js');
@@ -83,18 +84,86 @@ describe('Characterization Tests', () => {
   });
 
   test('calculateAnalytics snapshot', () => {
-    const dummyLedger = [
+    const nowMs = new Date('2026-09-08T12:00:00Z').getTime();
+    const rawLedger: ShoppingLedgerRow[] = [
       {
-        id: '1',
-        createdAt: new Date('2026-09-01T12:00:00Z'),
-        cartItems: [
-          { productData: dummyProducts[0], quantity: 1, price: 100 },
-          { productData: dummyProducts[0], quantity: 2, price: 50 },
-        ]
-      }
+        id: 'naivas-sku-sep01-out-of-window',
+        productId: 'sku-sep01',
+        name: 'Out of Window Biscuit',
+        retailer: 'NAIVAS',
+        addedAt: new Date('2026-09-01T12:00:00Z').getTime(),
+        quantity: 1,
+        gradeSnapshot: 'E',
+        priceSnapshot: 200,
+        category: 'Confectionery',
+        status: 'in_cart',
+        nutritionSnapshot: {
+          sodiumMg: 400,
+          sugarsG: 35,
+          satFatG: 16,
+        },
+      },
+      {
+        id: 'naivas-sku-sep07-valid',
+        productId: 'sku-sep07',
+        name: 'Dummy Biscuit 250g',
+        retailer: 'NAIVAS',
+        addedAt: new Date('2026-09-07T09:30:00Z').getTime(),
+        quantity: 1,
+        gradeSnapshot: 'D',
+        priceSnapshot: 150,
+        category: 'Confectionery',
+        status: 'in_cart',
+        nutritionSnapshot: {
+          sodiumMg: 150,
+          sugarsG: 30,
+          satFatG: 15,
+        },
+      },
+      {
+        id: 'naivas-sku-sep08-missing',
+        productId: 'sku-sep08',
+        name: 'Unmeasured Spice 100g',
+        retailer: 'NAIVAS',
+        addedAt: new Date('2026-09-08T08:00:00Z').getTime(),
+        quantity: 1,
+        gradeSnapshot: 'UNKNOWN',
+        scoringStatus: 'insufficient_data',
+        priceSnapshot: null,
+        category: 'Spices',
+        status: 'in_cart',
+        nutritionSnapshot: {
+          sodiumMg: null,
+          sugarsG: null,
+          satFatG: null,
+        },
+      },
     ];
-    const tf = resolveTimeframe('week', new Date('2026-09-08T12:00:00Z').getTime());
-    const analytics = calculateAnalytics(dummyLedger, 1, tf);
+    const filteredLedger = filterLedgerEntriesForTimeframe(rawLedger, 'week', { nowMs });
+    const tf = resolveTimeframe('week', nowMs);
+    const analytics = calculateAnalytics(filteredLedger, rawLedger.length, tf);
+
+    expect(filteredLedger).toHaveLength(2);
+    expect(analytics.nutrientTrends.windowStart).toBe(1788728400000);
+    expect(analytics.nutrientTrends.windowEnd).toBe(1788868800000);
+    expect(analytics.nutrientTrends.validCount).toBe(1);
+    expect(analytics.nutrientTrends.missingCount).toBe(1);
+    expect(analytics.nutrientTrends.data[0]).toMatchObject({
+      hasData: true,
+      sodiumMg: 150,
+      sugarsG: 30,
+      satFatG: 15,
+    });
+    expect(analytics.nutrientTrends.data[1]).toMatchObject({
+      hasData: false,
+      sodiumMg: null,
+      sugarsG: null,
+      satFatG: null,
+    });
+    expect(analytics.basketQuality.distribution.D).toBe(1);
+    expect(analytics.categoryInsights).toEqual([
+      { category: 'Confectionery', avgPrice: 150, count: 1 },
+    ]);
     expect(analytics).toMatchSnapshot();
   });
 });

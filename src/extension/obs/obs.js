@@ -128,9 +128,15 @@
       this.activeTrace = null
     }
 
-    /** Feature flag check: default off unless enabled */
+    /** Feature flag check: default off unless enabled via NutriFlags or NUTRISCORE_FLAGS */
     isEnabled() {
       try {
+        const flagsClient =
+          (typeof self !== 'undefined' && self.NutriFlags) ||
+          (typeof globalThis !== 'undefined' && globalThis.NutriFlags)
+        if (flagsClient && typeof flagsClient.isEnabled === 'function') {
+          return Boolean(flagsClient.isEnabled('ns.obs.sdk'))
+        }
         if (typeof self !== 'undefined' && self.NUTRISCORE_FLAGS) {
           return self.NUTRISCORE_FLAGS['ns.obs.sdk'] === true
         }
@@ -139,6 +145,18 @@
         }
       } catch {}
       return false
+    }
+
+    clearMarks(prefix = null) {
+      try {
+        if (!prefix) {
+          this.marks.clear()
+          return
+        }
+        for (const k of this.marks.keys()) {
+          if (k.startsWith(prefix)) this.marks.delete(k)
+        }
+      } catch {}
     }
 
     /** Start trace session for a batch */
@@ -163,7 +181,7 @@
       } catch {}
     }
 
-    measure(name, startMark, endMark) {
+    measure(name, startMark, endMark, traceIdOverride = null) {
       try {
         if (!name || typeof name !== 'string' || !isSafeString(name)) return null
         const start = this.marks.get(startMark)
@@ -176,7 +194,7 @@
         }
 
         this.spans.push({
-          trace_id: this.getTraceId(),
+          trace_id: traceIdOverride || this.getTraceId(),
           name,
           start,
           duration,
@@ -221,6 +239,12 @@
           }
         }
         histArray[bucketIdx]++
+
+        if (name === 'badge_ms') {
+          this.count('badge_ms_samples', 1)
+          if (v > 120) this.count('badge_ms_gt_120', 1)
+          if (v > 200) this.count('badge_ms_gt_200', 1)
+        }
       } catch {}
     }
 

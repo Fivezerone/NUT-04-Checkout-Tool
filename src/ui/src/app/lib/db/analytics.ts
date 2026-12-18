@@ -1,92 +1,131 @@
 /**
  * db/analytics.ts
  *
- * Shopping ledger analytics: timeframe resolution via date-fns calendar boundaries,
+ * Shopping ledger analytics: explicit named-zone calendar boundaries (Africa/Nairobi),
  * bucket-slot generation, null-gap-preserving nutrient-trend bucketing,
  * and deduplicated per-item health-alert counting.
  */
-import type { Grade } from "../nutriscore";
-import { getTimeframe, type TimeframeKey } from "../timeframes";
+import type { Grade, LedgerRow, ShoppingLedgerRow } from "../nutriscore";
+import {
+  DEFAULT_BUSINESS_LOCALE,
+  DEFAULT_BUSINESS_TIME_ZONE,
+  addDaysInZone,
+  addHoursInZone,
+  formatTickLabelInZone,
+  getTimeframe,
+  retentionCutoff,
+  startOfDayInZone,
+  startOfHourInZone,
+  startOfWeekInZone,
+  type TimeframeKey,
+} from "../timeframes";
+
+export type AnalyticsLedgerEntry = ShoppingLedgerRow | LedgerRow;
 
 export interface ResolvedTimeframe {
   windowStart: number;
   windowEnd: number;
   bucketUnit: "hour" | "day" | "week";
+  timeZone: string;
+  locale: string;
   tickLabelFormat: "short";
   tickLabelFn: (ts: number) => string;
 }
 
 const VALID_TIMEFRAMES: ReadonlySet<string> = new Set(["today", "week", "month", "3months"]);
 
-export function resolveTimeframe(timeframeKey: string, now = Date.now()): ResolvedTimeframe {
+export function resolveTimeframe(
+  timeframeKey: string,
+  now = Date.now(),
+  options: { timeZone?: string; locale?: string } = {},
+): ResolvedTimeframe {
   // 90-day / 3-calendar-month device ceiling (ADR-005): 'year', 'all', or unknown clamp to '3months'
   const normalized: TimeframeKey = VALID_TIMEFRAMES.has(timeframeKey)
     ? (timeframeKey as TimeframeKey)
     : "3months";
-  const tf = getTimeframe(normalized, now);
+  const timeZone = options.timeZone || DEFAULT_BUSINESS_TIME_ZONE;
+  const locale = options.locale || DEFAULT_BUSINESS_LOCALE;
+  const tf = getTimeframe(normalized, now, { timeZone });
 
-  const tickLabelFn = (ts: number) => {
-    const d = new Date(ts);
-    if (tf.bucket === "hour") {
-      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    }
-    return d.toLocaleDateString([], { month: "short", day: "numeric" });
-  };
+  const tickLabelFn = (ts: number) => formatTickLabelInZone(ts, tf.bucket, timeZone, locale);
 
   return {
     windowStart: tf.start,
     windowEnd: tf.end,
     bucketUnit: tf.bucket,
+    timeZone,
+    locale,
     tickLabelFormat: "short",
     tickLabelFn,
   };
 }
 
-function generateBucketSlots(tf: Pick<ResolvedTimeframe, "windowStart" | "windowEnd" | "bucketUnit" | "tickLabelFn">): {
+export function filterLedgerEntriesForTimeframe<T extends AnalyticsLedgerEntry>(
+  entries: readonly T[],
+  timeframeKey: TimeframeKey | string,
+  options: { nowMs?: number; retailerFilter?: string; timeZone?: string } = {},
+): T[] {
+  const nowMs = options.nowMs ?? Date.now();
+  const timeZone = options.timeZone || DEFAULT_BUSINESS_TIME_ZONE;
+  const normalized: TimeframeKey = VALID_TIMEFRAMES.has(timeframeKey)
+    ? (timeframeKey as TimeframeKey)
+    : "3months";
+  const tf = getTimeframe(normalized, nowMs, { timeZone });
+  const cutoff = retentionCutoff(new Date(nowMs));
+  const effectiveStart = Math.max(tf.start, cutoff);
+  const retailerFilter = options.retailerFilter || "all";
+
+  return entries.filter((e) => {
+    const ts = e.addedAt ?? (e as LedgerRow).firstSeenAt ?? 0;
+    const inTime = ts >= effectiveStart && ts <= tf.end;
+    const inRetailer =
+      retailerFilter === "all" || (e.retailer && e.retailer.toUpperCase() === retailerFilter);
+    return inTime && inRetailer && e.status !== "removed";
+  });
+}
+
+function generateBucketSlots(
+  tf: Pick<ResolvedTimeframe, "windowStart" | "windowEnd" | "bucketUnit" | "tickLabelFn"> & {
+    timeZone?: string;
+  },
+): {
   key: string;
   ts: number;
   label: string;
 }[] {
   const { windowStart, windowEnd, bucketUnit, tickLabelFn } = tf;
+  const timeZone = tf.timeZone || DEFAULT_BUSINESS_TIME_ZONE;
   const slots: { key: string; ts: number; label: string }[] = [];
-  const cursor = new Date(windowStart);
 
-  if (bucketUnit === "hour") {
-    cursor.setMinutes(0, 0, 0);
-  } else if (bucketUnit === "day") {
-    cursor.setHours(0, 0, 0, 0);
-  } else {
-    cursor.setHours(0, 0, 0, 0);
-    cursor.setDate(cursor.getDate() - ((cursor.getDay() + 6) % 7));
-  }
+  let cursorMs =
+    bucketUnit === "hour"
+      ? startOfHourInZone(windowStart, timeZone)
+      : bucketUnit === "day"
+        ? startOfDayInZone(windowStart, timeZone)
+        : startOfWeekInZone(windowStart, timeZone);
 
   let safety = 0;
-  while (cursor.getTime() <= windowEnd && safety++ < 500) {
-    const ts = cursor.getTime();
-    slots.push({ key: `${bucketUnit}-${ts}`, ts, label: tickLabelFn(ts) });
-    if (bucketUnit === "hour") cursor.setHours(cursor.getHours() + 1);
-    else if (bucketUnit === "day") cursor.setDate(cursor.getDate() + 1);
-    else cursor.setDate(cursor.getDate() + 7);
+  while (cursorMs <= windowEnd && safety++ < 500) {
+    slots.push({ key: `${bucketUnit}-${cursorMs}`, ts: cursorMs, label: tickLabelFn(cursorMs) });
+    if (bucketUnit === "hour") cursorMs = addHoursInZone(cursorMs, 1, timeZone);
+    else if (bucketUnit === "day") cursorMs = addDaysInZone(cursorMs, 1, timeZone);
+    else cursorMs = addDaysInZone(cursorMs, 7, timeZone);
   }
   return slots;
 }
 
-function entryBucketKey(ts: number, bu: "hour" | "day" | "week" | string): string {
-  const d = new Date(ts);
+function entryBucketKey(
+  ts: number,
+  bu: "hour" | "day" | "week" | string,
+  timeZone: string = DEFAULT_BUSINESS_TIME_ZONE,
+): string {
   if (bu === "hour") {
-    const s = new Date(d);
-    s.setMinutes(0, 0, 0);
-    return `hour-${s.getTime()}`;
+    return `hour-${startOfHourInZone(ts, timeZone)}`;
   }
   if (bu === "day") {
-    const s = new Date(d);
-    s.setHours(0, 0, 0, 0);
-    return `day-${s.getTime()}`;
+    return `day-${startOfDayInZone(ts, timeZone)}`;
   }
-  const s = new Date(d);
-  s.setHours(0, 0, 0, 0);
-  s.setDate(s.getDate() - ((s.getDay() + 6) % 7));
-  return `week-${s.getTime()}`;
+  return `week-${startOfWeekInZone(ts, timeZone)}`;
 }
 
 const GRADE_ORDER: Grade[] = ["A", "B", "C", "D", "E"];
@@ -191,7 +230,7 @@ function recordNutrientTrendBucket(
   sodium: number | null,
   satFat: number | null,
   acc: AccMap,
-  tf: Pick<ResolvedTimeframe, "bucketUnit">,
+  tf: Pick<ResolvedTimeframe, "bucketUnit"> & { timeZone?: string },
   state: { validCount: number; missingCount: number },
 ): void {
   const hasAny = sugar !== null || sodium !== null || satFat !== null;
@@ -200,7 +239,8 @@ function recordNutrientTrendBucket(
     return;
   }
   state.validCount++;
-  const key = entryBucketKey(e.addedAt, tf.bucketUnit);
+  const ts = e.addedAt ?? e.firstSeenAt ?? 0;
+  const key = entryBucketKey(ts, tf.bucketUnit, tf.timeZone || DEFAULT_BUSINESS_TIME_ZONE);
   if (!acc[key]) return;
   acc[key].n += 1;
   if (sodium !== null) {
@@ -225,7 +265,7 @@ function accumulateLedgerEntry(
   categoryMap: Record<string, { price: number; n: number }>,
   risk: RiskCounters,
   acc: AccMap,
-  tf: Pick<ResolvedTimeframe, "bucketUnit">,
+  tf: Pick<ResolvedTimeframe, "bucketUnit"> & { timeZone?: string },
   countState: { validCount: number; missingCount: number },
 ): void {
   recordBasketQuality(e, counts, gradePts, ptsState);
@@ -238,7 +278,11 @@ function accumulateLedgerEntry(
   recordNutrientTrendBucket(e, sugar, sodium, satFat, acc, tf, countState);
 }
 
-export function calculateAnalytics(filteredLedger: any[], totalStoredCount: number, tf: ResolvedTimeframe) {
+export function calculateAnalytics(
+  filteredLedger: AnalyticsLedgerEntry[],
+  totalStoredCount: number,
+  tf: ResolvedTimeframe,
+) {
   const counts: Record<string, number> = { A: 0, B: 0, C: 0, D: 0, E: 0 };
   const ptsState = { ptsSum: 0 };
   const gradePts: Record<string, number> = { A: 1, B: 3, C: 7, D: 12, E: 20 };
