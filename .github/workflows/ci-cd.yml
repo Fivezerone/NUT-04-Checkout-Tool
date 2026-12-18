@@ -266,7 +266,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tz: ['UTC', 'Africa/Nairobi']
+        include:
+          - tz: UTC
+            slug: utc
+          - tz: Africa/Nairobi
+            slug: africa-nairobi
 
     steps:
       - name: Checkout repository
@@ -297,22 +301,22 @@ jobs:
         if: always()
         run: |
           node scripts/generate-ci-summary.mjs \
-            --job "calendar-${{ matrix.tz }}" \
+            --job "calendar-${{ matrix.slug }}" \
             --status "${{ job.status == 'success' && 'PASS' || 'FAIL' }}" \
             --error-code "${{ job.status == 'success' && 'NONE' || 'CALENDAR_BOUNDARY_DRIFT' }}" \
             --assertion "Deterministic Africa/Nairobi epochs and 90-day retention under TZ=${{ matrix.tz }}" \
             --repro "docker compose --profile ci run --rm --no-deps -e TZ=${{ matrix.tz }} ci npm run test:calendar" \
-            --output-md "reports/summary-calendar-${{ matrix.tz }}.md"
-          node scripts/sanitize-ci-artifacts.mjs --require "reports/vitest.xml,reports/summary-calendar-${{ matrix.tz }}.md"
+            --output-md "reports/summary-calendar-${{ matrix.slug }}.md"
+          node scripts/sanitize-ci-artifacts.mjs --require "reports/vitest.xml,reports/summary-calendar-${{ matrix.slug }}.md"
 
       - name: Upload calendar diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: calendar-${{ matrix.tz }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          name: calendar-${{ matrix.slug }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
           path: |
             reports/vitest.xml
-            reports/summary-calendar-*.md
+            reports/summary-calendar-${{ matrix.slug }}.md
           retention-days: 14
 
   # ───────────────────────────────────────────────────────────────────────────

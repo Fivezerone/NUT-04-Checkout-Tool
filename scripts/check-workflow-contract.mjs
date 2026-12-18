@@ -103,6 +103,14 @@ export function validateWorkflowContract(rootDir = process.cwd()) {
     }
   }
 
+  const calendarBlock = extractJobBlock(src, 'calendar')
+  if (
+    calendarBlock &&
+    /name:\s*.*matrix\.tz/.test(calendarBlock.split('upload-artifact@')[1] || '')
+  ) {
+    errors.push('Calendar artifact name must use sanitized matrix.slug instead of raw matrix.tz')
+  }
+
   const legacyCiPath = resolve(rootDir, '.github/workflows/ci.yml')
   if (existsSync(legacyCiPath)) {
     errors.push('Legacy .github/workflows/ci.yml must be consolidated into ci-cd.yml')
